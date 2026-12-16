@@ -19,6 +19,7 @@
   };
   var toastTimer = null;
   var pendingConfirm = null;
+  var saving = '';
 
   // ---------- helpers ----------
   function el(tag, attrs, children) {
@@ -229,70 +230,103 @@
     if (!sp || !sp.running) return '—';
     return sp.sampled ? fmtRate(sp.rate) : '…';
   }
-  function normalizeThreadId(value) {
-    var raw = String(value || '').trim().toLowerCase();
-    if (UUID_RE.test(raw)) return raw;
-    var match = /^(?:codex:thread:)?local:(?:[^:\s]+:)?([a-f\d-]+)$/.exec(raw);
-    return match && UUID_RE.test(match[1]) ? match[1] : '';
+  function threadKey(value) {
+    var key = String(value || '').trim().toLowerCase().replace(/^(?:codex:thread:)?local:(?:local:)?/, '');
+    if (UUID_RE.test(key)) return key;
+    if (key.startsWith('client-new-thread:') && UUID_RE.test(key.slice('client-new-thread:'.length))) return key;
+    return '';
+  }
+
+  function visible(node) {
+    return !!node && (!node.getClientRects || node.getClientRects().length > 0);
   }
 
   function detectThread() {
-    // A background stream is never evidence of the current selection.
+    // A client-new-thread UUID is a UI identity, not a request/rollout ID.
     var pending = { id: '', pending: true };
+    var draft = { id: '', title: '' };
+    var result = { id: '', clientThreadId: '', title: '' };
+    function add(key) {
+      var field = UUID_RE.test(key) ? 'id' : 'clientThreadId';
+      if (!key || (result[field] && result[field] !== key)) return false;
+      result[field] = key;
+      return true;
+    }
     try {
       var route = String(location.pathname || '') + String(location.hash || '');
       var match = /(?:^|[/#])local\/([^/?#]+)/i.exec(route);
-      var current = match && normalizeThreadId(decodeURIComponent(match[1]));
-      var draftRoute = /(?:^|[/#])(?:local\/)?(?:new|home|draft)\/?(?:[?#]|$)/i.test(route);
-      if (match && !current && !draftRoute) return pending;
-      if (document.querySelector('[data-thread-opening-pending]')) return pending;
-      // A visible home editor can have a temporary composer ID while the
-      // sidebar still selects the last thread. Never bind that thread.
-      var homeComposer = document.querySelector('[data-codex-composer-root][data-composer-placement="home"]');
-      var draft = draftRoute || (homeComposer && (!homeComposer.getClientRects || homeComposer.getClientRects().length));
-      var unresolved = false;
+      var isDraft = /(?:^|[/#])(?:local\/)?(?:new|home|draft|new-conversation|panel-new-conversation)\/?(?:[?#]|$)/i.test(route);
+      if (match && !isDraft && !add(threadKey(decodeURIComponent(match[1])))) return pending;
+
+      var home = document.querySelector('[data-codex-composer-root][data-composer-placement="home"]');
+      var history = visible(document.querySelector('[data-local-conversation-user-anchor], [data-thread-user-message-navigation-content]'));
+      result.hasMessages = history;
+      var homeVisible = visible(home);
+      var unknown = false;
       var elements = document.querySelectorAll('[data-above-composer-conversation-id]');
       for (var el of elements) {
-        if (el.getClientRects && !el.getClientRects().length) continue;
-        var composerKey = el.getAttribute('data-above-composer-conversation-id');
-        var id = normalizeThreadId(composerKey);
-        if (/^(?:local:)?(?:new|draft)$/i.test(composerKey)) draft = true;
-        else if (composerKey && !id) unresolved = true;
-        if (id && current && id !== current) return pending;
-        if (id) current = id;
+        // Codex renders an empty:hidden portal even when its composer is visible.
+        var root = el.closest && el.closest('[data-codex-composer-root]');
+        if (!visible(root || el)) continue;
+        var raw = el.getAttribute('data-above-composer-conversation-id');
+        if (/^(?:local:)?(?:new|draft|new-conversation|panel-new-conversation)$/i.test(raw)) {
+          isDraft = true;
+          continue;
+        }
+        var key = threadKey(raw);
+        if (!key) { if (raw) unknown = true; continue; }
+        if (!add(key)) return pending;
       }
-      if (draft && !current) {
-        if (document.querySelector('[data-local-conversation-user-anchor], [data-thread-user-message-navigation-content]')) return pending;
-        return { id: '', title: '' };
-      }
-      var active = new Map(), selected = new Map();
+      if ((homeVisible || isDraft) && !history && !result.id && (!match || isDraft)) return draft;
+      if (document.querySelector('[data-thread-opening-pending]')) return pending;
+      if (isDraft && (result.id || history)) return pending;
+
       var rows = document.querySelectorAll('[data-app-action-sidebar-thread-id]');
+      var active = new Map(), selected = new Map();
       for (var row of rows) {
         var kind = row.getAttribute('data-app-action-sidebar-thread-kind');
         var isActive = row.getAttribute('data-app-action-sidebar-thread-active') === 'true' ||
           row.getAttribute('aria-current') === 'page' || row.getAttribute('data-active') === 'true';
-        var thread = kind && kind !== 'local' ? '' : normalizeThreadId(row.getAttribute('data-app-action-sidebar-thread-id'));
-        if (!thread && isActive) unresolved = true;
-        if (!thread || (current && thread !== current)) continue;
+        var rowKey = threadKey(row.getAttribute('data-app-action-sidebar-thread-id'));
+        var archived = threadKey(row.getAttribute('data-sidebar-archive-thread-id'));
+        if ((kind && kind !== 'local') || (!rowKey && !archived)) {
+          if (isActive) unknown = true;
+          continue;
+        }
         var title = row.getAttribute('data-app-action-sidebar-thread-title') || row.getAttribute('title') || '';
-        if (current) return { id: current, title: title };
-        if (isActive) {
-          active.set(thread, title);
-        } else if (row.getAttribute('data-app-action-sidebar-thread-selected') === 'true' ||
-                   row.getAttribute('aria-selected') === 'true' || row.getAttribute('data-selected') === 'true') {
-          selected.set(thread, title);
+        if (result.id || result.clientThreadId) {
+          if ([rowKey, archived].some(function (id) { return id && (id === result.id || id === result.clientThreadId); })) {
+            if ((rowKey && !add(rowKey)) || (archived && !add(archived))) return pending;
+            result.title = title;
+          }
+          continue;
+        }
+        var info = { rowKey: rowKey, archived: archived, title: title };
+        if (isActive) active.set(archived || rowKey, info);
+        else if (row.getAttribute('data-app-action-sidebar-thread-selected') === 'true' ||
+                 row.getAttribute('aria-selected') === 'true' || row.getAttribute('data-selected') === 'true') {
+          selected.set(archived || rowKey, info);
         }
       }
-      if (current) return { id: current, title: '' };
+      if (result.id || result.clientThreadId) return result;
       var candidates = active.size ? active : selected;
-      if (candidates.size > 1 || unresolved) return pending;
+      if (candidates.size > 1 || unknown) return pending;
       if (candidates.size === 1) {
-        var entry = candidates.entries().next().value;
-        return { id: entry[0], title: entry[1] };
+        var item = candidates.values().next().value;
+        if ((item.rowKey && !add(item.rowKey)) || (item.archived && !add(item.archived))) return pending;
+        result.title = item.title;
+        return result;
       }
-      if (document.querySelector('[data-local-conversation-item-target-ids], [data-local-conversation-user-anchor], [data-thread-user-message-navigation-content], [data-thread-title-trigger]')) return pending;
+      if (history || visible(document.querySelector('[data-local-conversation-item-target-ids], [data-thread-title-trigger]'))) return pending;
     } catch (_) { return pending; }
-    return { id: '', title: '' };
+    return draft;
+  }
+
+  function sameSelection(info) {
+    if (!state || state.pending || info.pending) return false;
+    if (info.clientThreadId && info.clientThreadId !== state.clientThreadId) return false;
+    if (info.id) return info.id === state.threadId;
+    return info.clientThreadId ? !!state.threadId || (state.clientDraft && !info.hasMessages) : !state.threadId;
   }
 
   // ---------- panel rendering ----------
@@ -343,24 +377,26 @@
     var effectiveId = effectiveProviderId(st);
     var isEffective = effectiveId === p.id;
     var isDefault = st.defaultProviderId === p.id;
-    var running = !!(st.speed && st.speed.running);
     var defaultId = st.defaultProviderId || '__original__';
     var source = p.mergedCcSwitch ? '原配置 + CC Switch' : sourceLabel(p.source);
     var status = '';
     if (isEffective && st.threadId) status = isDefault ? '当前 · 新对话默认' : '当前对话';
     else if (isDefault) status = '新对话默认';
+    if (p.id === st.pendingProviderId) status = '待切换';
     var keyLine = p.kind === 'forward'
       ? '使用 Codex 当前登录凭据原样透传'
       : ('Key: ' + esc(p.maskedKey || '（未设置）'));
     var actions = [];
     if (st.threadId) {
-      if (isBound) {
+      if (st.pendingProviderId && isEffective) {
+        actions.push('<button class="cp-btn" data-cp-action="bind-thread" data-id="' + esc(p.id) + '">取消待切换</button>');
+      } else if (isBound) {
         if (defaultId !== p.id) {
           var defName = providerNameOf(st, defaultId) || '默认';
-          actions.push('<button class="cp-btn" data-cp-action="bind-thread" data-id=""' + (running ? ' disabled title="对话生成中，停止后可切换"' : '') + '>恢复默认（' + esc(defName) + '）</button>');
+          actions.push('<button class="cp-btn" data-cp-action="bind-thread" data-id="">恢复默认（' + esc(defName) + '）</button>');
         }
-      } else if (!isEffective) {
-        actions.push('<button class="cp-btn primary" data-cp-action="bind-thread" data-id="' + esc(p.id) + '"' + (running ? ' disabled title="对话生成中，停止后可切换"' : '') + '>切换到此供应商</button>');
+      } else if (!isEffective && p.id !== st.pendingProviderId) {
+        actions.push('<button class="cp-btn primary" data-cp-action="bind-thread" data-id="' + esc(p.id) + '">切换到此供应商</button>');
       }
     }
     if (!isDefault) {
@@ -488,7 +524,7 @@
 
   function panelHtml(st, stats) {
     var h = '<div id="cp-stats">' + stats + '</div>';
-    if (st.pending) return h + '<div class="cp-hint">正在识别当前对话，暂时无法切换供应商。</div>';
+    if (st.pending) return h + '<div class="cp-hint">' + esc(st.selectionError || '正在识别当前对话，暂时无法切换供应商。') + '</div>';
     h += '<div class="cp-section"><div class="cp-section-head"><div class="cp-section-title">' +
       (st.threadId ? '供应商' : '新对话供应商') + '</div>';
     if (!ui.editing) {
@@ -499,8 +535,10 @@
       h += '<div class="cp-card"><div class="cp-sub cp-error">数据初始化失败：' + esc(st.status.storeError) + '</div><div class="cp-hint">供应商切换与导入暂不可用，请重启 Codex或查看日志。</div></div>';
     }
     if (!st.threadId) h += '<div class="cp-section-note">发送前可更改默认供应商，首条消息发送后绑定。</div>';
-    if (st.speed && st.speed.running) {
-      h += '<div class="cp-hint" style="margin:0 0 8px;">当前对话正在生成中，停止后才能切换供应商。</div>';
+    if (st.pendingProviderId) {
+      h += '<div class="cp-hint">本轮结束或停止后切换到「' + esc(providerNameOf(st, st.pendingProviderId)) + '」。</div>';
+    } else if (st.speed && st.speed.running) {
+      h += '<div class="cp-hint">确认后将在本轮结束或停止后切换供应商。</div>';
     }
     if (ui.editing) {
       h += editorHtml(st);
@@ -536,6 +574,8 @@
     var sig = JSON.stringify({
       threadId: state.threadId,
       pending: state.pending,
+      queued: state.pendingProviderId,
+      selectionError: state.selectionError,
       binding: state.bindingProviderId,
       def: state.defaultProviderId,
       providers: state.providers,
@@ -602,6 +642,7 @@
     }
   }
   window.addEventListener('keydown', function (ev) {
+    if (saving && ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); return; }
     if (ev.key !== 'Escape') return;
     if (pendingConfirm) { ev.stopPropagation(); closeConfirm(); return; }
     if (ui.quickOpen) { ev.stopPropagation(); toggleQuick(false); return; }
@@ -621,15 +662,16 @@
       var current = p.id === effId;
       var host = p.host || p.baseUrl || '';
       var source = p.mergedCcSwitch ? '原配置 + CC Switch' : sourceLabel(p.source);
-      var tip = running ? '对话生成中，停止后才能切换' : p.name + ' · ' + source + ' · ' + (p.baseUrl || host);
+      var tip = current && st.pendingProviderId ? '取消待切换' : p.name + ' · ' + source + ' · ' + (p.baseUrl || host);
       rows += '<button class="cp-quick-item' + (current ? ' current' : '') + '" role="menuitemradio" aria-checked="' + current +
-        '" data-cp-quick-provider="' + esc(p.id) + '" title="' + esc(tip) + '"' + (running ? ' disabled' : '') + '>' +
-        providerIcon(p) + '<span class="cp-quick-info"><span class="cp-quick-name">' + esc(p.name) + '</span>' +
+        '" data-cp-quick-provider="' + esc(p.id) + '" title="' + esc(tip) + '">' +
+        providerIcon(p) + '<span class="cp-quick-info"><span class="cp-quick-name">' + esc(p.name) + (st.pendingProviderId === p.id ? ' · 待切换' : '') + '</span>' +
         '<span class="cp-quick-host">' + esc(host) + (p.mergedCcSwitch ? ' · 原配置' : '') + '</span></span>' +
         '<span class="cp-quick-radio">' + (current ? icon('check', 13) : '') + '</span></button>';
     }
     if (!rows) rows = '<div class="cp-quick-empty">暂无可用供应商，请打开详细面板添加。</div>';
-    var hint = !st.threadId ? '确认后设为新对话默认' : (running ? '生成中，停止后可切换' : '切换前需二次确认');
+    var hint = !st.threadId ? '确认后设为新对话默认' : (running ? '确认后下一轮生效' : '切换前需二次确认');
+    if (st.pendingProviderId) hint = '选当前供应商可取消';
     var title = st.threadId ? '切换当前对话供应商' : '选择新对话供应商';
     return '<div class="cp-quick-head"><span class="cp-quick-title">' + title + '</span>' +
       '<button class="cp-close" data-cp-action="close-quick" aria-label="关闭">' + icon('close', 16) + '</button></div>' +
@@ -664,7 +706,7 @@
   function toggleQuick(open) {
     if (open !== false && state) {
       var context = detectThread();
-      if (state.pending || context.pending || context.id !== state.threadId) return;
+      if (!sameSelection(context) || saving) return;
     }
     ui.quickOpen = open === undefined ? !ui.quickOpen : !!open;
     quick.hidden = !ui.quickOpen;
@@ -689,8 +731,7 @@
     var pid = target.getAttribute('data-cp-quick-provider');
     if (!pid) return;
     var st = state || {};
-    if (st.speed && st.speed.running) { showToast('当前对话正在生成中，停止后才能切换供应商'); return; }
-    if (effectiveProviderId(st) === pid) return;
+    if (pid === st.pendingProviderId || (effectiveProviderId(st) === pid && !st.pendingProviderId)) return;
     var provider = findProvider(st, pid);
     if (!provider) { showToast('目标供应商不存在'); return; }
     toggleQuick(false);
@@ -734,10 +775,9 @@
     if (action === 'close-panel') { togglePanel(false); return; }
     if (action === 'bind-thread') {
       if (!st.threadId) { showToast('请先打开一个对话'); return; }
-      if (st.speed && st.speed.running) { showToast('当前对话正在生成中，停止后才能切换供应商'); return; }
       var isReset = !id;
       if (isReset && !st.bindingProviderId) { showToast('当前对话已在默认供应商上'); return; }
-      if (!isReset && st.bindingProviderId === id) return;
+      if (!isReset && st.bindingProviderId === id && !st.pendingProviderId) return;
       var targetProvider = findProvider(st, isReset ? (st.defaultProviderId || '__original__') : id);
       if (!targetProvider) { showToast('目标供应商不存在'); return; }
       openBindConfirm(st.threadId, isReset ? '' : id, targetProvider, isReset);
@@ -829,7 +869,9 @@
 
   // ---------- confirmation modal (secondary confirm before switching URL/key) ----------
   function openBindConfirm(threadId, providerId, provider, isReset) {
-    pendingConfirm = { threadId: threadId, providerId: providerId, provider: provider, isReset: !!isReset };
+    if (saving || !sameSelection(detectThread())) return;
+    pendingConfirm = { threadId: threadId, providerId: providerId, provider: provider, isReset: !!isReset,
+      cancel: !!(threadId && state.pendingProviderId && providerId === effectiveProviderId(state)) };
     renderConfirm();
   }
   function closeConfirm() {
@@ -855,6 +897,13 @@
       title = '设置新对话默认供应商';
       desc = '新对话将从第一条消息开始使用以下供应商';
       warnText = '此设置适用于尚未发送首条消息的新对话。已有对话保留当前供应商。';
+    } else if (c.cancel) {
+      title = '确认取消待切换';
+      desc = '此对话将继续使用以下供应商';
+      warnText = '取消后，下一轮仍使用当前供应商。';
+    } else if (state.speed && state.speed.running) {
+      title = '确认下一轮切换供应商';
+      warnText = '本轮继续使用当前供应商，结束或停止后切换。仅影响此对话。';
     }
     modal.innerHTML = '<div class="cp-modal-card" role="dialog" aria-modal="true">' +
       '<div class="cp-modal-title">' + title + '</div>' +
@@ -867,28 +916,35 @@
       '<div class="cp-modal-warn">' + esc(warnText) + '</div>' +
       '<div class="cp-modal-actions">' +
       '<button class="cp-btn" data-cp-confirm="cancel">取消</button>' +
-      '<button class="cp-btn primary" data-cp-confirm="ok">' + (!c.threadId ? '确认设置' : c.isReset ? '确认恢复' : '确认切换') + '</button>' +
+      '<button class="cp-btn primary" data-cp-confirm="ok">' + (!c.threadId ? '确认设置' : c.cancel ? '确认取消' : c.isReset ? '确认恢复' : '确认切换') + '</button>' +
       '</div></div>';
     modal.hidden = false;
     modal.querySelector('[data-cp-confirm="cancel"]').focus();
   }
   modal.addEventListener('click', function (ev) {
+    if (saving) return;
     if (ev.target === modal) { closeConfirm(); return; }
     var btn = ev.target && ev.target.closest ? ev.target.closest('[data-cp-confirm]') : null;
     if (!btn) return;
     var decision = btn.getAttribute('data-cp-confirm');
     if (decision === 'ok' && pendingConfirm) {
       var now = detectThread();
-      if (!state || now.pending || now.id !== state.threadId ||
-          (pendingConfirm.threadId && (pendingConfirm.threadId !== now.id || (state.speed && state.speed.running)))) {
+      if (!sameSelection(now) || (pendingConfirm.threadId && pendingConfirm.threadId !== state.threadId)) {
         closeConfirm();
         return;
       }
       if (pendingConfirm.threadId) {
-        send({ type: 'bindThread', threadId: pendingConfirm.threadId, providerId: pendingConfirm.providerId });
+        send({ type: 'bindThread', threadId: pendingConfirm.threadId, providerId: pendingConfirm.provider.id });
       } else {
-        send({ type: 'setDefaultProvider', providerId: pendingConfirm.providerId });
+        send({ type: 'setDefaultProvider', providerId: pendingConfirm.providerId,
+          draftClient: state.clientDraft ? state.clientThreadId : undefined });
       }
+      // Keep the overlay up across the bridge round trip. A fast Enter/click
+      // must not start the next turn with the previous binding.
+      saving = 'queued';
+      pendingConfirm = null;
+      modal.innerHTML = '<div class="cp-modal-card" role="status">正在保存供应商设置…</div>';
+      return;
     }
     closeConfirm();
   });
@@ -986,6 +1042,7 @@
     var effId = effectiveProviderId(st);
     var effName = providerNameOf(st, effId) || '—';
     var subParts = ['输出 ' + fmtInt(sp ? sp.output : 0)];
+    if (st.pendingProviderId) subParts.push('待切换 ' + providerNameOf(st, st.pendingProviderId));
     var others = 0;
     var list = st.activeThreads || [];
     for (var i = 0; i < list.length; i++) if (list[i].id !== st.threadId) others++;
@@ -1000,7 +1057,7 @@
       html = icon('layers', 16) + '<span class="hud-text"><span class="hud-provider">' + esc(effName) + '</span>' +
         (others ? '<span class="hud-sub">其他 ' + others + ' 个生成中</span>' : '') + '</span>' + icon('chevron', 15);
     }
-    if (st.pending) html = '正在识别对话…';
+    if (st.pending) html = esc(st.selectionError || '正在识别对话…');
     if (hud.__html !== html) {
       hud.innerHTML = html;
       hud.__html = html;
@@ -1011,20 +1068,24 @@
   window.__codexPluginDrain = function () {
     var actions = outbox.splice(0, outbox.length);
     var info = detectThread();
-    if (info.pending || (state && state.threadId !== info.id)) {
+    if (saving === 'queued') saving = 'sent';
+    if (!sameSelection(info)) {
       actions = actions.filter(function (a) {
         return a.type !== 'bindThread' && a.type !== 'setDefaultProvider';
       });
     }
     ui.threadTitle = info.title;
-    return { threadId: info.id, pending: !!info.pending, actions: actions,
+    return { threadId: info.id, clientThreadId: info.clientThreadId || '', hasMessages: !!info.hasMessages,
+      pending: !!info.pending, actions: actions,
       ccOpen: ui.panelOpen && ui.ccOpen && !info.pending,
       ccRevision: state && state.ccSwitch ? state.ccRevision : null };
   };
 
   window.__codexPluginApply = function (next) {
     if (!next || typeof next !== 'object') return;
-    if (state && (next.threadId !== state.threadId || next.pending !== state.pending)) {
+    if (saving === 'sent') { saving = ''; closeConfirm(); }
+    if (state && (next.threadId !== state.threadId || next.pending !== state.pending ||
+        next.clientThreadId !== state.clientThreadId || next.pendingProviderId !== state.pendingProviderId)) {
       closeConfirm();
       toggleQuick(false);
     }

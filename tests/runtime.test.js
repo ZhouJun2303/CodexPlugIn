@@ -361,6 +361,10 @@ experimental_bearer_token = "sk-second"
     }), 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
     assert.strictEqual(router.extractThreadId({ 'x-codex-thread-id': 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE' }), 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
     assert.strictEqual(router.extractThreadId({}), '');
+    const client = 'client-new-thread:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    assert.strictEqual(router.canonicalThreadId('codex:thread:local:' + client), '');
+    assert.strictEqual(router.extractThreadId({ 'x-codex-thread-id': 'local:' + client,
+      session_id: '11111111-2222-3333-4444-555555555555' }), '', 'never fall back from an unresolved explicit id');
     const dir = tmpDir('router');
     const store = new ProviderStore({ dataDir: dir });
     const orig = { id: '__original__', name: 'orig', kind: 'api_key', baseUrl: 'https://orig', key: 'k0' };
@@ -438,6 +442,12 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(seen[1].auth, 'Bearer k-b');
     assert.strictEqual(seen[1].account, undefined);
 
+    const url = 'http://127.0.0.1:' + gwPort + '/tok/responses';
+    assert.strictEqual((await fetch(url)).status, 426);
+    assert.strictEqual((await fetch(url, { method: 'POST', body: '{}' })).status, 409);
+    assert.strictEqual((await call(threadA, { 'x-codex-thread-id': threadB })).status, 409);
+    assert.strictEqual(seen.length, 2, 'unattributed and conflicting requests never reach either provider');
+
     const bad = await new Promise((resolve) => {
       const req = http.request({ host: '127.0.0.1', port: gwPort, path: '/wrong/responses', method: 'POST' }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
       req.end('x');
@@ -491,16 +501,16 @@ experimental_bearer_token = "sk-second"
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  await test('ui/runtime: bind requires stopped conversation, confirm modal, default tracking', () => {
+  await test('ui/runtime: switch confirmation, deferred binding and default tracking', () => {
     const ui = fs.readFileSync(path.join(RT, 'ui.js'), 'utf8');
     const plugin = fs.readFileSync(path.join(RT, 'plugin.js'), 'utf8');
     const css = fs.readFileSync(path.join(RT, 'ui.css'), 'utf8');
     assert.ok(ui.includes('cp-modal') && css.includes('#cp-modal'), 'confirm modal must exist');
     assert.ok(ui.includes('openBindConfirm') && ui.includes('data-cp-confirm="ok"'), 'modal confirm wiring');
-    assert.ok(ui.includes('当前对话正在生成中，停止后才能切换供应商'), 'ui running guard');
+    assert.ok(ui.includes('确认下一轮切换供应商'), 'explain deferred switch');
     assert.ok(ui.includes('新对话默认') && ui.includes('已与原配置合并'), 'default and merge labels');
     assert.ok(css.includes(':where(#cp-layer) button') && css.includes('color: var(--cp-primary-fg)'), 'button reset must not override primary text color');
-    assert.ok(plugin.includes('当前对话正在生成中，请等待对话停止后再切换供应商'), 'backend running guard');
+    assert.ok(plugin.includes('applyPendingSwitch'), 'backend defers a running turn');
     // HUD click opens the compact provider switcher only; full panel is reachable from it and from the sidebar entry.
     assert.ok(ui.includes('id: \'cp-quick\'') && css.includes('#cp-quick'), 'quick switch popover must exist');
     assert.ok(ui.includes('toggleQuick()') && ui.includes('open-panel') && ui.includes('详细面板'), 'HUD click -> quick popover -> detailed panel jump');
@@ -554,6 +564,35 @@ experimental_bearer_token = "sk-second"
     selectLocal();
     click(modal, { 'data-cp-confirm': 'ok' });
     assert.deepStrictEqual(drain(), [{ type: 'bindThread', threadId, providerId: 'cc:local' }]);
+
+    const client = 'client-new-thread:0b0a648c-2222-4333-8444-555555555555';
+    location.pathname = '/local/' + encodeURIComponent(client);
+    const running = { ...state, clientThreadId: client, threadId, speed: { running: true } };
+    window.__codexPluginApply(running);
+    selectLocal();
+    assert.match(modal.innerHTML, /确认下一轮切换供应商/);
+    assert.deepStrictEqual(drain(), []);
+    click(modal, { 'data-cp-confirm': 'cancel' });
+    assert.deepStrictEqual(drain(), []);
+    selectLocal();
+    click(modal, { 'data-cp-confirm': 'ok' });
+    assert.match(modal.innerHTML, /正在保存/);
+    assert.deepStrictEqual(drain(), [{ type: 'bindThread', threadId, providerId: 'cc:local' }]);
+    window.__codexPluginApply({ ...running, pendingProviderId: 'cc:local' });
+    assert.match(hud.innerHTML, /待切换 Local/);
+    hud.pointerdown({ button: 0, preventDefault() {} });
+    hud.pointerup({});
+    click(quick, { 'data-cp-quick-provider': '__original__' });
+    assert.match(modal.innerHTML, /确认取消待切换/);
+    click(modal, { 'data-cp-confirm': 'ok' });
+    assert.deepStrictEqual(drain(), [{ type: 'bindThread', threadId, providerId: '__original__' }]);
+    window.__codexPluginApply(running);
+    selectLocal();
+    location.pathname = '/local/00000000-2222-3333-4444-555555555555';
+    click(modal, { 'data-cp-confirm': 'ok' });
+    assert.deepStrictEqual(drain(), [], 'navigation invalidates the dialog');
+    location.pathname = '/local/' + threadId;
+    window.__codexPluginApply({ ...state, threadId });
 
     const panel = nodes['cp-panel'];
     click(quick, { 'data-cp-action': 'open-panel' });
@@ -778,7 +817,8 @@ experimental_bearer_token = "sk-second"
     left.nodes['cp-hud'].pointerdown({ button: 0, preventDefault() {} });
     left.nodes['cp-hud'].pointerup({});
     assert.match(left.nodes['cp-quick'].innerHTML, /切换当前对话供应商/);
-    assert.match(left.nodes['cp-quick'].innerHTML, /disabled/);
+    assert.match(left.nodes['cp-quick'].innerHTML, /确认后下一轮生效/);
+    assert.doesNotMatch(left.nodes['cp-quick'].innerHTML, /disabled/);
     assert.doesNotMatch(left.nodes['cp-quick'].innerHTML, /选择新对话供应商/);
     right.location.pathname = '/local/' + b;
     assert.strictEqual(render(right).threadId, b);
@@ -790,6 +830,23 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(render(left).pending, false);
     assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
     left.state.home = false;
+    for (const key of ['new-conversation', 'panel-new-conversation']) {
+      left.state.composer = [Object.assign(left.element(), { 'data-above-composer-conversation-id': key })];
+      assert.strictEqual(render(left).pending, false);
+      assert.strictEqual(render(left).threadId, '', 'draft beats the previous active sidebar row');
+    }
+    const client = 'client-new-thread:0b0a648c-2222-4333-8444-555555555555';
+    left.state.composer = [];
+    left.state.rows[0]['data-app-action-sidebar-thread-id'] = 'codex:thread:local:' + client;
+    const alias = render(left);
+    assert.strictEqual(alias.threadId, '');
+    assert.strictEqual(alias.clientThreadId, client);
+    left.state.rows[0]['data-sidebar-archive-thread-id'] = a;
+    assert.strictEqual(render(left).threadId, a);
+    left.state.composer = [Object.assign(left.element(), {
+      'data-above-composer-conversation-id': a, getClientRects: () => [], closest: () => left.element(),
+    })];
+    assert.strictEqual(render(left).threadId, a, 'empty:hidden portal in visible composer');
     left.state.rows = [];
     left.state.composer = [Object.assign(left.element(), { 'data-above-composer-conversation-id': b })];
     assert.strictEqual(render(left).threadId, b);
@@ -954,6 +1011,144 @@ experimental_bearer_token = "sk-second"
       assert.deepStrictEqual(fs.readdirSync(home), ['config.toml']);
     } finally {
       app.emit('will-quit');
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  await test('runtime: real SQLite aliases, speed, stop, queued switch, restart and concurrent HTTP routes', async () => {
+    const { DatabaseSync } = require('node:sqlite');
+    const { ThreadIdentities } = require('../inject/thread-identity');
+    const home = tmpDir('thread-alias');
+    const config = path.join(home, 'config.toml');
+    const client = 'client-new-thread:0b0a648c-1234-4123-8123-123456789abc';
+    const thread = '01a27ed2-2345-7123-8123-123456789abc';
+    const other = '01a27ede-2345-7123-8123-123456789abc';
+    const child = '01a27ed9-2345-7123-8123-123456789abc';
+    const draft = 'client-new-thread:19a4345d-2345-4123-8123-123456789abc';
+    const folder = path.join(home, 'sessions', '2025', '01', '10');
+    const rollout = path.join(folder, 'rollout-test-' + thread + '.jsonl');
+    const events = (type, turn_id, info, offset = 0) => fs.appendFileSync(rollout, JSON.stringify({
+      timestamp: new Date(Date.now() + offset).toISOString(), type: 'event_msg', payload: { type, turn_id, info },
+    }) + '\n');
+    const seen = [];
+    let app, hooks, endpoint, data, hold;
+    const servers = ['A', 'B'].map(tag => http.createServer((req, res) => {
+      seen.push([tag, req.headers.authorization]);
+      if (req.headers['x-hold']) { hold = res; res.write(tag); }
+      else res.end(tag);
+    }));
+    async function launch() {
+      const EventEmitter = require('node:events').EventEmitter;
+      app = Object.assign(new EventEmitter(), { whenReady: async () => {} });
+      const realRequire = require('module').createRequire(path.join(RT, 'plugin.js'));
+      const context = {
+        __dirname: RT, module: { exports: {} }, setTimeout, clearTimeout,
+        process: Object.assign(new EventEmitter(), { env: {}, pid: process.pid, versions: {} }),
+        require(name) {
+          if (name === 'electron') return { app };
+          if (name === './util') return { ...realRequire(name), DATA_DIR: home, codexHome: () => home, log() {} };
+          if (name === './ui-inject') return { installUiHooks(opts) {
+            hooks = opts;
+            return { install() {}, stop() {} };
+          } };
+          return realRequire(name);
+        },
+      };
+      require('vm').runInNewContext(fs.readFileSync(path.join(RT, 'plugin.js'), 'utf8'), context);
+      data = context.module.exports.profileDataDir(home);
+      context.module.exports.start();
+      await new Promise(resolve => setImmediate(resolve));
+      endpoint = parseToml(fs.readFileSync(config, 'utf8')).model_providers.codex_plugin.base_url + '/responses';
+    }
+    function tick(providerId, id = '') {
+      const entry = { threadId: id };
+      const actions = providerId ? [{ type: 'bindThread', threadId: thread, providerId }] : [];
+      hooks.onDrain({ clientThreadId: client, actions }, entry);
+      return hooks.buildState(entry);
+    }
+    const request = (session_id, extra) => fetch(endpoint, {
+      method: 'POST', body: '{}', headers: { session_id, ...extra }, signal: AbortSignal.timeout(4000),
+    });
+    const send = async id => (await request(id)).text();
+    try {
+      for (const server of servers) await new Promise(r => server.listen(0, '127.0.0.1', r));
+      fs.writeFileSync(config, 'model_provider = "a"\n' + servers.map((server, i) =>
+        '[model_providers.' + (i ? 'b' : 'a') + ']\nbase_url = "http://127.0.0.1:' + server.address().port +
+        '"\nexperimental_bearer_token = "key-' + (i ? 'B' : 'A') + '"\n').join(''));
+      const db = new DatabaseSync(path.join(home, '.codex-global-state.sqlite'));
+      try {
+        db.exec('CREATE TABLE settings (key TEXT, value TEXT)');
+        const insert = db.prepare('INSERT INTO settings VALUES (?, ?)');
+        insert.run('draft-thread-identities-v1', JSON.stringify({ 'new-conversation': draft }));
+        insert.run('thread-client-id-v1:local%3A' + thread, JSON.stringify(client));
+        assert.strictEqual(new ThreadIdentities(home).lookup(client), thread);
+        insert.run('client-thread-bindings-v1', JSON.stringify({ [client]: other }));
+        assert.strictEqual(new ThreadIdentities(home).lookup(client), null, 'conflicting maps fail closed');
+        db.exec("DELETE FROM settings WHERE key = 'client-thread-bindings-v1'");
+        insert.run('client-thread-bindings-v1', JSON.stringify({ [client]: thread }));
+      } finally { db.close(); }
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(rollout, JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n');
+      events('task_started', 'turn1', null, -4000);
+      events('token_count', 'turn1', { total_token_usage: { output_tokens: 120 } }, -1000);
+      await launch();
+      const fresh = { threadId: '' };
+      hooks.onDrain({ clientThreadId: draft }, fresh);
+      assert.strictEqual(hooks.buildState(fresh).pending, false);
+      assert.strictEqual(hooks.buildState(fresh).clientDraft, true);
+      hooks.onDrain({ clientThreadId: draft, hasMessages: true }, fresh);
+      assert.strictEqual(hooks.buildState(fresh).pending, true, 'draft metadata cannot override visible history');
+      const state = tick();
+      assert.strictEqual(state.threadId, thread);
+      assert.ok(state.speed.running && state.speed.rate > 0 && state.speed.output === 120);
+      assert.strictEqual(tick('cfg:b', other).pending, true);
+      assert.strictEqual(await send(thread), 'A');
+      assert.strictEqual(tick('cfg:b').pendingProviderId, 'cfg:b');
+      assert.strictEqual(await send('local:' + client), 'A', 'retry during same turn');
+      assert.strictEqual(tick('__original__').pendingProviderId, '', 'cancel pending switch');
+      assert.strictEqual(tick('cfg:b').bindingProviderId, '__original__');
+      app.emit('will-quit');
+      await launch();
+      assert.strictEqual(tick().pendingProviderId, 'cfg:b');
+      const open = await request(thread, { 'x-hold': '1' });
+      events('turn_aborted', 'turn1');
+      assert.strictEqual(tick().bindingProviderId, '__original__', 'wait for old HTTP response to close');
+      assert.strictEqual((await request(thread)).status, 503, 'no overlap across a turn boundary');
+      hold.end();
+      assert.strictEqual(await open.text(), 'A');
+      assert.deepStrictEqual(await Promise.all([send(thread), send(other)]), ['B', 'A']);
+      const count = seen.length;
+      assert.strictEqual((await request(thread, {
+        'x-codex-turn-metadata': JSON.stringify({ thread_id: thread, turn_id: 'turn1' }),
+      })).status, 409, 'late retry from the retired turn is blocked');
+      assert.strictEqual(seen.length, count);
+      const now = new Date();
+      const recent = path.join(home, 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
+      fs.mkdirSync(recent, { recursive: true });
+      fs.writeFileSync(path.join(recent, 'rollout-test-' + child + '.jsonl'), JSON.stringify({
+        type: 'session_meta', payload: { id: child, session_id: thread, parent_thread_id: thread, source: { subagent: { other: 'worker' } } },
+      }) + '\n');
+      assert.strictEqual(await send(child), 'B', 'child created after index inherits its parent, even on first request');
+      assert.strictEqual(tick().pendingProviderId, '');
+      assert.strictEqual(tick('__original__').bindingProviderId, '__original__', 'stopped switch is immediate');
+      assert.strictEqual(await send(thread), 'A');
+      assert.strictEqual(await send(child), 'A', 'previous child does not keep a stale provider');
+      events('task_started', 'turn2');
+      assert.strictEqual(tick('cfg:b').pendingProviderId, 'cfg:b');
+      events('task_complete', 'turn2');
+      events('task_started', 'turn3');
+      assert.strictEqual(await send(thread), 'B', 'next turn begins before UI poll');
+      app.emit('will-quit');
+      await launch();
+      assert.strictEqual(tick().bindingProviderId, 'cfg:b');
+      assert.strictEqual(await send(thread), 'B');
+      const saved = JSON.parse(fs.readFileSync(path.join(data, 'bindings.json'), 'utf8'));
+      assert.deepStrictEqual(saved.threads, { [thread]: 'cfg:b', [other]: '__original__' });
+      assert.deepStrictEqual(saved.pendingSwitches, {});
+      for (const [tag, auth] of seen) assert.strictEqual(auth, 'Bearer key-' + tag);
+    } finally {
+      app?.emit('will-quit');
+      for (const server of servers) { server.closeAllConnections(); server.close(); }
       fs.rmSync(home, { recursive: true, force: true });
     }
   });

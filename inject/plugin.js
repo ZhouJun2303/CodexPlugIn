@@ -20,6 +20,7 @@ const overlay = require('./config-overlay');
 const { ProviderStore, ORIGINAL_ID } = require('./provider-store');
 const ccswitch = require('./ccswitch');
 const router = require('./router');
+const { ThreadIdentities, canonicalThreadId, clientThreadId } = require('./thread-identity');
 const { createGateway } = require('./gateway');
 const { SpeedMeter } = require('./speed');
 const { installUiHooks } = require('./ui-inject');
@@ -44,6 +45,7 @@ function start() {
   if (!app) return;
 
   const codexHome = util.codexHome();
+  const identities = new ThreadIdentities(codexHome);
   const dataDir = profileDataDir(codexHome);
   let port = 0;
   const configFile = path.join(codexHome, 'config.toml');
@@ -63,6 +65,7 @@ function start() {
     ccRevision: 0,
   };
   const seenThreads = new Set();
+  const retiredTurns = new Map();
 
   let store = null;
   let storeReadyError = '';
@@ -224,11 +227,20 @@ function start() {
 
   // ---------- gateway ----------
 
-  function resolveRoute(headers) {
+  function resolveRoute(headers, request) {
     const s = ensureStore();
-    const route = router.resolveRoute(s, headers);
-    if (speed && route.threadId) speed.watch(route.threadId);
-    return route;
+    return router.resolveRoute(s, headers, request, identities, (source, turnId) => {
+      const thread = speed.ownerOf(source);
+      if (thread !== source) {
+        speed.watch(thread);
+        util.log('subtask route', 'thread=' + source, 'owner=' + thread);
+      }
+      applyPendingSwitch(thread, true);
+      if (turnId && turnId === retiredTurns.get(thread)) {
+        throw Object.assign(new Error('已停止的旧轮次不能重试到新供应商'), { status: 409 });
+      }
+      return thread;
+    });
   }
 
   gateway = createGateway({ port, token, resolveRoute });
@@ -237,6 +249,22 @@ function start() {
   // ---------- speed meter ----------
 
   speed = new SpeedMeter(codexHome);
+
+  function applyPendingSwitch(thread, routing = false) {
+    const change = store?.pendingSwitches[thread];
+    if (!change) return;
+    const meter = speed.refresh(thread);
+    // A gap between tool calls (or a speed timeout) is not a turn boundary.
+    if (!meter?.turnId || (meter.running && meter.turnId === change.turnId)) return;
+    if (gateway.activeThreads().includes(thread)) {
+      if (routing) throw Object.assign(new Error('上一轮请求尚未关闭，请稍后重试'), { status: 503 });
+      return;
+    }
+    store.bindThread(thread, change.providerId);
+    retiredTurns.set(thread, change.turnId);
+    util.log('binding activated', 'thread=' + thread, 'provider=' + change.providerId);
+    setNotice('对话 ' + thread.slice(0, 8) + ' 已切换到「' + providerName(change.providerId) + '」');
+  }
 
   // ---------- UI / state ----------
 
@@ -258,6 +286,10 @@ function start() {
     if (threadId && !entry.pending) {
       seenThreads.add(threadId);
       speed.watch(threadId);
+      try { applyPendingSwitch(threadId); } catch (err) {
+        if (entry.switchError !== err.message) setNotice('待切换供应商未生效：' + err.message);
+        entry.switchError = err.message;
+      }
     }
     const speeds = snapshot();
     let binding = '';
@@ -279,7 +311,11 @@ function start() {
       pending: !!entry.pending,
       ts: Date.now(),
       threadId,
+      clientThreadId: entry.clientThreadId || '',
+      clientDraft: !!entry.clientDraft,
+      selectionError: entry.selectionError || '',
       bindingProviderId: binding || '',
+      pendingProviderId: store?.pendingSwitches[threadId]?.providerId || '',
       defaultProviderId,
       providers,
       speed: speedFor,
@@ -305,6 +341,25 @@ function start() {
     entry.ccOpen = !!drained.ccOpen;
     entry.ccRevision = drained.ccRevision;
     const actions = Array.isArray(drained.actions) ? drained.actions : [];
+    const client = clientThreadId(drained.clientThreadId);
+    const direct = canonicalThreadId(entry.threadId);
+    entry.clientThreadId = client;
+    entry.clientDraft = false;
+    entry.selectionError = '';
+    if ((drained.clientThreadId && !client) || (entry.threadId && !direct)) entry.pending = true;
+    entry.threadId = direct;
+    if (client && !entry.pending) {
+      const mapped = identities.lookup(client, actions.some(a => a?.type === 'bindThread' || a?.type === 'setDefaultProvider'));
+      if (mapped === null || (mapped && direct && mapped !== direct)) {
+        entry.selectionError = '对话标识无法核实，请重新打开此对话';
+        entry.pending = true;
+      } else {
+        entry.threadId = mapped || direct;
+        entry.clientDraft = !entry.threadId && !drained.hasMessages && identities.drafts.has(client);
+        entry.pending = !entry.threadId && !entry.clientDraft;
+      }
+    }
+    if (entry.pending) entry.threadId = '';
     for (const action of actions) {
       if (!action || typeof action !== 'object' || typeof action.type !== 'string') continue;
       try {
@@ -331,21 +386,37 @@ function start() {
     const s = ensureStore();
     switch (action.type) {
       case 'bindThread': {
-        const thread = String(action.threadId || entry.threadId || '').toLowerCase();
+        const thread = String(action.threadId || '').toLowerCase();
         if (!UUID_RE.test(thread)) throw new Error('当前没有可绑定的对话');
         const providerId = String(action.providerId || '');
         if (entry.pending || thread !== entry.threadId) throw new Error('当前对话已变化，请重新选择');
-        speed.watch(thread);
-        const snap = snapshot();
-        if (snap[thread] && snap[thread].running) {
-          throw new Error('当前对话正在生成中，请等待对话停止后再切换供应商');
+        if (!state.gateway.ok || !state.overlayOk) throw new Error('本地网关未接管，无法切换供应商');
+        const meter = speed.refresh(thread);
+        const busy = meter?.running || gateway.activeThreads().includes(thread);
+        if (busy && !meter?.turnId) {
+          throw new Error('正在等待本轮标识，请稍后再切换供应商');
         }
-        s.bindThread(thread, providerId);
+        const previous = s.pendingSwitches[thread];
+        const priorProvider = s.getBinding(thread) || s.defaultProviderId;
+        s.bindThread(thread, providerId, busy ? meter.turnId : '');
+        if (s.pendingSwitches[thread]) {
+          setNotice('已保存，本轮结束或停止后切换到「' + providerName(s.pendingSwitches[thread].providerId) + '」');
+          break;
+        }
+        if (previous && priorProvider === s.getBinding(thread)) {
+          setNotice('已取消待切换，当前使用「' + providerName(s.getBinding(thread)) + '」');
+          break;
+        }
+        if (meter?.turnId && priorProvider !== s.getBinding(thread)) retiredTurns.set(thread, meter.turnId);
+        util.log('binding saved', 'thread=' + thread, 'provider=' + s.getBinding(thread));
         setNotice(`当前对话已切换到「${providerName(s.getBinding(thread))}」`);
         break;
       }
       case 'setDefaultProvider': {
         if (entry.pending) throw new Error('正在识别对话，请稍后重试');
+        if (action.draftClient && (!entry.clientDraft || action.draftClient !== entry.clientThreadId))
+          throw new Error('新对话已变化，请在当前对话中重新选择');
+        if (!state.gateway.ok || !state.overlayOk) throw new Error('本地网关未接管，无法切换供应商');
         const id = String(action.providerId || '');
         if (entry.threadId) seenThreads.add(entry.threadId);
         s.setDefaultProvider(id, [...seenThreads, ...speed.indexThreads()]);
@@ -416,6 +487,8 @@ function start() {
         safeStorage = null;
       }
       store = new ProviderStore({ dataDir, safeStorage, isBusy: (id) =>
+        Object.entries(store.pendingSwitches).some(([thread, change]) =>
+          change.providerId === id || store.getBinding(thread) === id) ||
         Object.entries(snapshot()).some(([thread, info]) => info.running &&
           (store.getBinding(thread) || store.defaultProviderId) === id) });
       const res = await listening;

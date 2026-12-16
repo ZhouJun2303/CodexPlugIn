@@ -2,13 +2,7 @@
 
 const { isPlainObject } = require('./util');
 const { ORIGINAL_ID } = require('./provider-store');
-
-function canonicalThreadId(value) {
-  if (typeof value !== 'string') return '';
-  const s = value.trim().toLowerCase().replace(/^(?:codex:thread:)?local:(?:[^:\s]+:)?/, '');
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s)) return '';
-  return s;
-}
+const { canonicalThreadId, clientThreadId } = require('./thread-identity');
 
 function decodeTurnMetadata(raw) {
   if (raw === undefined || raw === null || raw === '') return {};
@@ -25,27 +19,34 @@ function decodeTurnMetadata(raw) {
   return {};
 }
 
-function extractThreadId(headers) {
+function extractRequest(headers, identities) {
   const h = {};
   for (const [k, v] of Object.entries(headers || {})) h[String(k).toLowerCase()] = v;
   const metadata = decodeTurnMetadata(h['x-codex-turn-metadata']);
   // Prefer the per-request turn metadata; session_id is a broader session scope and may
   // legitimately differ (e.g. forked/child threads that still belong to the parent chat).
-  const candidates = [
-    metadata.thread_id,
-    metadata.threadId,
-    h['x-codex-thread-id'],
-    h['session_id'],
-  ];
-  for (const c of candidates) {
-    const id = canonicalThreadId(typeof c === 'string' ? c : '');
-    if (id) return id;
+  const explicit = [metadata.thread_id, metadata.threadId, h['x-codex-thread-id']]
+    .filter(value => value != null && value !== '');
+  const candidates = explicit.length ? explicit : [h.session_id ?? h['session-id']];
+  let thread = '';
+  for (const value of candidates) {
+    const id = canonicalThreadId(value) || (clientThreadId(value) && identities?.lookup(value));
+    if (!id || (thread && id !== thread)) return { threadId: '' };
+    thread = id;
   }
-  return '';
+  return { threadId: thread, turnId: metadata.turn_id || metadata.turnId };
 }
 
-function resolveRoute(store, headers) {
-  const threadId = extractThreadId(headers);
+function extractThreadId(headers, identities) {
+  return extractRequest(headers, identities).threadId;
+}
+
+function resolveRoute(store, headers, request, identities, resolveOwner) {
+  const { threadId: sourceId, turnId } = extractRequest(headers, identities);
+  const threadId = sourceId && resolveOwner ? resolveOwner(sourceId, turnId) : sourceId;
+  if (!threadId && request?.requiresThread !== false) {
+    throw Object.assign(new Error('无法确认请求所属对话，已停止转发，请重新打开对话后重试'), { status: 409 });
+  }
   const binding = threadId && store.getBinding(threadId);
   const providerId = binding || store.defaultProviderId || ORIGINAL_ID;
   const provider = store.getProvider(providerId);

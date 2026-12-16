@@ -39,8 +39,17 @@ function createGateway(options) {
       sendJson(res, 404, { error: { message: 'not found', type: 'codex_plugin_error' } });
       return;
     }
+    const suffix = parsed.pathname.slice(prefix.length) || '/';
+    // WebSocket preflights have no conversation and must not hit the default
+    // upstream. Codex retries over the HTTP/SSE transport configured here.
+    if (req.method === 'GET' && /^\/(?:v1\/)?responses\/?$/.test(suffix)) {
+      sendJson(res, 426, { error: { message: 'Use HTTP POST for Responses', type: 'codex_plugin_error' } });
+      return;
+    }
+    const requiresThread = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
     let route;
-    try { route = resolveRoute(req.headers); } catch (e) {
+    try { route = resolveRoute(req.headers, { requiresThread }); } catch (e) {
+      log('gateway route rejected', req.method, e.status || 400);
       sendJson(res, e.status || 400, { error: { message: e.message, type: 'codex_plugin_error' } });
       return;
     }
@@ -58,7 +67,6 @@ function createGateway(options) {
       sendJson(res, 502, { error: { message: `供应商 ${provider.name} 缺少 API Key`, type: 'codex_plugin_error' } });
       return;
     }
-    const suffix = parsed.pathname.slice(prefix.length) || '/';
     const basePath = upstream.pathname.replace(/\/+$/, '');
     const fullPath = basePath + (suffix.startsWith('/') ? suffix : '/' + suffix);
 

@@ -54,6 +54,7 @@ class ProviderStore {
     this.settingsFile = path.join(this.dataDir, 'settings.json');
     this.providers = [];
     this.bindings = {};
+    this.pendingSwitches = {};
     this.settings = { hudVisible: true, entrySpeedVisible: true };
     this.defaultProviderId = ORIGINAL_ID;
     this.runtimeProviders = [];
@@ -96,6 +97,12 @@ class ProviderStore {
     if (bindings && util.isPlainObject(bindings.threads)) {
       for (const [thread, providerId] of Object.entries(bindings.threads)) {
         if (typeof thread === 'string' && typeof providerId === 'string') this.bindings[thread.toLowerCase()] = providerId;
+      }
+      for (const [thread, change] of Object.entries(bindings.pendingSwitches || {})) {
+        if (THREAD_ID.test(thread) && this.bindings[thread] && typeof change?.providerId === 'string' &&
+            change.providerId && typeof change.turnId === 'string' && change.turnId) {
+          this.pendingSwitches[thread] = { providerId: change.providerId, turnId: change.turnId };
+        }
       }
     }
     const settings = util.readJson(this.settingsFile, null);
@@ -148,9 +155,10 @@ class ProviderStore {
     this.defaultProviderId = defaultProviderId;
   }
 
-  saveBindings(threads = this.bindings) {
-    util.writeJsonAtomic(this.bindingsFile, { version: 1, threads });
+  saveBindings(threads = this.bindings, pendingSwitches = this.pendingSwitches) {
+    util.writeJsonAtomic(this.bindingsFile, { version: 1, threads, pendingSwitches });
     this.bindings = threads;
+    this.pendingSwitches = pendingSwitches;
   }
 
   saveSettings() {
@@ -249,12 +257,23 @@ class ProviderStore {
     return this.bindings[String(threadId).toLowerCase()] || '';
   }
 
-  bindThread(threadId, providerId) {
+  bindThread(threadId, providerId, afterTurn = '') {
     const thread = String(threadId || '').trim().toLowerCase();
     if (!THREAD_ID.test(thread)) throw new Error('当前对话 ID 无效');
     if (!providerId) providerId = this.defaultProviderId;
     if (!this.getProvider(providerId)) throw new Error('供应商不存在');
-    if (this.getBinding(thread) !== providerId) this.saveBindings({ ...this.bindings, [thread]: providerId });
+    const current = this.getBinding(thread);
+    if (current === providerId && !this.pendingSwitches[thread]) return;
+    const pending = { ...this.pendingSwitches };
+    const threads = { ...this.bindings };
+    if (afterTurn && providerId !== (current || this.defaultProviderId)) {
+      threads[thread] = current || this.defaultProviderId;
+      pending[thread] = { providerId, turnId: afterTurn };
+    } else {
+      threads[thread] = providerId;
+      delete pending[thread];
+    }
+    this.saveBindings(threads, pending);
   }
 
   setPrefs(patch) {

@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { log } = require('./util');
+const { canonicalThreadId } = require('./thread-identity');
 
 function readTokens(usage) {
   if (!usage || typeof usage !== 'object') return null;
@@ -78,6 +79,7 @@ class TurnMeter {
         let delta;
         if (this.cumulative != null && total != null && total >= this.cumulative) delta = total - this.cumulative;
         else if (last != null) delta = last;
+        else if (this.cumulative == null && total != null) delta = total;
         if (total != null) this.cumulative = total;
         if (!this.running || delta == null || !(delta > 0) || at < this.previous) break;
         this.intervals.push({ from: this.previous, to: at, tokens: delta });
@@ -168,10 +170,32 @@ class SpeedMeter {
       if (session.id === id) { this.watched.set(id, file); return; }
     }
     if (now - this.lastIndex >= 30000) this.indexThreads(now);
-    const file = this.index.get(id);
+    let file = this.index.get(id);
+    // The first request can precede the next poll and the 30s history index.
+    if (!file) {
+      for (const dir of this._folders(now)) {
+        let names;
+        try { names = fs.readdirSync(dir); } catch { continue; }
+        const name = names.find(n => n.startsWith('rollout-') && n.endsWith('-' + id + '.jsonl'));
+        if (name) { file = path.join(dir, name); break; }
+      }
+    }
     if (!file) return;
     this._readFile(file, now);
     if (this.sessions.get(file)?.id === id) this.watched.set(id, file);
+  }
+
+  // A stop or a new turn can land between the periodic poll and confirmation.
+  refresh(id, now = Date.now()) {
+    this.watch(id, now);
+    const file = this.watched.get(id);
+    if (file) this._readFile(file, now);
+    return this.sessions.get(file)?.meter;
+  }
+
+  ownerOf(id) {
+    this.watch(id);
+    return this.sessions.get(this.watched.get(id))?.owner || id;
   }
 
   poll(now = Date.now()) {
@@ -210,6 +234,7 @@ class SpeedMeter {
       session.offset = 0;
       session.skipLine = false;
       session.id = '';
+      session.owner = '';
       session.meter = null;
     }
     if (stat.size === session.offset) return;
@@ -254,9 +279,17 @@ class SpeedMeter {
       if (!line.includes('"session_meta"')) return;
       try {
         const entry = JSON.parse(line);
+        if (entry.type !== 'session_meta') return;
         const id = entry && entry.payload && typeof entry.payload.id === 'string' ? entry.payload.id.toLowerCase() : '';
         if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) return;
         session.id = id;
+        // Only an explicit subagent relationship joins a parent conversation.
+        // A fork, or an unrelated chat sharing a session header, stays isolated.
+        const parent = canonicalThreadId(entry.payload.parent_thread_id);
+        const root = canonicalThreadId(entry.payload.session_id);
+        if (entry.payload.source?.subagent && parent && parent !== id && root && root !== id) {
+          session.owner = root;
+        }
         session.meter = new TurnMeter(id);
       } catch (_) { /* ignore malformed line */ }
       return;
