@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { spawnSync } = require('child_process');
 
 const HOME = os.homedir();
 const LOCAL_APP_DATA = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
@@ -79,6 +80,54 @@ function codexHome() {
   return env && env.trim() ? path.resolve(env.trim()) : path.join(HOME, '.codex');
 }
 
+// DPAPI fallback for when Electron's safeStorage binding is unavailable. The
+// secret travels over stdin, never on the PowerShell command line.
+const DPAPI_PREFIX = "Add-Type -AssemblyName System.Security; $ErrorActionPreference='Stop'; $b=[Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); $o=[System.Security.Cryptography.ProtectedData]::";
+const DPAPI_PROTECT_CMD = DPAPI_PREFIX + "Protect($b,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([Convert]::ToBase64String($o))";
+const DPAPI_UNPROTECT_CMD = DPAPI_PREFIX + "Unprotect($b,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([Convert]::ToBase64String($o))";
+
+function runDpapi(command, input) {
+  if (process.platform !== 'win32') return null;
+  try {
+    const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', command], {
+      input,
+      encoding: 'utf8',
+      timeout: 15000,
+      windowsHide: true,
+    });
+    if (res.status !== 0 || !res.stdout) return null;
+    return res.stdout.trim() || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function dpapiProtect(plain) {
+  if (typeof plain !== 'string' || !plain) return null;
+  return runDpapi(DPAPI_PROTECT_CMD, Buffer.from(plain, 'utf8').toString('base64'));
+}
+
+function dpapiUnprotect(cipherBase64) {
+  if (!cipherBase64) return null;
+  const out = runDpapi(DPAPI_UNPROTECT_CMD, cipherBase64);
+  if (!out) return null;
+  try { return Buffer.from(out, 'base64').toString('utf8'); } catch (_) { return null; }
+}
+
+// Repairs config paths left pointing at deleted temporary test copies
+// (...\AppData\Local\Temp\cp-launch-*\app\resources) so they use the running app's resources.
+function sanitizeStaleResourcePaths(text, resourcesPath) {
+  if (!text || !resourcesPath) return text;
+  try {
+    const escapedRes = resourcesPath.replace(/\\/g, '\\\\');
+    const doublePat = /[A-Za-z]:\\\\Users\\\\[^\\"\r\n]+\\\\AppData\\\\Local\\\\Temp\\\\cp-launch-[^\\"\r\n]+\\\\app\\\\resources/gi;
+    const singlePat = /[A-Za-z]:\\Users\\[^\\'\r\n]+\\AppData\\Local\\Temp\\cp-launch-[^\\'\r\n]+\\app\\resources/gi;
+    return text.replace(doublePat, () => escapedRes).replace(singlePat, () => resourcesPath);
+  } catch (_) {
+    return text;
+  }
+}
+
 module.exports = {
   HOME,
   LOCAL_APP_DATA,
@@ -95,4 +144,7 @@ module.exports = {
   randomToken,
   isPlainObject,
   codexHome,
+  dpapiProtect,
+  dpapiUnprotect,
+  sanitizeStaleResourcePaths,
 };

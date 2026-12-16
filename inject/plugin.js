@@ -104,6 +104,17 @@ function start() {
     }
   }
 
+  function realResourcesPath() {
+    const res = process.resourcesPath || '';
+    const m = /\\CodexPlugIn\\app\\([^\\]+)\\app\\resources$/i.exec(res);
+    if (m) {
+      const pf = process.env.ProgramFiles || 'C:\\Program Files';
+      const real = path.join(pf, 'WindowsApps', m[1], 'app', 'resources');
+      try { if (fs.existsSync(real)) return real; } catch (_) { /* fall through */ }
+    }
+    return res;
+  }
+
   function applyConfigOverlay(reason) {
     const raw = readConfigRaw();
     let baseText;
@@ -120,6 +131,7 @@ function start() {
       baseText = raw;
       existed = true;
     }
+    baseText = util.sanitizeStaleResourcePaths(baseText, realResourcesPath());
     const parsed = parseTomlSafe(baseText);
     if (!parsed.ok) throw new Error('config.toml 解析失败：' + (parsed.error && parsed.error.message));
     let authJson = null;
@@ -358,7 +370,16 @@ function start() {
 
   app.whenReady().then(() => {
     try {
-      store = new ProviderStore({ dataDir: util.DATA_DIR, safeStorage: electron.safeStorage || null });
+      let safeStorage = null;
+      try {
+        safeStorage = electron.safeStorage || null;
+        if (safeStorage && typeof safeStorage.isEncryptionAvailable !== 'function') safeStorage = null;
+        if (safeStorage && !safeStorage.isEncryptionAvailable()) safeStorage = null;
+      } catch (e) {
+        util.log('safeStorage unavailable, using DPAPI fallback:', e.message);
+        safeStorage = null;
+      }
+      store = new ProviderStore({ dataDir: util.DATA_DIR, safeStorage });
       if (pending.analysis) store.setRuntimeProviders(pending.analysis.original, pending.analysis.candidates);
       util.log('store ready: providers=', store.providers.length, 'default=', store.defaultProviderId, 'settings=', JSON.stringify(store.settings));
     } catch (e) {

@@ -35,6 +35,32 @@ public static class PackageLocator
         }
 
         var merged = MergeByLocation(raw);
+        if (state != null && (overrideDirectories == null || overrideDirectories.Count == 0))
+        {
+            // Keep copy-mode records visible even after the original Store package is updated
+            // or removed, so the user can still see and restore the independent copy.
+            foreach (var rec in state.Installs)
+            {
+                if (!string.Equals(rec.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase)) continue;
+                bool present = merged.Any(i =>
+                    string.Equals(i.Id, rec.Id, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(NormalizePath(i.AsarPath), NormalizePath(rec.AsarPath), StringComparison.OrdinalIgnoreCase));
+                if (present) continue;
+                merged.Add(new CodexInstallation
+                {
+                    Id = rec.Id,
+                    Source = "CopyRecord",
+                    PackageFullName = rec.PackageFullName,
+                    PackageFamilyName = rec.PackageFamilyName,
+                    Version = rec.Version,
+                    InstallLocation = rec.InstallLocation,
+                    AppDir = rec.AppDir,
+                    ExePath = rec.ExePath,
+                    AsarPath = rec.AsarPath,
+                    WebviewAsarPath = Path.Combine(rec.AppDir, "resources", "webview.asar"),
+                });
+            }
+        }
         foreach (var inst in merged) Evaluate(inst, state);
 
         return merged
@@ -305,10 +331,9 @@ if ($items.Count -eq 0) {
 
     private static void EvaluateCopyRecord(CodexInstallation inst, InstalledPatchRecord rec, PatchManifest? manifest)
     {
-        var recManifest = PatchManifest.MatchById(rec.ManifestId);
+        var recManifest = PatchManifest.MatchById(rec.ManifestId) ?? manifest;
+        inst.Manifest = recManifest;
         if (string.IsNullOrEmpty(inst.Version) && !string.IsNullOrEmpty(rec.Version)) inst.Version = rec.Version;
-        bool asarOrig = string.Equals(inst.AsarSha256, rec.OriginalAsarSha256, StringComparison.OrdinalIgnoreCase);
-        bool exeOrig = string.Equals(inst.ExeSha256, rec.OriginalExeSha256, StringComparison.OrdinalIgnoreCase);
 
         bool copyOk = false;
         if (!string.IsNullOrEmpty(rec.CopyAppDir) && Directory.Exists(rec.CopyAppDir))
@@ -324,18 +349,22 @@ if ($items.Count -eq 0) {
             catch { copyOk = false; }
         }
 
-        if (!(asarOrig && exeOrig))
-        {
-            inst.State = InstallState.Modified;
-            inst.Manifest = recManifest ?? manifest;
-            inst.Reason = "Codex 原安装已变化（可能已更新），独立副本不可用；请执行一键恢复后重新注入";
-            return;
-        }
+        bool asarOrig = string.Equals(inst.AsarSha256, rec.OriginalAsarSha256, StringComparison.OrdinalIgnoreCase);
+        bool exeOrig = string.Equals(inst.ExeSha256, rec.OriginalExeSha256, StringComparison.OrdinalIgnoreCase);
+        bool sourceIntact = asarOrig && exeOrig;
+
         if (copyOk)
         {
             inst.State = InstallState.Injected;
-            inst.Manifest = recManifest ?? manifest;
-            inst.Reason = "已注入（独立副本：原商店安装未改动，请用「Codex 插件版」快捷方式启动）";
+            inst.Reason = sourceIntact
+                ? "已注入（独立副本：原商店安装未改动，请用「Codex 插件版」快捷方式启动）"
+                : "已注入（独立完整副本仍可用；原商店安装已更新/移除，请继续用「Codex 插件版」快捷方式）";
+            return;
+        }
+        if (!sourceIntact)
+        {
+            inst.State = InstallState.Modified;
+            inst.Reason = "独立副本缺失或不完整，且原商店安装已变化；请执行一键恢复清理后重新注入";
             return;
         }
         inst.State = InstallState.Ready;
@@ -348,6 +377,29 @@ if ($items.Count -eq 0) {
         try
         {
             inst.Manifest = null;
+            var rec = state?.Installs.FirstOrDefault(r =>
+                string.Equals(NormalizePath(r.AsarPath), NormalizePath(inst.AsarPath), StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(r.Id, inst.Id, StringComparison.OrdinalIgnoreCase));
+
+            if (rec != null && string.Equals(rec.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase))
+            {
+                bool sourceFiles = File.Exists(inst.ExePath) && File.Exists(inst.AsarPath);
+                inst.AsarSha256 = "";
+                inst.ExeSha256 = "";
+                if (sourceFiles)
+                {
+                    try
+                    {
+                        inst.AsarSha256 = AsarUtil.Sha256File(inst.AsarPath);
+                        inst.ExeSha256 = AsarUtil.Sha256File(inst.ExePath);
+                    }
+                    catch { sourceFiles = false; }
+                }
+                var recManifest = PatchManifest.MatchById(rec.ManifestId) ?? PatchManifest.MatchByVersion(inst.Version);
+                EvaluateCopyRecord(inst, rec, recManifest);
+                return;
+            }
+
             if (!File.Exists(inst.ExePath) || !File.Exists(inst.AsarPath) || !File.Exists(inst.WebviewAsarPath))
             {
                 inst.State = InstallState.Invalid;
@@ -357,10 +409,6 @@ if ($items.Count -eq 0) {
             inst.AsarSha256 = AsarUtil.Sha256File(inst.AsarPath);
             inst.ExeSha256 = AsarUtil.Sha256File(inst.ExePath);
 
-            var rec = state?.Installs.FirstOrDefault(r =>
-                string.Equals(NormalizePath(r.AsarPath), NormalizePath(inst.AsarPath), StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(r.Id, inst.Id, StringComparison.OrdinalIgnoreCase));
-
             var manifest = !string.IsNullOrEmpty(inst.Version)
                 ? PatchManifest.MatchByVersion(inst.Version)
                 : PatchManifest.All.FirstOrDefault(m =>
@@ -369,11 +417,6 @@ if ($items.Count -eq 0) {
 
             if (rec != null)
             {
-                if (string.Equals(rec.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase))
-                {
-                    EvaluateCopyRecord(inst, rec, manifest);
-                    return;
-                }
                 var recManifest = PatchManifest.MatchById(rec.ManifestId);
                 if (string.IsNullOrEmpty(inst.Version) && !string.IsNullOrEmpty(rec.Version)) inst.Version = rec.Version;
                 bool asarPatched = string.Equals(inst.AsarSha256, rec.PatchedAsarSha256, StringComparison.OrdinalIgnoreCase);

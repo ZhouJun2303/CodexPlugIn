@@ -33,7 +33,23 @@ public sealed class PatchManifest
         PluginDir = ".codex-plugin",
     };
 
-    public static readonly PatchManifest[] All = { V26_1212_4238_0 };
+    public static readonly PatchManifest V26_1212_5370_0 = new()
+    {
+        Id = "codex-26.1212.5370.0",
+        PackageName = "OpenAI.Codex",
+        Version = "26.1212.5370.0",
+        AboutVersion = "26.1212.41730",
+        OriginalAsarSha256 = "80f5d251062d8a168822ff00dfaf1af066ec4d86200948a351f62bd83300f688",
+        OriginalExeSha256 = "ac1a459eca181fe8418f7246e69918be5d1125955f5314d05b4d22adfba24568",
+        OriginalAsarSize = 29280957,
+        OriginalExeSize = 5079856,
+        OriginalHeaderSha256 = "b22e21a2df5df833e26d905d0b48c4c1d9dbe63c96583f93757e27b9b2b5f1fc",
+        MainEntryPath = ".vite/build/early-bootstrap.js",
+        HookLine = "try{require(\"../../.codex-plugin/bootstrap.js\");}catch(e){try{console.error(\"[codex-plugin] hook\",e);}catch(_){}};\n",
+        PluginDir = ".codex-plugin",
+    };
+
+    public static readonly PatchManifest[] All = { V26_1212_4238_0, V26_1212_5370_0 };
 
     public static PatchManifest? MatchByVersion(string version)
         => All.FirstOrDefault(m => string.Equals(m.Version, version, StringComparison.OrdinalIgnoreCase));

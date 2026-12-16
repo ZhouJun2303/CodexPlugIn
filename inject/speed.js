@@ -22,6 +22,17 @@ class TurnMeter {
     this.output = 0;
     this.sampled = false;
     this.lastEvent = 0;
+    this.completedTokens = 0;
+    this.completedMs = 0;
+    this.finalized = true;
+  }
+
+  _finalize(at) {
+    if (this.finalized) return;
+    const end = Math.max(this.started, Number.isFinite(at) ? at : (this.lastEvent || this.started));
+    this.completedTokens += this.output;
+    this.completedMs += Math.max(0, end - this.started);
+    this.finalized = true;
   }
 
   accept(entry) {
@@ -34,6 +45,7 @@ class TurnMeter {
       case 'task_started':
       case 'turn_started':
         if (this.running && id != null && this.turnId === id) break;
+        if (!this.finalized) this._finalize(this.lastEvent || at);
         this.intervals = [];
         this.started = at;
         this.previous = at;
@@ -41,13 +53,22 @@ class TurnMeter {
         this.sampled = false;
         this.output = 0;
         this.turnId = id;
+        this.finalized = false;
         break;
       case 'task_complete':
       case 'turn_complete':
+        if (id == null || this.turnId == null || id === this.turnId) {
+          this.running = false;
+          this._finalize(at);
+        }
+        break;
       case 'turn_aborted':
       case 'task_aborted':
       case 'turn_failed':
-        if (id == null || this.turnId == null || id === this.turnId) this.running = false;
+        if (id == null || this.turnId == null || id === this.turnId) {
+          this.running = false;
+          this._finalize(at);
+        }
         break;
       case 'token_count': {
         const info = p.info;
@@ -82,6 +103,19 @@ class TurnMeter {
     }
     const span = Math.min(60, Math.max(1, (now - this.started) / 1000));
     return tokens / span;
+  }
+
+  // Overall average across every turn seen in this session so far:
+  // total output tokens / total elapsed task time (completed turns + current live turn).
+  average(now) {
+    const liveTokens = this.finalized ? 0 : this.output;
+    const liveMs = this.finalized ? 0 : Math.max(0, now - this.started);
+    const tokens = this.completedTokens + liveTokens;
+    if (!(tokens > 0)) return 0;
+    let ms = this.completedMs + liveMs;
+    if (!this.finalized && ms <= 0) ms = Math.max(1000, now - this.started);
+    if (ms <= 0) return 0;
+    return tokens / Math.max(1, ms / 1000);
   }
 }
 
@@ -188,6 +222,7 @@ class SpeedMeter {
       const active = m.running && now - m.lastEvent <= 600000;
       out[session.id] = {
         rate: active ? m.rate(now) : 0,
+        avg: m.average(now),
         running: active,
         sampled: m.sampled,
         output: m.output,

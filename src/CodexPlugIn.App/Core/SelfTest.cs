@@ -7,7 +7,7 @@ namespace CodexPlugIn.Core;
 
 public static class SelfTest
 {
-    public static int Run(Action<string> output)
+    public static int Run(Action<string> output, IReadOnlyList<string>? overrideDirectories = null)
     {
         int passed = 0;
         int failed = 0;
@@ -46,7 +46,7 @@ public static class SelfTest
 
         try
         {
-            string detail = TestRealInstallation(output);
+            string detail = TestRealInstallation(output, overrideDirectories);
             if (detail.StartsWith("FAIL", StringComparison.Ordinal)) Fail("real installation patch (in-memory)", detail[5..].TrimStart(' ', ':'));
             else Ok("real installation patch (in-memory)", detail);
         }
@@ -54,7 +54,7 @@ public static class SelfTest
 
         try
         {
-            var installs = PackageLocator.Locate(PatchStateStore.Load());
+            var installs = PackageLocator.Locate(PatchStateStore.Load(), overrideDirectories);
             var lines = installs.Select(i => $"{i.StateLabel}: {i.DisplayName} [{i.Version}] @ {i.InstallLocation}");
             Ok("auto-detect installations", installs.Count == 0 ? "none detected" : string.Join(" | ", lines));
         }
@@ -226,18 +226,27 @@ public static class SelfTest
                 detail = "source installation was modified";
                 return false;
             }
+            foreach (var entry in Directory.EnumerateFileSystemEntries(dstApp, "*", SearchOption.AllDirectories))
+            {
+                if ((File.GetAttributes(entry) & FileAttributes.ReparsePoint) != 0)
+                {
+                    detail = "mirror contains a link/reparse point (must be fully self-contained): " + entry;
+                    return false;
+                }
+            }
+            // Remove the source tree to prove the mirror no longer depends on the original package.
+            CopyInjector.DeleteTreeSafe(Path.Combine(root, "src"));
+            if (Read("resources/native/windows-updater.node") != "node-binary" ||
+                Read("resources/app.asar.unpacked/node_modules/x/index.js") != "unpacked-x" ||
+                Read("locales/zh-CN.pak") != "pak-data")
+            {
+                detail = "mirror files vanished after source removal";
+                return false;
+            }
 
             CopyInjector.DeleteTreeSafe(dstApp);
             if (Directory.Exists(dstApp)) { detail = "copy destination still exists after cleanup"; return false; }
-            if (!File.Exists(Path.Combine(srcApp, "ChatGPT.exe")) ||
-                File.ReadAllText(Path.Combine(srcApp, "resources", "app.asar")) != "orig-asar" ||
-                File.ReadAllText(Path.Combine(srcApp, "locales", "zh-CN.pak")) != "pak-data" ||
-                !File.Exists(Path.Combine(srcApp, "resources", "app.asar.unpacked", "node_modules", "x", "index.js")))
-            {
-                detail = "cleanup followed a link and damaged the source tree";
-                return false;
-            }
-            detail = "patched exe/asar applied, other files linked or copied, cleanup preserved source";
+            detail = "patched exe/asar applied, mirror fully copied & independent, cleanup OK";
             return true;
         }
         finally
@@ -309,34 +318,40 @@ public static class SelfTest
         return true;
     }
 
-    private static string TestRealInstallation(Action<string> output)
+    private static string TestRealInstallation(Action<string> output, IReadOnlyList<string>? overrideDirectories)
     {
         var state = PatchStateStore.Load();
-        var installs = PackageLocator.Locate(state);
-        var install = installs.FirstOrDefault(i => i.State == InstallState.Ready);
-        if (install == null)
+        var installs = PackageLocator.Locate(state, overrideDirectories);
+        var ready = installs.Where(i => i.State == InstallState.Ready).ToList();
+        if (ready.Count == 0)
         {
             output("SKIP  real installation: no Ready (original, supported) installation found");
             return "skipped (no supported original installation available)";
         }
-        var manifest = install.Manifest!;
-        var sw = Stopwatch.StartNew();
-        byte[] asar = File.ReadAllBytes(install.AsarPath);
-        byte[] exe = File.ReadAllBytes(install.ExePath);
-        if (!AsarValidator.ValidateStructure(asar, out string se)) return "FAIL: original structure: " + se;
-        if (!AsarValidator.ValidateIntegrity(asar, out string ie)) return "FAIL: original integrity: " + ie;
-
         var runtimeFiles = RuntimeResources.LoadAll();
-        var built = PatchBuilder.Build(asar, exe, manifest, runtimeFiles, "2000-01-01T00:00:00.0000000Z");
-        if (built.PatchedExeSize != exe.LongLength) return "FAIL: patched exe size changed";
-        if (!PatchBuilder.ContainsBytes(built.PatchedExe, Encoding.ASCII.GetBytes(built.NewHeaderSha256))) return "FAIL: new header hash missing in patched exe";
-        if (PatchBuilder.ContainsBytes(built.PatchedExe, Encoding.ASCII.GetBytes(manifest.OriginalHeaderSha256))) return "FAIL: old header hash still present in patched exe";
-        var layout = AsarLayout.Parse(built.PatchedAsar);
-        if (layout.Find(".codex-plugin/bootstrap.js") == null) return "FAIL: bootstrap.js missing from patched asar";
-        string mainText = Encoding.UTF8.GetString(AsarUtil.ReadFileBytes(layout, layout.Find(manifest.MainEntryPath)!));
-        if (!mainText.StartsWith(manifest.HookLine, StringComparison.Ordinal)) return "FAIL: hook not at start of main entry";
+        var parts = new List<string>();
+        foreach (var install in ready)
+        {
+            var manifest = install.Manifest!;
+            var sw = Stopwatch.StartNew();
+            byte[] asar = File.ReadAllBytes(install.AsarPath);
+            byte[] exe = File.ReadAllBytes(install.ExePath);
+            if (!AsarValidator.ValidateStructure(asar, out string se)) return "FAIL: original structure: " + se;
+            if (!AsarValidator.ValidateIntegrity(asar, out string ie)) return "FAIL: original integrity: " + ie;
 
-        sw.Stop();
-        return $"OK in {sw.ElapsedMilliseconds} ms — asar {asar.LongLength} → {built.PatchedAsarSize} bytes (+{built.PatchedAsarSize - asar.LongLength}), added {built.AddedFileCount} files, header {built.NewHeaderSha256[..12]}…";
+            var built = PatchBuilder.Build(asar, exe, manifest, runtimeFiles, "2000-01-01T00:00:00.0000000Z");
+            if (built.PatchedExeSize != exe.LongLength) return "FAIL: patched exe size changed";
+            if (!PatchBuilder.ContainsBytes(built.PatchedExe, Encoding.ASCII.GetBytes(built.NewHeaderSha256))) return "FAIL: new header hash missing in patched exe";
+            if (PatchBuilder.ContainsBytes(built.PatchedExe, Encoding.ASCII.GetBytes(manifest.OriginalHeaderSha256))) return "FAIL: old header hash still present in patched exe";
+            var layout = AsarLayout.Parse(built.PatchedAsar);
+            if (layout.Find(".codex-plugin/bootstrap.js") == null) return "FAIL: bootstrap.js missing from patched asar";
+            string mainText = Encoding.UTF8.GetString(AsarUtil.ReadFileBytes(layout, layout.Find(manifest.MainEntryPath)!));
+            if (!mainText.StartsWith(manifest.HookLine, StringComparison.Ordinal)) return "FAIL: hook not at start of main entry";
+
+            sw.Stop();
+            parts.Add($"{manifest.Version}: OK in {sw.ElapsedMilliseconds} ms — asar {asar.LongLength} → {built.PatchedAsarSize} bytes (+{built.PatchedAsarSize - asar.LongLength}), added {built.AddedFileCount} files, header {built.NewHeaderSha256[..12]}…");
+        }
+        output("INFO  " + string.Join(Environment.NewLine + "      ", parts));
+        return string.Join("; ", parts);
     }
 }

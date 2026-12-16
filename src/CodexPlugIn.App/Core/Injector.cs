@@ -76,6 +76,29 @@ public static class Injector
                 {
                     var rec = InjectOne(target, state, L);
                     state.Installs.RemoveAll(r => SameInstall(r, rec));
+                    if (string.Equals(rec.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase))
+                    {
+                        foreach (var old in state.Installs.Where(r =>
+                            string.Equals(r.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase) &&
+                            !SameInstall(r, rec)).ToList())
+                        {
+                            string oldRoot = !string.IsNullOrEmpty(old.CopyRoot) ? old.CopyRoot : CopyInjector.CopyRootFor(old.Id);
+                            try
+                            {
+                                if (!string.IsNullOrEmpty(oldRoot) && Directory.Exists(oldRoot))
+                                {
+                                    CopyInjector.DeleteTreeSafe(oldRoot);
+                                    if (Directory.Exists(oldRoot)) throw new IOException("目录仍被占用：" + oldRoot);
+                                    L("已清理旧版本插件副本：" + oldRoot);
+                                }
+                                state.Installs.Remove(old);
+                            }
+                            catch (Exception oex)
+                            {
+                                L("清理旧版本插件副本失败（不影响新副本）：" + oldRoot + " — " + oex.Message);
+                            }
+                        }
+                    }
                     state.Installs.Add(rec);
                     PatchStateStore.Save(state);
                     okCount++;
@@ -120,7 +143,7 @@ public static class Injector
             {
                 bool anyCopy = state.Installs.Any(r => string.Equals(r.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase));
                 string detail = anyCopy
-                    ? "已创建独立副本与「Codex 插件版」桌面/开始菜单快捷方式（原商店安装保持不变）；请通过「Codex 插件版」快捷方式启动。"
+                    ? "已创建完整独立副本与「Codex 插件版」桌面/开始菜单快捷方式（原商店安装保持不变）；请只通过「Codex 插件版」快捷方式启动，直接启动原商店版仍可能被商店自动更新。"
                     : "关闭并重新启动 Codex 后生效；之后每次启动都会自动生效。";
                 return OperationResult.Success($"注入成功（{okCount} 个安装）。{detail}", lines);
             }

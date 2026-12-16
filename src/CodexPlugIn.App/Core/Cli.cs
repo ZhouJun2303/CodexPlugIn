@@ -96,7 +96,7 @@ public static class Cli
         {
             return command switch
             {
-                "self-test" => SelfTest.Run(WriteLine),
+                "self-test" => SelfTest.Run(WriteLine, dirs),
                 "status" => RunStatus(json, dirs),
                 "launch" => RunLaunch(ids),
                 "check-update" => RunCheckUpdate(json),

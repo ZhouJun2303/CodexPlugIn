@@ -8,11 +8,13 @@
   var outbox = [];
   var ui = {
     panelOpen: false,
+    quickOpen: false,
     editing: null, // provider id | 'new' | null
     draft: { name: '', baseUrl: '', apiKey: '' },
     importChecked: {},
     lastNoticeAt: 0,
     lastSig: '',
+    threadTitle: '',
   };
   var toastTimer = null;
   var pendingConfirm = null;
@@ -68,10 +70,12 @@
   styleEl.textContent = typeof __CODEX_PLUGIN_CSS === 'string' ? __CODEX_PLUGIN_CSS : '';
   var layer = el('div', { id: 'cp-layer', 'data-theme': 'light' });
   var panel = el('aside', { id: 'cp-panel', hidden: true });
+  var quick = el('div', { id: 'cp-quick', hidden: true, role: 'menu', 'aria-label': '切换当前对话供应商' });
   var modal = el('div', { id: 'cp-modal', hidden: true });
-  var hud = el('div', { id: 'cp-hud', hidden: true, title: 'Codex 插件：点击打开面板，拖动可移动' });
+  var hud = el('div', { id: 'cp-hud', hidden: true, title: 'Codex 插件：点击切换当前对话供应商，拖动可移动' });
   var toast = el('div', { id: 'cp-toast' });
   layer.appendChild(panel);
+  layer.appendChild(quick);
   layer.appendChild(modal);
   layer.appendChild(hud);
   layer.appendChild(toast);
@@ -218,25 +222,36 @@
     if (m) s = m[1];
     return s.toLowerCase();
   }
-  function detectThreadId() {
+  function detectThread() {
     try {
       var rows = document.querySelectorAll('[data-app-action-sidebar-thread-id]');
       for (var i = 0; i < rows.length; i++) {
         var row = rows[i];
         if (row.getAttribute('data-app-action-sidebar-thread-active') === 'true' ||
+            row.getAttribute('data-app-action-sidebar-thread-selected') === 'true' ||
             row.getAttribute('aria-current') === 'page' ||
             row.getAttribute('aria-selected') === 'true' ||
             row.getAttribute('data-active') === 'true' ||
             row.getAttribute('data-selected') === 'true') {
           var id = normalizeThreadId(row.getAttribute('data-app-action-sidebar-thread-id'));
-          if (UUID_RE.test(id)) return id;
+          if (UUID_RE.test(id)) {
+            var title = row.getAttribute('data-app-action-sidebar-thread-title') || row.getAttribute('title') || '';
+            if (!title) {
+              var txt = (row.textContent || '').replace(/\s+/g, ' ').trim();
+              if (txt && txt.length <= 120) title = txt;
+            }
+            return { id: id, title: String(title || '').trim() };
+          }
         }
       }
       var source = String(location.pathname || '') + String(location.search || '') + String(location.hash || '');
       var m = source.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-      if (m) return m[0].toLowerCase();
+      if (m) return { id: m[0].toLowerCase(), title: '' };
     } catch (_) { /* ignore */ }
-    return '';
+    return { id: '', title: '' };
+  }
+  function detectThreadId() {
+    return detectThread().id;
   }
 
   // ---------- panel rendering ----------
@@ -288,8 +303,11 @@
           actions.push('<button class="cp-btn" data-cp-action="bind-thread" data-id=""' + (running ? ' disabled title="对话生成中，停止后可切换"' : '') + '>恢复默认（' + esc(defName) + '）</button>');
         }
       } else if (!isEffective) {
-        actions.push('<button class="cp-btn" data-cp-action="bind-thread" data-id="' + esc(p.id) + '"' + (running ? ' disabled title="对话生成中，停止后可切换"' : '') + '>设为当前对话</button>');
+        actions.push('<button class="cp-btn primary" data-cp-action="bind-thread" data-id="' + esc(p.id) + '"' + (running ? ' disabled title="对话生成中，停止后可切换"' : '') + '>切换到此供应商</button>');
       }
+    }
+    if (!isDefault) {
+      actions.push('<button class="cp-btn" data-cp-action="set-default-provider" data-id="' + esc(p.id) + '" title="之后新建的对话默认使用该供应商">设为新对话默认</button>');
     }
     if (!p.isOriginal) {
       actions.push('<button class="cp-btn" data-cp-action="edit-provider" data-id="' + esc(p.id) + '">编辑</button>');
@@ -380,24 +398,33 @@
     var sp = st.speed;
     var effId = effectiveProviderId(st);
     var effName = providerNameOf(st, effId);
-    var threadText = st.threadId ? ('对话 ' + shortId(st.threadId)) : '未检测到打开的对话';
+    var threadText = st.threadId
+      ? (ui.threadTitle ? ui.threadTitle + '（' + shortId(st.threadId) + '）' : '对话 ' + shortId(st.threadId))
+      : '未检测到打开的对话';
 
     // Current conversation
     h += '<div class="cp-section"><div class="cp-section-title">当前对话</div>';
     h += '<div class="cp-card">';
-    h += '<div class="cp-between"><span class="cp-sub">' + esc(threadText) + '</span>' +
+    h += '<div class="cp-between"><span class="cp-sub" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--cp-text);font-weight:500;">' + esc(threadText) + '</span>' +
       (sp && sp.running ? '<span class="cp-tag accent"><span class="cp-dot on"></span>生成中</span>' : '<span class="cp-tag">空闲</span>') + '</div>';
-    h += '<div class="cp-speed-hero" style="margin-top:6px;"><span class="value">' + (sp && sp.running && sp.sampled ? fmtRate(sp.rate) : (sp && sp.running ? '…' : '—')) + '</span><span class="unit">tok/s</span>' +
-      '<span class="state">输出 ' + fmtInt(sp ? sp.output : 0) + ' tokens</span></div>';
-    h += '<div class="cp-hint">60 秒滚动平均，包含工具等待时间。</div>';
-    h += '<div class="cp-sub" style="margin-top:6px;">当前供应商：<b>' + esc(effName || '—') + '</b>' + (st.bindingProviderId ? ' <span class="cp-muted">（已绑定）</span>' : ' <span class="cp-muted">（跟随新对话默认）</span>') + '</div>';
+    h += '<div class="cp-speed-hero" style="margin-top:8px;"><span class="value">' + (sp && sp.running && sp.sampled ? fmtRate(sp.rate) : (sp && sp.running ? '…' : '—')) + '</span><span class="unit">tok/s 当前</span>' +
+      '<span class="state">输出 ' + fmtInt(sp ? sp.output : 0) + '</span></div>';
+    h += '<div class="cp-between" style="margin-top:6px;"><span class="cp-sub cp-muted">总平均速度（本次会话）</span><span class="cp-sub" style="font-weight:600;font-variant-numeric:tabular-nums;">' + (sp && sp.avg > 0 ? fmtRate(sp.avg) + ' tok/s' : '—') + '</span></div>';
+    h += '<div class="cp-hint">当前 = 60 秒滚动速度；总平均 = 本次会话累计输出 / 累计耗时（含工具等待）。</div>';
+    h += '<div class="cp-sub" style="margin-top:8px;">当前供应商：<b>' + esc(effName || '—') + '</b>' + (st.bindingProviderId ? ' <span class="cp-muted">（已绑定）</span>' : ' <span class="cp-muted">（跟随新对话默认）</span>') + '</div>';
     h += '<div class="cp-sub cp-muted" style="margin-top:2px;">新对话默认：' + esc(providerNameOf(st, st.defaultProviderId || '__original__') || '—') + '</div>';
+    if (!st.threadId) {
+      h += '<div class="cp-hint" style="margin-top:8px;">在左侧打开任意对话后，即可在下方供应商卡片上点击「切换到此供应商」为该对话单独选择 URL 与 Key。</div>';
+    }
     h += '</div>';
     h += activeThreadsHtml(st);
     h += '</div>';
 
     // Providers
     h += '<div class="cp-section"><div class="cp-section-title">供应商</div>';
+    if (st.status && st.status.storeError) {
+      h += '<div class="cp-card"><div class="cp-sub cp-error">数据初始化失败：' + esc(st.status.storeError) + '</div><div class="cp-hint">供应商切换与导入暂不可用，请重启 Codex 插件版或查看日志。</div></div>';
+    }
     if (!ui.editing) {
       h += '<div class="cp-actions" style="margin-top:0;margin-bottom:8px;"><button class="cp-btn primary" data-cp-action="new-provider">添加供应商</button></div>';
     }
@@ -451,6 +478,7 @@
       checked: ui.importChecked,
       active: state.activeThreads,
       running: !!(state.speed && state.speed.running),
+      title: ui.threadTitle,
     });
     if (!force && sig === ui.lastSig) return;
     ui.lastSig = sig;
@@ -469,8 +497,8 @@
     } catch (_) { /* ignore */ }
 
     panel.innerHTML =
-      '<div class="cp-header"><div><span class="cp-title">Codex 插件</span><span class="cp-title-sub">每对话供应商 · 速度 · CC Switch</span></div>' +
-      '<button class="cp-close" data-cp-action="close-panel" title="关闭">×</button></div>' +
+      '<div class="cp-header"><div style="min-width:0;"><span class="cp-title">Codex 插件</span><span class="cp-title-sub">每对话供应商 · 速度 · CC Switch</span></div>' +
+      '<button class="cp-close" data-cp-action="close-panel" title="关闭" aria-label="关闭面板">×</button></div>' +
       '<div class="cp-body">' + panelHtml(state) + '</div>';
     var newBody = panel.querySelector('.cp-body');
     if (newBody) newBody.scrollTop = scrollTop;
@@ -489,6 +517,7 @@
     ui.panelOpen = open === undefined ? !ui.panelOpen : !!open;
     panel.hidden = !ui.panelOpen;
     if (ui.panelOpen) {
+      toggleQuick(false);
       ui.lastSig = '';
       renderPanel(true);
     }
@@ -496,7 +525,101 @@
   window.addEventListener('keydown', function (ev) {
     if (ev.key !== 'Escape') return;
     if (pendingConfirm) { ev.stopPropagation(); closeConfirm(); return; }
+    if (ui.quickOpen) { ev.stopPropagation(); toggleQuick(false); return; }
     if (ui.panelOpen) { ev.stopPropagation(); togglePanel(false); }
+  }, true);
+
+  // ---------- HUD quick switch popover ----------
+  function quickHtml(st) {
+    var sp = st.speed;
+    var running = !!(sp && sp.running);
+    var effId = effectiveProviderId(st);
+    var threadText = st.threadId
+      ? (ui.threadTitle ? ui.threadTitle : '对话 ' + shortId(st.threadId))
+      : '未打开对话';
+    var providers = st.providers || [];
+    var rows = '';
+    for (var i = 0; i < providers.length; i++) {
+      var p = providers[i];
+      var current = p.id === effId;
+      var disabled = !st.threadId || running;
+      var tip = !st.threadId ? '请先在左侧打开一个对话' : (running ? '对话生成中，停止后才能切换' : '');
+      var sub = p.isOriginal ? ('原配置' + (p.host ? ' · ' + p.host : '')) : (p.host || p.baseUrl || '');
+      rows += '<button class="cp-quick-item' + (current ? ' current' : '') + '" data-cp-quick-provider="' + esc(p.id) + '"' +
+        (disabled ? ' disabled' : '') + (tip ? ' title="' + esc(tip) + '"' : '') + '>' +
+        '<span class="cp-quick-radio"></span>' +
+        '<span class="cp-quick-info"><span class="cp-quick-name">' + esc(p.name) + '</span>' +
+        '<span class="cp-quick-host">' + esc(sub) + '</span></span>' +
+        (current ? '<span class="cp-tag accent">当前</span>' : '') +
+        '</button>';
+    }
+    if (!rows) rows = '<div class="cp-quick-empty">暂无可用供应商，请打开详细面板添加。</div>';
+    var hint = !st.threadId ? '请先打开一个对话' : (running ? '生成中，停止后可切换' : '切换后需二次确认');
+    return '<div class="cp-quick-head"><span class="cp-quick-title">切换当前对话供应商</span>' +
+      '<span class="cp-quick-sub">' + esc(threadText) + '</span></div>' +
+      '<div class="cp-quick-list">' + rows + '</div>' +
+      '<div class="cp-quick-foot"><span class="cp-quick-hint">' + esc(hint) + '</span>' +
+      '<button class="cp-quick-open" data-cp-action="open-panel">详细面板 →</button></div>';
+  }
+
+  function positionQuick() {
+    if (quick.hidden) return;
+    var rect = hud.getBoundingClientRect();
+    var qw = quick.offsetWidth || 292;
+    var qh = quick.offsetHeight || 220;
+    var margin = 12;
+    var left = Math.min(Math.max(margin, rect.right - qw), Math.max(margin, window.innerWidth - qw - margin));
+    var top = rect.bottom + 10;
+    if (top + qh > window.innerHeight - margin) top = Math.max(margin, rect.top - qh - 10);
+    quick.style.left = left + 'px';
+    quick.style.top = top + 'px';
+  }
+
+  function renderQuick(force) {
+    if (quick.hidden || !state) return;
+    var html = quickHtml(state);
+    if (!force && quick.__html === html) return;
+    quick.__html = html;
+    quick.innerHTML = html;
+    positionQuick();
+  }
+
+  function toggleQuick(open) {
+    ui.quickOpen = open === undefined ? !ui.quickOpen : !!open;
+    quick.hidden = !ui.quickOpen;
+    if (ui.quickOpen) {
+      if (ui.panelOpen) togglePanel(false);
+      quick.__html = '';
+      renderQuick(true);
+    }
+  }
+
+  quick.addEventListener('click', function (ev) {
+    var target = ev.target && ev.target.closest ? ev.target.closest('[data-cp-action],[data-cp-quick-provider]') : null;
+    if (!target) return;
+    var action = target.getAttribute('data-cp-action');
+    if (action === 'open-panel') {
+      toggleQuick(false);
+      togglePanel(true);
+      return;
+    }
+    var pid = target.getAttribute('data-cp-quick-provider');
+    if (!pid) return;
+    var st = state || {};
+    if (!st.threadId) { showToast('请先在左侧打开一个对话'); return; }
+    if (st.speed && st.speed.running) { showToast('当前对话正在生成中，停止后才能切换供应商'); return; }
+    if (effectiveProviderId(st) === pid) return;
+    var provider = findProvider(st, pid);
+    if (!provider) { showToast('目标供应商不存在'); return; }
+    toggleQuick(false);
+    openBindConfirm(st.threadId, pid, provider, false);
+  });
+
+  document.addEventListener('pointerdown', function (ev) {
+    if (!ui.quickOpen) return;
+    var path = ev.composedPath ? ev.composedPath() : [];
+    if (path.indexOf(hud) >= 0 || path.indexOf(quick) >= 0 || path.indexOf(modal) >= 0) return;
+    toggleQuick(false);
   }, true);
 
   // ---------- panel events ----------
@@ -530,6 +653,10 @@
       ui.editing = 'new';
       ui.draft = { name: '', baseUrl: '', apiKey: '' };
       renderPanel(true);
+      return;
+    }
+    if (action === 'set-default-provider') {
+      if (id && st.defaultProviderId !== id) send({ type: 'setDefaultProvider', providerId: id });
       return;
     }
     if (action === 'edit-provider') {
@@ -701,6 +828,7 @@
     var top = Math.min(Math.max(4, drag.top + dy), window.innerHeight - 40);
     hudPos = { left: left, top: top };
     applyHudPosition();
+    if (ui.quickOpen) positionQuick();
   });
   function endDrag(ev) {
     if (!drag) return;
@@ -710,13 +838,17 @@
     try { hud.releasePointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
     if (moved) {
       try { localStorage.setItem('codexPlugin.hudPos', JSON.stringify(hudPos)); } catch (_) { /* ignore */ }
+      if (ui.quickOpen) positionQuick();
     } else {
-      togglePanel();
+      toggleQuick();
     }
   }
   hud.addEventListener('pointerup', endDrag);
   hud.addEventListener('pointercancel', endDrag);
-  window.addEventListener('resize', function () { if (hudPos) applyHudPosition(); });
+  window.addEventListener('resize', function () {
+    if (hudPos) applyHudPosition();
+    if (ui.quickOpen) positionQuick();
+  });
 
   function renderHud() {
     var st = state;
@@ -725,6 +857,7 @@
     var sp = st.speed;
     var running = !!(sp && sp.running);
     var main = running ? (sp.sampled ? fmtRate(sp.rate) : '…') : '—';
+    var avg = sp && sp.avg > 0 ? fmtRate(sp.avg) : '';
     var effId = effectiveProviderId(st);
     var effName = providerNameOf(st, effId) || '—';
     var subParts = ['输出 ' + fmtInt(sp ? sp.output : 0), effName];
@@ -734,7 +867,8 @@
     if (others > 0) subParts.push('其他 ' + others + ' 个生成中');
     var sub = subParts.join(' · ');
     var html = '<span class="cp-dot' + (running ? ' on' : '') + '"></span>' +
-      '<span class="hud-text"><span class="hud-top"><span class="hud-speed">' + esc(main) + '</span><span class="hud-unit">tok/s</span></span>' +
+      '<span class="hud-text"><span class="hud-top"><span class="hud-speed">' + esc(main) + '</span><span class="hud-unit">tok/s</span>' +
+      (avg ? '<span class="hud-avg" title="本次会话总平均速度（含工具等待）">均 ' + esc(avg) + '</span>' : '') + '</span>' +
       '<span class="hud-sub">' + esc(sub) + '</span></span>';
     if (hud.__html !== html) {
       hud.innerHTML = html;
@@ -745,7 +879,9 @@
   // ---------- state in / out ----------
   window.__codexPluginDrain = function () {
     var actions = outbox.splice(0, outbox.length);
-    return { threadId: detectThreadId(), actions: actions };
+    var info = detectThread();
+    ui.threadTitle = info.title;
+    return { threadId: info.id, actions: actions };
   };
 
   window.__codexPluginApply = function (next) {
@@ -756,6 +892,7 @@
       layer.setAttribute('data-theme', isDarkTheme() ? 'dark' : 'light');
       ensureEntry();
       renderHud();
+      renderQuick(false);
       if (ui.panelOpen) renderPanel(false);
       var notice = next.status && next.status.notice;
       if (notice && notice.at && notice.at !== ui.lastNoticeAt) {

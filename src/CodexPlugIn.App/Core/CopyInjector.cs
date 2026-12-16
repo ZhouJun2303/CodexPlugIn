@@ -9,8 +9,10 @@ namespace CodexPlugIn.Core;
 /// Store/MSIX installs under WindowsApps are protected by the Windows process trust label
 /// (SYSTEM_PROCESS_TRUST_LABEL_ACE, e.g. S-1-19-512-4096), which denies WriteData/AddFile even
 /// to elevated administrators who own the file. Instead of modifying the package in place we
-/// mirror the app directory into a user-writable location, replace only ChatGPT.exe and
-/// resources\app.asar with the patched files, and junction/symlink everything else.
+/// copy the app directory into a user-writable location, replace only ChatGPT.exe and
+/// resources\app.asar with the patched files, and keep the mirror fully self-contained (real
+/// file copies) so that the original package can be updated or removed by the Store without
+/// breaking the injected copy.
 /// </summary>
 public static class CopyInjector
 {
@@ -60,7 +62,7 @@ public static class CopyInjector
             throw new IOException("无法清理旧的独立副本目录（可能有进程占用）：" + destAppDir);
         Directory.CreateDirectory(destAppDir);
 
-        int linked = 0, copied = 0;
+        int copied = 0;
         foreach (var entry in Directory.EnumerateFileSystemEntries(sourceAppDir))
         {
             string name = Path.GetFileName(entry);
@@ -74,36 +76,36 @@ public static class CopyInjector
                     {
                         string rname = Path.GetFileName(rentry);
                         string rdest = Path.Combine(dest, rname);
-                        if (IsDirectory(rentry)) LinkOrCopyDirectory(rentry, rdest, log, ref linked, ref copied);
-                        else if (string.Equals(rname, "app.asar", StringComparison.OrdinalIgnoreCase)) File.WriteAllBytes(rdest, patchedAsar);
-                        else if (string.Equals(rname, "webview.asar", StringComparison.OrdinalIgnoreCase))
+                        if (IsDirectory(rentry)) CopyTree(rentry, rdest, ref copied);
+                        else if (string.Equals(rname, "app.asar", StringComparison.OrdinalIgnoreCase))
                         {
-                            // Electron/Codex fail to load asar archives through file symlinks;
-                            // webview.asar must be a real copy like app.asar.
+                            File.WriteAllBytes(rdest, patchedAsar);
+                            copied++;
+                        }
+                        else
+                        {
                             File.Copy(rentry, rdest, true);
                             copied++;
                         }
-                        else LinkOrCopyFile(rentry, rdest, ref linked, ref copied);
                     }
                 }
                 else
                 {
-                    LinkOrCopyDirectory(entry, dest, log, ref linked, ref copied);
+                    CopyTree(entry, dest, ref copied);
                 }
             }
             else if (string.Equals(name, "ChatGPT.exe", StringComparison.OrdinalIgnoreCase))
             {
                 File.WriteAllBytes(dest, patchedExe);
+                copied++;
             }
             else
             {
-                // Top-level loader/SxS files (manifest, chrome_elf.dll, chrome.dll, *.pak, ...) are copied
-                // as real files; Chrome refuses to start/load some of them when they are symlinks.
                 File.Copy(entry, dest, true);
                 copied++;
             }
         }
-        log($"已创建独立副本（链接 {linked} 项，复制 {copied} 项）：{destAppDir}");
+        log($"已创建独立完整副本（复制 {copied} 个文件）：{destAppDir}");
     }
 
     private static bool IsDirectory(string path)
@@ -112,72 +114,23 @@ public static class CopyInjector
         catch { return false; }
     }
 
-    private static void LinkOrCopyFile(string src, string dest, ref int linked, ref int copied)
+    private static void CopyTree(string srcDir, string destDir, ref int copied)
     {
-        try
-        {
-            File.CreateSymbolicLink(dest, src);
-            linked++;
-            return;
-        }
-        catch { /* fall back to copy when symlinks are unavailable */ }
-        try { if (File.Exists(dest) || Directory.Exists(dest)) File.Delete(dest); } catch { }
-        File.Copy(src, dest, true);
-        copied++;
-    }
-
-    private static void LinkOrCopyDirectory(string src, string dest, Action<string> log, ref int linked, ref int copied)
-    {
-        if (TryCreateJunction(src, dest) || TryCreateDirectorySymlink(src, dest))
-        {
-            linked++;
-            return;
-        }
-        Directory.CreateDirectory(dest);
-        foreach (var entry in Directory.EnumerateFileSystemEntries(src))
+        Directory.CreateDirectory(destDir);
+        foreach (var entry in Directory.EnumerateFileSystemEntries(srcDir))
         {
             string name = Path.GetFileName(entry);
-            string child = Path.Combine(dest, name);
-            if (IsDirectory(entry)) LinkOrCopyDirectory(entry, child, log, ref linked, ref copied);
-            else LinkOrCopyFile(entry, child, ref linked, ref copied);
-        }
-        copied++;
-    }
-
-    private static bool TryCreateJunction(string target, string link)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo("cmd.exe")
+            string dest = Path.Combine(destDir, name);
+            if (IsDirectory(entry))
             {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            psi.ArgumentList.Add("/c");
-            psi.ArgumentList.Add("mklink");
-            psi.ArgumentList.Add("/J");
-            psi.ArgumentList.Add(link);
-            psi.ArgumentList.Add(target);
-            using var proc = Process.Start(psi);
-            if (proc == null) return false;
-            proc.StandardOutput.ReadToEnd();
-            proc.StandardError.ReadToEnd();
-            proc.WaitForExit(15000);
-            return proc.ExitCode == 0 && Directory.Exists(link);
+                CopyTree(entry, dest, ref copied);
+            }
+            else
+            {
+                File.Copy(entry, dest, true);
+                copied++;
+            }
         }
-        catch { return false; }
-    }
-
-    private static bool TryCreateDirectorySymlink(string target, string link)
-    {
-        try
-        {
-            Directory.CreateSymbolicLink(link, target);
-            return Directory.Exists(link);
-        }
-        catch { return false; }
     }
 
     /// <summary>Deletes a directory tree without following junctions or symlinks into their targets.</summary>

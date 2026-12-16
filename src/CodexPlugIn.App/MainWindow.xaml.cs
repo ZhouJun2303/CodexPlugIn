@@ -241,7 +241,7 @@ public partial class MainWindow : Window
         };
         if (overlay) parts.Add("config.toml 存在残留接管（点一键恢复清理）");
         if (_state?.Installs.Any(r => string.Equals(r.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase) && r.Status == "injected") == true)
-            parts.Add("独立副本已就绪（通过「Codex 插件版」快捷方式启动）");
+            parts.Add("插件版独立副本已就绪（请只通过「Codex 插件版」快捷方式启动；原商店版直接启动仍可能自更新）");
         StatusText.Text = string.Join(" · ", parts);
     }
 

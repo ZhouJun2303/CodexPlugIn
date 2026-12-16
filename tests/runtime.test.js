@@ -200,6 +200,19 @@ experimental_bearer_token = "sk-second"
     assert.ok(/responses/.test(chat.reason));
   });
 
+  await test('util: stale temp resource paths in config are repaired', () => {
+    const util = require(path.join(RT, 'util'));
+    const res = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0\\app\\resources';
+    const basic = 'notify = [ "C:\\\\Users\\\\x\\\\AppData\\\\Local\\\\Temp\\\\cp-launch-test2\\\\app\\\\resources\\\\cua_node\\\\x.exe", "turn-ended" ]';
+    const literal = "command = 'C:\\Users\\x\\AppData\\Local\\Temp\\cp-launch-test9\\app\\resources\\cua_node\\bin\\node_repl.exe'";
+    const out = util.sanitizeStaleResourcePaths(basic + '\n' + literal, res);
+    assert.ok(out.includes('"C:\\\\Program Files\\\\WindowsApps\\\\OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0\\\\app\\\\resources\\\\cua_node\\\\x.exe"'), out);
+    assert.ok(out.includes("'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0\\app\\resources\\cua_node\\bin\\node_repl.exe'"), out);
+    assert.ok(!out.includes('cp-launch-test'), out);
+    const untouched = 'notify = ["C:\\\\Users\\\\x\\\\normal\\\\path.exe"]';
+    assert.strictEqual(util.sanitizeStaleResourcePaths(untouched, res), untouched);
+  });
+
   await test('store: CRUD, DPAPI fallback, bindings and sanitization', () => {
     const dir = tmpDir('store');
     const store = new ProviderStore({ dataDir: dir });
@@ -217,12 +230,22 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(reloaded.defaultProviderId, id);
     const raw = fs.readFileSync(path.join(dir, 'providers.json'), 'utf8');
     assert.ok(!raw.includes('sk-secret-a'), 'key must be encrypted at rest');
+    assert.ok(raw.includes('"key": "dpapi:'), 'DPAPI fallback should be used when safeStorage is absent');
     const ui = reloaded.sanitizeForUi();
     assert.ok(!JSON.stringify(ui).includes('sk-secret-a'));
     assert.strictEqual(ui[0].maskedKey, 'sk-s…et-a');
     reloaded.deleteProvider(id);
     assert.strictEqual(reloaded.getBinding(thread), '');
     assert.strictEqual(reloaded.defaultProviderId, '__original__');
+    // A safeStorage object whose getter/binding throws must not fail store initialization.
+    const dir2 = tmpDir('store-throw');
+    const throwing = { isEncryptionAvailable() { throw new Error('No such binding was linked: electron_browser_safe_storage'); } };
+    const s2 = new ProviderStore({ dataDir: dir2, safeStorage: throwing });
+    s2.addProvider({ name: 'Relay B', baseUrl: 'https://b.example', apiKey: 'sk-secret-b' });
+    const r2 = new ProviderStore({ dataDir: dir2 });
+    assert.strictEqual(r2.providers[0].key, 'sk-secret-b');
+    assert.ok(fs.readFileSync(path.join(dir2, 'providers.json'), 'utf8').includes('"key": "dpapi:'));
+    fs.rmSync(dir2, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -458,6 +481,11 @@ experimental_bearer_token = "sk-second"
     assert.ok(ui.includes('新对话默认（上次使用）'), 'default label');
     assert.ok(plugin.includes('当前对话正在生成中，请等待对话停止后再切换供应商'), 'backend running guard');
     assert.ok(plugin.includes('s.setDefaultProvider(providerId)'), 'switching also updates new-conversation default');
+    // HUD click opens the compact provider switcher only; full panel is reachable from it and from the sidebar entry.
+    assert.ok(ui.includes('id: \'cp-quick\'') && css.includes('#cp-quick'), 'quick switch popover must exist');
+    assert.ok(ui.includes('toggleQuick()') && ui.includes('open-panel') && ui.includes('详细面板'), 'HUD click -> quick popover -> detailed panel jump');
+    assert.ok(ui.includes('data-cp-quick-provider') && ui.includes('openBindConfirm(st.threadId, pid, provider, false)'), 'quick switch uses confirm modal');
+    assert.ok(ui.includes('总平均速度') && ui.includes('hud-avg') && ui.includes('sp.avg'), 'HUD/panel show current and overall average speed');
   });
 
   await test('gateway: concurrent conversations stream independently to different providers', async () => {
@@ -539,9 +567,18 @@ experimental_bearer_token = "sk-second"
     m.accept(ev('token_count', { info: { total_token_usage: { output_tokens: 250 }, last_token_usage: { output_tokens: 150 } } }, 20000));
     assert.strictEqual(m.output, 250);
     assert.ok(Math.abs(m.rate(t0 + 20000) - 12.5) < 0.001);
+    assert.ok(Math.abs(m.average(t0 + 20000) - 12.5) < 0.001, 'overall average while running');
     m.accept(ev('task_complete', { turn_id: 'turn1' }, 25000));
     assert.strictEqual(m.running, false);
     assert.strictEqual(m.rate(t0 + 30000), 0);
+    // Completed turn: 250 tokens over 25s -> overall average 10 tok/s.
+    assert.ok(Math.abs(m.average(t0 + 30000) - 10) < 0.001);
+    // Second turn adds 100 tokens over 10s -> overall 350 tokens / 35s = 10 tok/s.
+    m.accept(ev('task_started', { turn_id: 'turn2' }, 40000));
+    m.accept(ev('token_count', { info: { total_token_usage: { output_tokens: 100 }, last_token_usage: { output_tokens: 100 } } }, 50000));
+    assert.ok(Math.abs(m.average(t0 + 50000) - 10) < 0.001, 'average across turns');
+    m.accept(ev('task_complete', { turn_id: 'turn2' }, 50000));
+    assert.ok(Math.abs(m.average(t0 + 60000) - 10) < 0.001, 'average stable after completion');
   });
 
   await test('speed: SpeedMeter reads rollout increments from disk', () => {
@@ -577,6 +614,7 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(snap[thread].output, 120);
     // 120 tokens reported 3s into an 11s-old turn, rolling average over the turn span.
     assert.ok(Math.abs(snap[thread].rate - 120 / 11) < 0.01, 'rate=' + snap[thread].rate);
+    assert.ok(Math.abs(snap[thread].avg - 120 / 11) < 0.01, 'avg=' + snap[thread].avg);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

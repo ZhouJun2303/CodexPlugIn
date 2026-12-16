@@ -93,10 +93,13 @@ class ProviderStore {
   _encryptKey(key) {
     if (!key) return '';
     try {
-      if (this.safeStorage && this.safeStorage.isEncryptionAvailable()) {
+      if (this.safeStorage && typeof this.safeStorage.isEncryptionAvailable === 'function' &&
+          this.safeStorage.isEncryptionAvailable()) {
         return 'enc:' + this.safeStorage.encryptString(key).toString('base64');
       }
     } catch (_) { /* fall through */ }
+    const dpapi = util.dpapiProtect(key);
+    if (dpapi) return 'dpapi:' + dpapi;
     return 'b64:' + Buffer.from(key, 'utf8').toString('base64');
   }
 
@@ -106,6 +109,10 @@ class ProviderStore {
       if (stored.startsWith('enc:')) {
         if (!this.safeStorage) return '';
         return this.safeStorage.decryptString(Buffer.from(stored.slice(4), 'base64'));
+      }
+      if (stored.startsWith('dpapi:')) {
+        const plain = util.dpapiUnprotect(stored.slice(6));
+        return plain === null ? '' : plain;
       }
       if (stored.startsWith('b64:')) return Buffer.from(stored.slice(4), 'base64').toString('utf8');
     } catch (_) { return ''; }

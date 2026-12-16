@@ -4,7 +4,7 @@
 
 > 本仓库不包含、不修改任何 OpenAI 官方代码的再分发：仓库顶层 `inject/` 只存放本项目自己编写的注入文件；修改器在注入时读取用户本机已校验的原始 `app.asar` 与 `ChatGPT.exe`，在内存中构建补丁副本，不把官方源码提交到仓库。
 
-> **WindowsApps 信任标签说明**：Microsoft Store 安装包位于 `C:\Program Files\WindowsApps\...`，系统用进程信任标签（`SYSTEM_PROCESS_TRUST_LABEL_ACE`，SID `S-1-19-512-4096`）保护，即使管理员取得所有权与完全控制 ACL，仍禁止写入文件内容（`WriteData`）或在目录中新建/重命名文件（`AddFile`）。因此对商店安装采用**独立副本注入**：在 `%LOCALAPPDATA%\CodexPlugIn\app\<安装ID>\app` 镜像应用目录——顶层文件与 `resources\app.asar`、`resources\webview.asar` 写成真实文件（修补后的 `ChatGPT.exe`、`app.asar`，其余为原样复制；实测 Electron/Chrome 无法从符号链接加载 `app.asar`/`webview.asar` 与部分顶层加载文件），其余资源目录用联接（junction）指向原商店安装；原商店安装一个字节都不改。非 WindowsApps 的独立安装仍使用原地补丁模式（含备份与 ACL 还原）。
+> **WindowsApps 信任标签说明**：Microsoft Store 安装包位于 `C:\Program Files\WindowsApps\...`，系统用进程信任标签（`SYSTEM_PROCESS_TRUST_LABEL_ACE`，SID `S-1-19-512-4096`）保护，即使管理员取得所有权与完全控制 ACL，仍禁止写入文件内容（`WriteData`）或在目录中新建/重命名文件（`AddFile`）。因此对商店安装采用**独立副本注入**：在 `%LOCALAPPDATA%\CodexPlugIn\app\<安装ID>\app` 完整复制应用目录——`ChatGPT.exe` 与 `resources\app.asar` 写入修补版本，其余全部为真实文件副本（实测 Electron/Chrome 无法从符号链接加载 `app.asar`/`webview.asar` 与部分加载文件；全部真实复制后，即使商店更新或清理旧版包，插件版仍可独立运行）；原商店安装一个字节都不改。非 WindowsApps 的独立安装仍使用原地补丁模式（含备份与 ACL 还原）。
 
 当前版本：1.0.0 · 发布页：<https://github.com/ZhouJun2303/CodexPlugIn/releases/latest>
 
@@ -12,7 +12,8 @@
 
 | Codex 包版本 | 关于页版本 | 状态 |
 | --- | --- | --- |
-| `26.1212.4238.0`（`OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0`） | `26.1212.32238`（2026-12-15，OWL / Electron / Chrome 159） | **唯一支持版本** |
+| `26.1212.4238.0`（`OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0`） | `26.1212.32238`（2026-12-15，OWL / Electron / Chrome 159） | 支持 |
+| `26.1212.5370.0`（`OpenAI.Codex_26.1212.5370.0_x64__2p2nqsd0c76g0`） | `26.1212.41730`（2026-12-16，商店自动更新版本） | 支持 |
 
 注入前会同时校验 **MSIX 版本号 + `app.asar` 原始 SHA-256 + `ChatGPT.exe` 原始 SHA-256 + asar 头部哈希**，任何一项不匹配都会拒绝操作并说明原因（不会把新版 Codex 改坏）。其它版本的 Codex 需要等修改器更新支持清单。
 
@@ -22,10 +23,11 @@
 - **N 个对话同时进行**：每个对话（thread）独立绑定供应商；网关并发流式转发（SSE 不缓冲）；某对话生成中时不允许切换，停止后可切换（带二次确认弹窗），切换互不影响其他正在生成的对话。
 - **新对话默认使用上次的 URL + Key**：切换某个对话的供应商后，该供应商自动成为新对话的默认供应商（持久化）；「恢复默认」把当前对话解除绑定、回落到当前默认。
 - **Token 输出速度**：
-  - 左侧栏 **Plugins 下方**新增「Codex 插件」入口，右侧内嵌当前对话速度徽标（`xx.x tok/s` / `N 个生成中`）；
-  - 对话区悬浮 HUD（可拖动、可开关）：当前对话速度、输出 token 数、供应商名，以及其他正在生成的对话数量；
-  - 面板列出所有正在生成的对话及各自速度；算法取自 rollout 日志的 60 秒滚动输出速度（含工具等待时间，按批上报分摊）。
-- **供应商管理**：手动添加/编辑/删除、可配置来自 `config.toml` 的已有 `[model_providers.*]`、API Key 使用 Electron `safeStorage`（Windows DPAPI）加密后落盘。
+  - 左侧栏 **Plugins 下方**新增「Codex 插件」入口，右侧内嵌当前对话速度徽标（`xx.x tok/s` / `N 个生成中`）；点击入口打开**详细面板**；
+  - 对话区悬浮 HUD（可拖动、可开关）：显示**当前速度**（60 秒滚动）与**总平均速度**（本次会话累计输出 / 累计耗时，含工具等待）、输出 token 数、供应商名，以及其他正在生成的对话数量；
+  - **点击 HUD** 只打开紧凑的「切换当前对话供应商」快捷弹层（列出供应商单选、二次确认切换，底部「详细面板 →」可跳转到完整面板），不会弹出冗长的详细面板；详细面板汇总当前/总平均速度并列出所有正在生成的对话；
+  - 算法取自 rollout 日志按批上报分摊，包含工具等待时间。
+- **供应商管理**：手动添加/编辑/删除、可配置来自 `config.toml` 的已有 `[model_providers.*]`；API Key 使用 Electron `safeStorage`（Windows DPAPI）加密落盘；若当前 Electron 构建缺失 `safeStorage` 绑定（如 Codex 159 构建会抛 `No such binding was linked: electron_browser_safe_storage`），自动回退到系统 DPAPI（`ProtectedData`，`dpapi:` 前缀）加密保存，不会阻塞面板初始化与 CC Switch 导入。
 - **从 CC Switch 导入**：只读 `~/.cc-switch/cc-switch.db`，读取 `app_type='codex'` 的 API Key 供应商（base_url + OPENAI_API_KEY + TOML 中的 model），勾选导入/更新；官方登录项与非 `responses` 协议项会标注不可导入原因。
 - **多安装自动识别**：见下文。
 - **屏蔽 Codex 更新**：Windows Store 自动更新策略 + Codex 内部更新检查代码（`windows-updater.node` 与 CDN 清单请求）一并屏蔽，防止 Codex 自动更新导致注入失效。
@@ -59,7 +61,8 @@
    - 保留 `getCurrentPackageFamily`、`getPackageLocalCachePath`、`readPackageMetadata`、部署与主运行时依赖等非更新接口不变；
    - 包装 `electron.net.fetch`（含 `require("electron")` 惰性加载路径），拒绝访问 `updates.oaistatic.com` 以及 `*.oaistatic.com` 下的 `appcast` / `windows-update` / `windows-release` / `codex-app*.json` 等更新清单与安装包 URL。
 - **副作用**：本机所有 Microsoft Store 应用暂停自动更新，直到执行「一键恢复」。
-- 兜底：即便手动更新了 Codex，新版本包会覆盖原商店安装或使副本失效，插件自然失效但不会破坏新版应用；修改器会识别为版本/哈希不符并提示，此前残留的 `config.toml` 叠加与 `AutoDownload` 策略可通过一键恢复清理。
+- **重要说明（原商店版仍可能自更新）**：实测直接启动原商店版 Codex 时，它仍会通过 Store API（`DownloadAndInstallStorePackagesOperation`）下载并暂存新版（如 `26.1212.5370.0`），`AutoDownload=2` 策略无法阻止应用自身发起的商店更新；插件内部更新屏蔽只对「Codex 插件版」独立副本生效（副本没有包身份，JS 更新器不可用，原生更新导出与 CDN 请求均被钩子拦截）。因此请只通过「Codex 插件版」快捷方式启动；如果原商店版被启动并更新，插件版副本已完整独立复制，仍可继续使用；更新修改器并在新版受支持后，先「一键恢复」再重新「一键注入」即可迁移到新版（注入新版成功时会自动清理旧版本插件副本）。
+- 兜底：即便原商店版被更新，新版本包只会覆盖原商店安装，不会破坏插件版或使原版应用损坏；修改器会识别版本/哈希不符并提示，此前残留的 `config.toml` 叠加与 `AutoDownload` 策略可通过一键恢复清理。
 
 ## 自动更新与 GitHub 分发
 
@@ -90,7 +93,7 @@
    - 在 `.vite/build/early-bootstrap.js` 顶部前置一行钩子：`try{require("../../.codex-plugin/bootstrap.js");}catch(e){...}`；
    - 重新计算被修改文件与新增文件的 Electron `integrity`（整文件 SHA-256 + 4MiB 分块 SHA-256），保留原有目录结构、去重偏移、空文件与 unpacked 条目；
    - Electron 的 ASAR 完整性 fuse 处于开启状态，因此同步更新 `ChatGPT.exe` 资源 `Integrity/ElectronAsar` 中 `resources\app.asar` 的头部哈希（64 位十六进制原地等长替换，exe 体积不变）；
-   - **WindowsApps/MSIX 安装（副本模式）**：在 `%LOCALAPPDATA%\CodexPlugIn\app\<安装ID>\app` 建立镜像——顶层文件与 `resources\app.asar`、`resources\webview.asar` 为真实文件（`ChatGPT.exe` 与 `app.asar` 为修补版本，其余原样复制），其它资源目录（`locales`、`resources\native`、`resources\app.asar.unpacked` 等）用联接/符号链接指向原商店安装（不可用时回退复制），resources 下的其它散文件用文件符号链接（不可用时回退复制）；复制商店版界面配置到 `profile\`；创建 `Codex 插件版.lnk` 快捷方式（桌面与开始菜单），参数 `--launch --id "<安装ID>"`；`--launch` 以普通权限设置 `CODEX_PLUGIN_COPY=1`、`CODEX_ELECTRON_USER_DATA_PATH=<profile>` 与 `--user-data-dir=<profile>` 启动副本 `ChatGPT.exe`；原商店安装完全不变；
+   - **WindowsApps/MSIX 安装（副本模式）**：在 `%LOCALAPPDATA%\CodexPlugIn\app\<安装ID>\app` 建立**完整独立副本**——`ChatGPT.exe` 与 `resources\app.asar` 为修补版本，其余全部文件（含 `resources\webview.asar`、`locales`、`resources\native`、`resources\app.asar.unpacked`、`resources\cua_node` 等）均真实复制，不含任何符号链接/联接，因此原商店包被更新清理后副本依然完整可用；复制商店版界面配置到 `profile\`；创建 `Codex 插件版.lnk` 快捷方式（桌面与开始菜单），参数 `--launch --id "<安装ID>"`；`--launch` 以普通权限设置 `CODEX_PLUGIN_COPY=1`、`CODEX_ELECTRON_USER_DATA_PATH=<profile>` 与 `--user-data-dir=<profile>` 启动副本 `ChatGPT.exe`；原商店安装完全不变；
    - **非 WindowsApps 独立安装（原地模式）**：写入时临时取得文件所有权与写权限，写入完成后**恢复原始 owner 与 DACL SDDL**（`patch-state.json` 中保存原始 SDDL），并向 `backup\` 备份原始文件。
 3. **运行时（跑在 Codex 的 Electron 主进程内）**：
    - 启动时先安装更新屏蔽钩子（`update-block.js`）；
@@ -111,7 +114,7 @@
 
 1. 查看自动检测到的安装列表与状态；
 2. 点击 **一键注入**（运行中的 Codex 会询问是否关闭，注入后可自动重启）；商店版会自动创建独立副本与 `Codex 插件版` 快捷方式，原商店安装不变；
-3. 通过桌面/开始菜单的 **Codex 插件版** 快捷方式启动（不要从 Microsoft Store 或原快捷方式启动商店版）；注入后左侧栏 Plugins 下方出现「Codex 插件」入口，点击打开面板；对话区出现可拖动速度 HUD；原商店版 Codex 仍可单独使用（无插件）；
+3. 通过桌面/开始菜单的 **Codex 插件版** 快捷方式启动（不要从 Microsoft Store 或原快捷方式启动商店版，否则原版可能自更新）；注入后左侧栏 Plugins 下方出现「Codex 插件」入口，点击打开详细面板；对话区出现可拖动速度 HUD（点击只弹出「切换当前对话供应商」快捷弹层，可再跳转详细面板）；原商店版 Codex 仍可单独使用（无插件）；
 4. 点击 **一键恢复** 可删除独立副本与快捷方式、还原策略（原地模式则还原原始文件与 ACL）。
 
 ### 命令行
@@ -132,7 +135,7 @@ CodexPlugIn.exe --self-test
 - `--no-policy`：跳过更新屏蔽策略（排障用）。
 - `--check-update`：检查 GitHub 更新清单并输出结果（`--json` 供脚本使用），不下载。
 - `--download-update`：检查并下载/校验最新版本更新包到 `%LOCALAPPDATA%\CodexPlugIn\updates\`（不替换当前 exe）；自动替换由界面或隐藏参数 `--apply-update --pid <pid> --target <exe> --relaunch` 完成。
-- `--self-test`：内嵌资源检查、合成 ASAR 往返/补丁测试、真实安装只读内存内补丁构建与完整性校验、自动检测、策略读取与更新清单/URL 安全规则检查；不修改任何安装。
+- `--self-test`：内嵌资源检查、合成 ASAR 往返/补丁测试、真实安装只读内存内补丁构建与完整性校验、自动检测、策略读取与更新清单/URL 安全规则检查；不修改任何安装。可加 `--install-dir <目录>` 只对指定目录做内存内补丁校验。
 
 ## 数据目录
 
@@ -142,9 +145,9 @@ CodexPlugIn.exe --self-test
 | --- | --- |
 | `patch-state.json` | 注入记录：每个安装的模式（`copy`/`inplace`）、备份/副本路径、原始/补丁哈希、快捷方式、原始 ACL SDDL、策略快照 |
 | `backup\<安装ID>\app.asar`、`ChatGPT.exe` | 原地模式下的原始安装文件备份（恢复时校验哈希）；副本模式无需备份 |
-| `app\<安装ID>\app\` | 商店/MSIX 安装的独立副本应用目录（顶层文件与 `resources\app.asar`、`resources\webview.asar` 为真实文件，其余资源为指向原安装的联接/符号链接或复制；约 0.9 GB） |
+| `app\<安装ID>\app\` | 商店/MSIX 安装的完整独立副本应用目录（全部真实文件副本，`ChatGPT.exe` 与 `resources\app.asar` 为修补版本；约 1.7 GB） |
 | `profile\` | 从商店版界面配置目录（`%LOCALAPPDATA%\Packages\<包族名>\LocalCache\Roaming\Codex\web\Codex`）复制的一份 Electron 用户数据（保留登录态与界面设置，跳过缓存类目录）；副本模式启动时作为 `userData` 目录使用 |
-| `providers.json` | 供应商列表与默认供应商；API Key 为 `enc:`（Electron safeStorage/DPAPI） |
+| `providers.json` | 供应商列表与默认供应商；API Key 为 `enc:`（Electron safeStorage）或 `dpapi:`（系统 DPAPI 回退，密钥经 stdin 传给 PowerShell `ProtectedData`，不出现在命令行） |
 | `bindings.json` | 对话 ID → 供应商 ID 绑定 |
 | `settings.json` | HUD 可见性、侧栏速度徽标开关 |
 | `original-config.toml`、`overlay-state.json` | 运行期 `config.toml` 叠加前的原文备份与状态 |
@@ -238,5 +241,5 @@ tools/inspect-asar.js
 - **未注入/已恢复**：`~/.codex/config.toml` 仅在 Codex 运行期间被改写，正常退出/恢复后与原始字节一致；若异常断电残留接管标记，运行 `--restore` 或直接再次启动 Codex 会自动用 `original-config.toml` 恢复。
 - **日志**：运行时问题先看 `%LOCALAPPDATA%\CodexPlugIn\logs\runtime.log`（含网关路由行 `gateway >> POST /responses thread=<id> provider=<id> upstream=...`）；修改器问题看 `logs\modifier.log`。
 - **Electron 完整性**：`ChatGPT.exe` 与 `app.asar` 必须成对修补/还原；若某次写入中断，`patch-state.json` 仍保留备份，重新执行一键恢复即可复原（状态异常时界面也会提示）。
-- **商店版独立副本**：`WindowsApps` 受系统信任标签保护，无法原地替换 `app.asar`，因此商店版通过独立副本生效；请始终用「Codex 插件版」快捷方式启动插件版。若商店版 Codex 更新，独立副本会检测到原安装哈希变化并提示恢复后重新注入。副本中的 `native`/`locales` 等目录链接到原商店安装，请勿在商店版仍安装时手动删除原安装目录。
+- **商店版独立副本**：`WindowsApps` 受系统信任标签保护，无法原地替换 `app.asar`，因此商店版通过**完整独立副本**生效；请始终用「Codex 插件版」快捷方式启动插件版。副本内全部文件为真实复制，原商店包更新或旧版本目录被清理后副本仍可独立运行；要迁移到新版 Codex，先「一键恢复」再对新版「一键注入」（注入成功会自动清理旧版本插件副本）。原商店版被直接启动时仍会由 Store 自动更新，请避免用原快捷方式/商店启动它。
 - **副本界面配置**：首次注入时从商店版配置目录复制一份到 `%LOCALAPPDATA%\CodexPlugIn\profile`；如果之后在商店版里重新登录或修改界面设置，副本不会自动同步（可删除该 `profile` 目录后重新注入，或手动复制）。API Key 供应商配置保存在 `providers.json`，与界面配置无关。
