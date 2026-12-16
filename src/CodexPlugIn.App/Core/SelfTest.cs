@@ -426,28 +426,90 @@ public static class SelfTest
         var dir = test.Record.AppDir;
         string config = Path.Combine(dir, "config.toml");
         string backup = Path.Combine(dir, "original-config.toml");
-        var original = AsarUtil.Utf8("\uFEFF# user\r\nmodel_provider = \"demo\"\r\n");
-        var applied = AsarUtil.Utf8(ConfigRecovery.StartMark + "\n" + ConfigRecovery.EndMark);
-        File.WriteAllBytes(config, applied);
-        File.WriteAllBytes(backup, original);
-        var snapshot = new JsonObject
+        string snapshotPath = Path.Combine(dir, "overlay-state.json");
+        const string block = ConfigRecovery.StartMark + "\n" +
+            "[model_providers.codex_plugin]\nname = \"codex_plugin\"\n" +
+            "base_url = \"http://127.0.0.1:57325/token\"\nwire_api = \"responses\"\n" +
+            "supports_websockets = false\nrequires_openai_auth = false\n" +
+            "experimental_bearer_token = \"local\"\n" + ConfigRecovery.EndMark;
+        string original = "# user\nmodel_provider = \"demo\"\nnotify = [\"old\"]\n";
+        string applied = "# user\nmodel_provider = \"codex_plugin\"\nnotify = [\"old\"]\n\n" + block + "\n";
+        string emptyApplied = "\nmodel_provider = \"codex_plugin\"\n\n" + block + "\n";
+
+        void Setup(string originalText, string appliedText, string currentText, bool existed = true)
+        {
+            var originalBytes = AsarUtil.Utf8(originalText);
+            File.WriteAllBytes(config, AsarUtil.Utf8(currentText));
+            if (existed) File.WriteAllBytes(backup, originalBytes);
+            else if (File.Exists(backup)) File.Delete(backup);
+            var snapshot = new JsonObject
+            {
+                ["existed"] = existed,
+                ["originalHash"] = AsarUtil.Sha256Hex(originalBytes),
+                ["appliedHash"] = AsarUtil.Sha256Hex(AsarUtil.Utf8(appliedText)),
+            };
+            File.WriteAllText(snapshotPath, snapshot.ToJsonString());
+        }
+        void ExpectRejected(string currentText, string originalText, string appliedText)
+        {
+            Setup(originalText, appliedText, currentText);
+            try { ConfigRecovery.Recover(config, dir, _ => {}); throw new Exception("Conflicting config accepted"); }
+            catch (InvalidDataException) { }
+            if (File.ReadAllText(config) != currentText) throw new Exception("Config changed on error");
+        }
+
+        // Exact byte restore, including BOM and CRLF.
+        var bomOriginal = AsarUtil.Utf8("\uFEFF# user\r\nmodel_provider = \"demo\"\r\n");
+        var bomApplied = AsarUtil.Utf8(ConfigRecovery.StartMark + "\n" + ConfigRecovery.EndMark);
+        File.WriteAllBytes(config, bomApplied);
+        File.WriteAllBytes(backup, bomOriginal);
+        File.WriteAllText(snapshotPath, new JsonObject
         {
             ["existed"] = true,
-            ["originalHash"] = AsarUtil.Sha256Hex(original),
-            ["appliedHash"] = AsarUtil.Sha256Hex(applied),
-        };
-        File.WriteAllText(Path.Combine(dir, "overlay-state.json"), snapshot.ToJsonString());
-        if (!ConfigRecovery.Recover(config, dir, _ => {}) || !File.ReadAllBytes(config).SequenceEqual(original))
+            ["originalHash"] = AsarUtil.Sha256Hex(bomOriginal),
+            ["appliedHash"] = AsarUtil.Sha256Hex(bomApplied),
+        }.ToJsonString());
+        if (!ConfigRecovery.Recover(config, dir, _ => {}) || !File.ReadAllBytes(config).SequenceEqual(bomOriginal))
             throw new Exception("Original bytes did not round trip");
-        File.WriteAllBytes(config, applied);
-        File.AppendAllText(config, "\n# edited");
-        try { ConfigRecovery.Recover(config, dir, _ => {}); throw new Exception("External config edit overwritten"); }
-        catch (InvalidDataException) { }
-        File.WriteAllBytes(config, applied);
+
+        Setup(original, applied, applied);
+        if (!ConfigRecovery.Recover(config, dir, _ => {}) || File.ReadAllText(config) != original)
+            throw new Exception("Exact managed config did not restore");
+
+        // Codex rewrites unrelated settings while running; recovery must keep them.
+        string edited = applied.Replace("\"old\"", "\"new\"");
+        Setup(original, applied, edited);
+        if (!ConfigRecovery.Recover(config, dir, _ => {}) || File.ReadAllText(config) != original.Replace("\"old\"", "\"new\""))
+            throw new Exception("External setting edit was not preserved");
+        string extra = "[projects.second]\ntrust_level = \"trusted\"\n";
+        Setup(original, applied, applied + extra);
+        if (!ConfigRecovery.Recover(config, dir, _ => {}) || File.ReadAllText(config) != original + extra)
+            throw new Exception("External table edit was not preserved");
+
+        // Missing original file with external content keeps only the external content.
+        Setup("", emptyApplied, emptyApplied + extra, false);
+        if (!ConfigRecovery.Recover(config, dir, _ => {}) || File.ReadAllText(config) != extra)
+            throw new Exception("External content on new config was not preserved");
+        Setup("", emptyApplied, emptyApplied, false);
+        if (!ConfigRecovery.Recover(config, dir, _ => {}) || File.Exists(config))
+            throw new Exception("Generated config was not removed");
+
+        // Any change to the managed block or provider selection must still stop.
+        foreach (var bad in new[]
+        {
+            applied.Replace("57325", "9999"),
+            applied.Replace("model_provider = \"codex_plugin\"", "model_provider = \"different\""),
+            "model_provider = \"other\"\n" + applied,
+            applied + "extra = true\n",
+            applied + "[model_providers.codex_plugin.http_headers]\nfoo = \"bad\"\n",
+            applied + "[unterminated\n",
+        }) ExpectRejected(bad, original, applied);
+
+        Setup(original, applied, applied);
         File.WriteAllText(backup, "corrupt");
-        try { ConfigRecovery.Recover(config, dir, _ => {}); throw new Exception("Corrupted config accepted"); }
+        try { ConfigRecovery.Recover(config, dir, _ => {}); throw new Exception("Corrupted backup accepted"); }
         catch (InvalidDataException) { }
-        if (!File.ReadAllBytes(config).SequenceEqual(applied)) throw new Exception("Config changed on error");
+        if (File.ReadAllText(config) != applied) throw new Exception("Config changed on backup error");
     }
 
     private static void TestRecoveryPreflight()

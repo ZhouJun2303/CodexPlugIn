@@ -74,6 +74,46 @@ function Invoke-PublishExe {
     if (-not (Test-Path "publish\CodexPlugIn.exe")) { throw "publish\CodexPlugIn.exe 未生成" }
 }
 
+function Stop-RunningApp {
+    $procs = @(Get-Process -Name "CodexPlugIn" -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return }
+    Step "结束正在运行的 CodexPlugIn 进程"
+    $failed = @()
+    foreach ($proc in $procs) {
+        try {
+            Stop-Process -Id $proc.Id -Force -ErrorAction Stop
+            Write-Host "已结束进程 $($proc.Id)"
+        } catch {
+            $failed += $proc.Id
+        }
+    }
+    if ($failed.Count -gt 0) {
+        Write-Host "CodexPlugIn 以管理员权限运行，正在请求管理员权限结束进程：$($failed -join ', ')" -ForegroundColor Yellow
+        $command = "try { Stop-Process -Id $($failed -join ',') -Force -ErrorAction Stop } catch { exit 1 }"
+        try {
+            $elevated = Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $command)
+            if ($elevated.ExitCode -ne 0) { throw "管理员进程返回退出码 $($elevated.ExitCode)" }
+        } catch {
+            Write-Host "管理员权限结束进程失败：$($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    $deadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $deadline -and @(Get-Process -Name "CodexPlugIn" -ErrorAction SilentlyContinue).Count -gt 0) {
+        Start-Sleep -Milliseconds 100
+    }
+    $left = @(Get-Process -Name "CodexPlugIn" -ErrorAction SilentlyContinue)
+    if ($left.Count -gt 0) {
+        throw "无法结束正在运行的 CodexPlugIn 进程（PID: $($left.Id -join ', ')），请手动退出后重试。"
+    }
+}
+
+function Start-BuiltApp {
+    $exe = Join-Path $root "publish\CodexPlugIn.exe"
+    if (-not (Test-Path $exe)) { throw "publish\CodexPlugIn.exe 未生成" }
+    Step "打开 publish\CodexPlugIn.exe"
+    Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe)
+}
+
 function Write-Manifest([string]$ver, [string]$tag) {
     Step "生成更新清单 latest.json / SHA256SUMS.txt / release-notes.md"
     $args = @(
@@ -90,8 +130,10 @@ function Write-Manifest([string]$ver, [string]$tag) {
 
 switch ($Mode) {
     "build" {
+        Stop-RunningApp
         Invoke-PublishExe
         Write-Host "完成：publish\CodexPlugIn.exe（版本 $(Get-CurrentVersion)）" -ForegroundColor Green
+        Start-BuiltApp
     }
     "test" {
         Invoke-Tests

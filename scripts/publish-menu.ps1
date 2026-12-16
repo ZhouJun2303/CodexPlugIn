@@ -113,7 +113,7 @@ if ($Action) {
 while ($true) {
     Write-Host ""
     Write-Host "===== CodexPlugIn 发布菜单（当前 v$(Get-CurrentVersion)）=====" -ForegroundColor Cyan
-    Write-Host "  1. 构建本机 exe（publish\CodexPlugIn.exe，不发布）"
+    Write-Host "  1. 构建本机 exe（结束运行进程，完成后自动打开 publish\CodexPlugIn.exe，不发布）"
     Write-Host "  2. 运行全部测试与自检"
     Write-Host "  3. 仅生成发布产物（测试 + 构建 + latest.json / SHA256SUMS，不提交不推送）"
     Write-Host "  4. 发布新版本到 GitHub（自动更新清单 + Release）"

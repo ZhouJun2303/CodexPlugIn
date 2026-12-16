@@ -104,7 +104,7 @@ dotnet publish src\CodexPlugIn.App\CodexPlugIn.App.csproj -c Release -r win-x64 
 - **下载与安装**：更新面板显示进度条、百分比、已下载/总大小与速度，可取消。下载完成先校验 SHA-256（不匹配立即丢弃），随后由已下载的新版 exe 以隐藏参数 `--apply-update` 等待旧进程退出 → 原子替换目标 exe → 校验哈希 → 重新启动。下载地址必须位于配置的 GitHub Release 资产前缀下且为安全的 `.exe` 文件名，拒绝任何其它来源；缺少 SHA-256 的版本只提供「打开发布页面」手动下载。
 - **发布流程（本地 `publish.bat`，参考 Gitnuro）**：
   1. 双击仓库根目录的 `publish.bat` 打开交互菜单（也可直接传参：`publish.bat build` / `test` / `prepare` / `release -Version 2.0.1 -Notes "更新说明" -Yes`）；
-  2. 菜单 1–3 分别用于：仅构建 `publish\CodexPlugIn.exe`、运行全部测试与自检、生成发布产物（测试 + 自包含单文件 exe + `latest.json` + `SHA256SUMS.txt` + `release-notes.md`，不提交不推送）；
+  2. 菜单 1–3 分别用于：仅构建并自动打开 `publish\CodexPlugIn.exe`（构建前会结束正在运行的 CodexPlugIn 进程，管理员进程会请求 UAC 授权）、运行全部测试与自检、生成发布产物（测试 + 自包含单文件 exe + `latest.json` + `SHA256SUMS.txt` + `release-notes.md`，不提交不推送）；
   3. 菜单 4「发布新版本到 GitHub」会：选择版本升级（patch / minor / major / 自定义，必须大于当前版本）→ 写入 `CodexPlugIn.App.csproj` 的 `<Version>` 与 `README.md` 的「当前版本」→ 运行版本检查、构建、运行时/更新测试与修改器自检 → `dotnet publish` → `scripts/write-latest.mjs` 计算 SHA-256/size 并生成 `latest.json`、`SHA256SUMS.txt` 与发布说明 → 提交版本号并打 tag `v<版本>` → 更新并推送 `release` 分支的 `latest.json` → 推送提交与 tag → `gh release create` 上传 `CodexPlugIn.exe`、`latest.json`、`SHA256SUMS.txt`；
   4. 发布前需要：工作区干净、已安装 [GitHub CLI](https://cli.github.com/) 并执行 `gh auth login`；脚本默认从 git 提交记录生成更新说明，也可在菜单中手动填写；
   5. 用户端下次检查更新即可看到新版本。仓库地址若不是 `ZhouJun2303/CodexPlugIn`，修改 `Core/ToolInfo.cs` 中的 `RepoOwner` / `RepoName` 即可。
