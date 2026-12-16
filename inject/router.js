@@ -5,7 +5,7 @@ const { ORIGINAL_ID } = require('./provider-store');
 
 function canonicalThreadId(value) {
   if (typeof value !== 'string') return '';
-  const s = value.trim().toLowerCase();
+  const s = value.trim().toLowerCase().replace(/^(?:codex:thread:)?local:(?:[^:\s]+:)?/, '');
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s)) return '';
   return s;
 }
@@ -34,8 +34,8 @@ function extractThreadId(headers) {
   const candidates = [
     metadata.thread_id,
     metadata.threadId,
-    h['session_id'],
     h['x-codex-thread-id'],
+    h['session_id'],
   ];
   for (const c of candidates) {
     const id = canonicalThreadId(typeof c === 'string' ? c : '');
@@ -46,13 +46,11 @@ function extractThreadId(headers) {
 
 function resolveRoute(store, headers) {
   const threadId = extractThreadId(headers);
-  let providerId = threadId ? store.getBinding(threadId) : '';
-  let provider = providerId ? store.getProvider(providerId) : null;
-  if (!provider) {
-    providerId = store.defaultProviderId || ORIGINAL_ID;
-    provider = store.getProvider(providerId) || store.getProvider(ORIGINAL_ID);
-  }
-  if (!provider) throw Object.assign(new Error('没有可用的上游供应商'), { status: 502 });
+  const binding = threadId && store.getBinding(threadId);
+  const providerId = binding || store.defaultProviderId || ORIGINAL_ID;
+  const provider = store.getProvider(providerId);
+  if (!provider) throw Object.assign(new Error('绑定的供应商不可用，请重新选择'), { status: 502 });
+  if (threadId && !binding) store.bindThread(threadId, providerId);
   return { threadId, providerId, provider };
 }
 

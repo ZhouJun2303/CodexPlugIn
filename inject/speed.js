@@ -125,6 +125,9 @@ class SpeedMeter {
   constructor(codexHome) {
     this.codexHome = codexHome;
     this.sessions = new Map();
+    this.watched = new Map();
+    this.index = new Map();
+    this.lastIndex = -Infinity;
     this.timer = null;
   }
 
@@ -135,6 +138,37 @@ class SpeedMeter {
       out.push(path.join(this.codexHome, 'sessions', String(d.getFullYear()), pad2(d.getMonth() + 1), pad2(d.getDate())));
     }
     return out;
+  }
+
+  // Rollouts stay in the creation date folder when an old thread is resumed.
+  // Index names on demand, and read only requested/active historical files.
+  watch(id, now = Date.now()) {
+    if (!id || this.watched.has(id)) return;
+    for (const [file, session] of this.sessions) {
+      if (session.id === id) { this.watched.set(id, file); return; }
+    }
+    if (now - this.lastIndex >= 30000) {
+      this.lastIndex = now;
+      const root = path.join(this.codexHome, 'sessions');
+      const visit = (dir, depth) => {
+        let entries;
+        try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+        for (const e of entries) {
+          if (depth < 3 && e.isDirectory() && /^\d{2,4}$/.test(e.name)) {
+            visit(path.join(dir, e.name), depth + 1);
+          } else if (depth === 3 && e.isFile()) {
+            const m = /^rollout-.*-([0-9a-f-]{36})\.jsonl$/i.exec(e.name);
+            if (m) this.index.set(m[1].toLowerCase(), path.join(dir, e.name));
+          }
+        }
+      };
+      this.index.clear();
+      visit(root, 0);
+    }
+    const file = this.index.get(id);
+    if (!file) return;
+    this._readFile(file, now);
+    if (this.sessions.get(file)?.id === id) this.watched.set(id, file);
   }
 
   poll(now = Date.now()) {
@@ -148,6 +182,12 @@ class SpeedMeter {
         seen.add(full);
         try { this._readFile(full, now); } catch (e) { log('speed read error', name, e.message); }
       }
+    }
+    for (const [id, full] of this.watched) {
+      if (seen.has(full)) continue;
+      if (!fs.existsSync(full)) { this.watched.delete(id); continue; }
+      seen.add(full);
+      try { this._readFile(full, now); } catch (e) { log('history read error', e.message); }
     }
     for (const [full, session] of this.sessions) {
       if (!seen.has(full) && now - session.lastSeen > 3600000) this.sessions.delete(full);
@@ -165,6 +205,7 @@ class SpeedMeter {
     session.lastSeen = now;
     if (stat.size < session.offset) {
       session.offset = 0;
+      session.skipLine = false;
       session.id = '';
       session.meter = null;
     }
@@ -179,10 +220,17 @@ class SpeedMeter {
         if (read <= 0) break;
         const chunk = buf.subarray(0, read);
         const lastNewline = chunk.lastIndexOf(0x0a);
-        if (lastNewline < 0) break; // wait for a complete line
+        if (lastNewline < 0) {
+          // A huge attachment must not block all later token_count records.
+          if (read < 4 * 1024 * 1024) break;
+          offset += read;
+          session.skipLine = true;
+          continue;
+        }
         const text = chunk.subarray(0, lastNewline + 1).toString('utf8');
         offset += lastNewline + 1;
-        let start = 0;
+        let start = session.skipLine ? text.indexOf('\n') + 1 : 0;
+        session.skipLine = false;
         for (;;) {
           const pos = text.indexOf('\n', start);
           if (pos < 0) break;

@@ -11,7 +11,7 @@
     <RootNamespace>CodexPlugIn</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
-    <Version>1.0.0</Version>
+    <Version>2.0.0</Version>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <InvariantGlobalization>false</InvariantGlobalization>
     <PublishSingleFile>true</PublishSingleFile>
@@ -24,7 +24,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="..\..\inject\*.*" LogicalName="plugin-runtime/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="..\..\inject\*.*" Exclude="..\..\inject\update-block.js" LogicalName="plugin-runtime/%(Filename)%(Extension)" />
     <Resource Include="Assets\app.ico" />
   </ItemGroup>
 

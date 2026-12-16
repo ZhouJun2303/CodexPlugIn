@@ -454,7 +454,7 @@ experimental_bearer_token = "sk-second"
     // Runtime config.toml candidates can also be selected as the default.
     store.bindThread(t2, 'cfg:extra');
     store.setDefaultProvider('cfg:extra');
-    assert.strictEqual(router.resolveRoute(store, { session_id: t3 }).providerId, 'cfg:extra');
+    assert.strictEqual(router.resolveRoute(store, { session_id: t3 }).providerId, b.id, 'first request pins binding');
     assert.strictEqual(router.resolveRoute(store, { session_id: t1 }).providerId, a.id);
 
     // Reset a binding -> falls back to the current default (last used).
@@ -464,91 +464,6 @@ experimental_bearer_token = "sk-second"
     const reloaded = new ProviderStore({ dataDir: dir });
     assert.strictEqual(reloaded.defaultProviderId, 'cfg:extra');
     fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  await test('update-block: URL filter matches only Codex update feeds', () => {
-    const { isBlockedUpdateUrl } = require(path.join(RT, 'update-block'));
-    assert.strictEqual(isBlockedUpdateUrl('https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json'), true);
-    assert.strictEqual(isBlockedUpdateUrl('https://persistent.oaistatic.com/codex-app-prod/windows-release.json'), true);
-    assert.strictEqual(isBlockedUpdateUrl('https://persistent.oaistatic.com/codex-app-prod/appcast.xml'), true);
-    assert.strictEqual(isBlockedUpdateUrl('https://updates.oaistatic.com/anything'), true);
-    assert.strictEqual(isBlockedUpdateUrl('https://chatgpt.com/backend-api/codex/responses'), false);
-    assert.strictEqual(isBlockedUpdateUrl('https://persistent.oaistatic.com/other/asset.js'), false);
-    assert.strictEqual(isBlockedUpdateUrl('https://example.com/windows-update.json'), false);
-    assert.strictEqual(isBlockedUpdateUrl('not a url'), false);
-  });
-
-  await test('update-block: wrapAddon neutralizes update methods only', () => {
-    const { wrapAddon } = require(path.join(RT, 'update-block'));
-    const addon = {
-      marker: 'M',
-      family: 'OpenAI.Codex_2p2nqsd0c76g0',
-      discoverStoreUpdates() { return { hasUpdate: true, canSilentlyDownload: true }; },
-      isStoreUpdateBlockedByPolicy() { return true; },
-      trySilentDownloadStoreUpdates() { return { hasUpdate: true, canSilentlyDownload: true, completed: true, overallState: 'Completed' }; },
-      trySilentDownloadAndInstallStoreUpdates() { return { overallState: 'Completed' }; },
-      requestDownloadAndInstallStoreUpdates() { return { overallState: 'Completed' }; },
-      stagePackage() { return '/tmp/x'; },
-      getCurrentPackageFamily() { return this.family; },
-      getPackageLocalCachePath(p) { return 'cache:' + p; },
-    };
-    const wrapped = wrapAddon(addon);
-    assert.notStrictEqual(wrapped, addon);
-    assert.strictEqual(wrapped.marker, 'M');
-    assert.strictEqual(wrapped.getCurrentPackageFamily(), 'OpenAI.Codex_2p2nqsd0c76g0');
-    assert.strictEqual(wrapped.getPackageLocalCachePath('a'), 'cache:a');
-    assert.strictEqual(wrapped.isStoreUpdateBlockedByPolicy(), false);
-    assert.deepStrictEqual(wrapped.discoverStoreUpdates(), { hasUpdate: false, canSilentlyDownload: false });
-    assert.deepStrictEqual(wrapped.trySilentDownloadStoreUpdates(), { hasUpdate: false, canSilentlyDownload: false, completed: false, overallState: 'NoUpdates' });
-    assert.deepStrictEqual(wrapped.trySilentDownloadAndInstallStoreUpdates(), { hasUpdate: false, canSilentlyDownload: false, completed: false, overallState: 'NoUpdates' });
-    assert.deepStrictEqual(wrapped.requestDownloadAndInstallStoreUpdates(), { overallState: 'NoUpdates' });
-    assert.strictEqual(wrapped.stagePackage('p'), undefined);
-    assert.strictEqual(wrapped.__codexPluginWrapped, true);
-    assert.strictEqual(wrapAddon(wrapped), wrapped, 'wrapping must be idempotent');
-    assert.strictEqual(addon.discoverStoreUpdates().hasUpdate, true, 'original addon must stay untouched');
-  });
-
-  await test('update-block: installHooks blocks net.fetch and wraps windows-updater.node', async () => {
-    const { installHooks } = require(path.join(RT, 'update-block'));
-    const origDlopen = process.dlopen;
-    process.dlopen = function fakeDlopen(module, filename) {
-      module.exports = {
-        discoverStoreUpdates() { return { hasUpdate: true, canSilentlyDownload: true }; },
-        getCurrentPackageFamily() { return 'fam'; },
-        filename,
-      };
-    };
-    try {
-      const calls = [];
-      const fakeNet = {
-        fetch(input) { calls.push(typeof input === 'string' ? input : input.url); return Promise.resolve({ ok: true, url: calls[calls.length - 1] }); },
-      };
-      installHooks({ net: fakeNet });
-      assert.strictEqual(process.dlopen.__codexPluginUpdateBlock, true);
-      assert.strictEqual(fakeNet.fetch.__codexPluginUpdateBlock, true);
-
-      const updaterMod = { exports: {} };
-      process.dlopen(updaterMod, 'C:\\x\\resources\\native\\windows-updater.node');
-      assert.strictEqual(updaterMod.exports.discoverStoreUpdates().hasUpdate, false);
-      assert.strictEqual(updaterMod.exports.getCurrentPackageFamily(), 'fam');
-
-      const otherMod = { exports: {} };
-      process.dlopen(otherMod, 'C:\\x\\resources\\native\\other.node');
-      assert.strictEqual(otherMod.exports.discoverStoreUpdates().hasUpdate, true);
-
-      await assert.rejects(() => fakeNet.fetch('https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json'), /blocked by CodexPlugIn/);
-      await assert.rejects(() => fakeNet.fetch({ url: 'https://persistent.oaistatic.com/codex-app-prod/windows-release.json' }), /blocked by CodexPlugIn/);
-      await assert.rejects(() => fakeNet.fetch({ href: 'https://updates.oaistatic.com/x' }), /blocked by CodexPlugIn/);
-      const allowed = await fakeNet.fetch('https://chatgpt.com/backend-api/codex/responses');
-      assert.strictEqual(allowed.ok, true);
-      assert.deepStrictEqual(calls, ['https://chatgpt.com/backend-api/codex/responses']);
-
-      const bootstrap = fs.readFileSync(path.join(RT, 'bootstrap.js'), 'utf8');
-      assert.ok(bootstrap.includes("require('./update-block').installHooks()"), 'bootstrap must install update hooks');
-      assert.ok(bootstrap.includes('CODEX_PLUGIN_COPY'), 'bootstrap must allow copy-mode launches');
-    } finally {
-      process.dlopen = origDlopen;
-    }
   });
 
   await test('ui/runtime: bind requires stopped conversation, confirm modal, default tracking', () => {
@@ -584,8 +499,9 @@ experimental_bearer_token = "sk-second"
     }
     const window = { addEventListener() {}, innerWidth: 1000, innerHeight: 800 };
     const document = Object.assign(element(), { createElement: element, documentElement: element() });
+    const location = {};
     require('vm').runInNewContext(fs.readFileSync(path.join(RT, 'ui.js'), 'utf8'), {
-      window, document, setInterval() {}, location: {}, console,
+      window, document, setInterval() {}, location, console,
     });
     const quick = nodes['cp-quick'], hud = nodes['cp-hud'], modal = nodes['cp-modal'];
     modal.querySelector = element;
@@ -608,6 +524,7 @@ experimental_bearer_token = "sk-second"
     click(modal, { 'data-cp-confirm': 'ok' });
     assert.deepStrictEqual(drain(), [{ type: 'setDefaultProvider', providerId: 'cc:local' }]);
     const threadId = '11111111-2222-3333-4444-555555555555';
+    location.pathname = '/local/' + threadId;
     window.__codexPluginApply({ ...state, threadId });
     selectLocal();
     click(modal, { 'data-cp-confirm': 'ok' });
@@ -742,6 +659,271 @@ experimental_bearer_token = "sk-second"
     assert.ok(Math.abs(snap[thread].rate - 120 / 11) < 0.01, 'rate=' + snap[thread].rate);
     assert.ok(Math.abs(snap[thread].avg - 120 / 11) < 0.01, 'avg=' + snap[thread].avg);
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('ui: per-window current speed, historical prefixed IDs, collapsed sidebar and ambiguous selection', () => {
+    function renderer() {
+      const nodes = {};
+      const state = { rows: [], composer: [], existing: false };
+      const location = { pathname: '/' };
+      function element() {
+        return {
+          style: {}, attributes: [], tagName: 'DIV', cloneNode: element,
+          classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+          setAttribute(k, v) {
+            if (k === 'id' || k === 'class') nodes[v] = this;
+            this[k] = v;
+          },
+          getAttribute(k) { return this[k]; },
+          addEventListener(k, fn) { this[k] = fn; },
+          appendChild() {}, getClientRects: () => [{}], closest() { return this; },
+          insertAdjacentElement(p, el) { this.nextElementSibling = el; el.isConnected = true; },
+          querySelector() { return null; },
+          getBoundingClientRect: () => ({ right: 400, top: 400, bottom: 440 }),
+        };
+      }
+      const plugins = element();
+      const document = Object.assign(element(), {
+        createElement: element, documentElement: element(), createTextNode() {}, createTreeWalker: () => ({ nextNode: () => null }),
+        querySelector(q) { return q.includes('data-local-conversation-user-anchor') && state.existing ? {} : null; },
+        querySelectorAll(q) {
+          if (q.includes('a[href')) return [plugins];
+          if (q.includes('data-above-composer')) return state.composer;
+          if (q.includes('sidebar-thread-id')) return state.rows;
+          return [];
+        },
+      });
+      const window = { addEventListener() {}, innerWidth: 1000, innerHeight: 800 };
+      require('vm').runInNewContext(fs.readFileSync(path.join(RT, 'ui.js'), 'utf8'), {
+        window, document, location, NodeFilter: { SHOW_TEXT: 4 }, setInterval() {},
+        console: { error(...args) { throw new Error(args.join(' ')); } },
+      });
+      return { nodes, state, location, window, element };
+    }
+    const a = '12345678-1234-1234-1234-123456789abc';
+    const b = '12345678-1234-1234-1234-123456789def';
+    const activeThreads = [{ id: a, rate: 32.6 }, { id: b, rate: 17.5 }];
+    function render(view) {
+      const result = view.window.__codexPluginDrain();
+      const speed = activeThreads.find(x => x.id === result.threadId);
+      view.window.__codexPluginApply({
+        ...result, activeThreads, providers: [{ id: '__original__', name: 'Local' }, { id: 'other', name: 'Remote' }],
+        speed: speed && { ...speed, running: true, sampled: true, avg: 28.4, output: 1826 },
+      });
+      return result;
+    }
+    const left = renderer(), right = renderer();
+    for (const prefix of ['', 'local:', 'local:local:', 'codex:thread:local:']) {
+      left.state.rows = [Object.assign(left.element(), {
+        'data-app-action-sidebar-thread-id': prefix + a.toUpperCase(),
+        'data-app-action-sidebar-thread-kind': 'local',
+        'data-app-action-sidebar-thread-active': 'true',
+      })];
+      assert.strictEqual(render(left).threadId, a);
+      assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '32.6 tok/s');
+      const hud = left.nodes['cp-hud'];
+      assert.match(hud.innerHTML, /32\.6.*总平均 28\.4.*Local.*1,826.*其他 1 个生成中/);
+    }
+    left.nodes['cp-hud'].pointerdown({ button: 0, preventDefault() {} });
+    left.nodes['cp-hud'].pointerup({});
+    assert.match(left.nodes['cp-quick'].innerHTML, /切换当前对话供应商/);
+    assert.match(left.nodes['cp-quick'].innerHTML, /disabled/);
+    assert.doesNotMatch(left.nodes['cp-quick'].innerHTML, /选择新对话供应商/);
+    right.location.pathname = '/local/' + b;
+    assert.strictEqual(render(right).threadId, b);
+    assert.strictEqual(right.nodes['cp-entry-badge'].textContent, '17.5 tok/s');
+    assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '32.6 tok/s');
+    left.state.rows = [];
+    left.state.composer = [Object.assign(left.element(), { 'data-above-composer-conversation-id': b })];
+    assert.strictEqual(render(left).threadId, b);
+    assert.strictEqual(left.nodes['cp-quick'].hidden, true);
+    assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '17.5 tok/s');
+    left.location.pathname = '/local/' + a;
+    assert.strictEqual(render(left).pending, true);
+    assert.match(left.nodes['cp-hud'].innerHTML, /正在识别对话/);
+    left.location.pathname = '/';
+    left.state.composer = [];
+    left.state.existing = true;
+    assert.strictEqual(render(left).pending, true);
+    left.state.existing = false;
+    left.state.rows = [Object.assign(left.element(), {
+      'data-app-action-sidebar-thread-active': 'true', 'data-app-action-sidebar-thread-id': 'unknown:format',
+    })];
+    assert.strictEqual(render(left).pending, true);
+    left.nodes['cp-hud'].pointerdown({ button: 0, preventDefault() {} });
+    left.nodes['cp-hud'].pointerup({});
+    assert.strictEqual(left.nodes['cp-quick'].hidden, true);
+    left.state.rows = [];
+    assert.strictEqual(render(left).pending, false);
+    assert.strictEqual(render(left).threadId, '');
+  });
+
+  await test('speed: retained history and oversized rollout lines do not hide later samples', () => {
+    const dir = tmpDir('history');
+    try {
+      const thread = 'abcdefab-bbbb-cccc-dddd-eeeeeeeeeeee';
+      const folder = path.join(dir, 'sessions', '2021', '10', '04');
+      fs.mkdirSync(folder, { recursive: true });
+      const file = path.join(folder, 'rollout-2021-10-04T10-00-00-' + thread + '.jsonl');
+      const now = Date.now();
+      const event = (type, t, extra) => JSON.stringify({
+        type: 'event_msg', timestamp: new Date(t).toISOString(), payload: { type, ...extra },
+      });
+      fs.writeFileSync(file, [
+        JSON.stringify({ type: 'session_meta', payload: { id: thread } }),
+        'a'.repeat(5 * 1024 * 1024), event('task_started', now - 10000),
+        event('token_count', now, { info: { last_token_usage: { output_tokens: 230 } } }), '',
+      ].join('\n'));
+      const meter = new SpeedMeter(dir);
+      meter.watch(thread, now);
+      assert.strictEqual(meter.snapshot(now)[thread].rate, 23);
+      fs.appendFileSync(file, event('task_complete', now) + '\n');
+      meter.poll(now + 1000);
+      assert.strictEqual(meter.snapshot(now + 1000)[thread].running, false);
+      assert.strictEqual(meter.snapshot(now + 1000)[thread].avg, 23);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await test('gateway: ten simultaneous streams keep separate routes and never share credentials', async () => {
+    const dir = tmpDir('ten');
+    const store = new ProviderStore({ dataDir: dir });
+    const servers = [], hits = [], open = [];
+    const listen = (s) => new Promise((resolve) => s.listen(0, '127.0.0.1', resolve));
+    const gw = createGateway({ port: 0, token: 'demo', resolveRoute: h => router.resolveRoute(store, h) });
+    try {
+      const { port } = await gw.start();
+      const threads = [];
+      for (let i = 0; i < 10; i++) {
+        const server = http.createServer((req, res) => {
+          hits[i] = [req.headers.authorization, req.headers.cookie, req.headers['chatgpt-account-id']];
+          res.setHeader('content-type', 'text/event-stream');
+          res.write('data: ' + i + '\n\n');
+          open.push(res);
+          if (open.length === 10) for (const stream of open) stream.end('data: [DONE]\n\n');
+        });
+        servers.push(server);
+        await listen(server);
+        const id = 'aa00000' + i + '-bbbb-cccc-dddd-eeeeeeeeeeee';
+        threads.push(id);
+        store.setRuntimeProviders(null, [...store.runtimeProviders, {
+          id: 'p' + i, name: 'Server ' + i, kind: 'api_key', key: 'key-' + i,
+          baseUrl: 'http://127.0.0.1:' + server.address().port,
+        }]);
+        store.bindThread(id, 'p' + i);
+      }
+      await Promise.all(threads.map(async (id, i) => {
+        const response = await fetch('http://127.0.0.1:' + port + '/demo/responses', {
+          method: 'POST', body: '{}', signal: AbortSignal.timeout(5000),
+          headers: { 'x-codex-thread-id': 'local:local:' + id, session_id: threads[0],
+            authorization: 'Bearer hidden', cookie: 'hidden', 'chatgpt-account-id': 'hidden' },
+        });
+        assert.strictEqual(await response.text(), 'data: ' + i + '\n\ndata: [DONE]\n\n');
+        assert.deepStrictEqual(hits[i], ['Bearer key-' + i, undefined, undefined]);
+      }));
+      assert.strictEqual(open.length, 10);
+      assert.deepStrictEqual(gw.activeThreads(), []);
+    } finally {
+      await gw.stop();
+      for (const s of servers) { s.closeAllConnections(); s.close(); }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('store: encryption failure never persists data or mutates memory, homes isolated', () => {
+    const dir = tmpDir('crypto');
+    const util = require('../inject/util');
+    const previous = util.dpapiProtect;
+    try {
+      util.dpapiProtect = () => null;
+      const store = new ProviderStore({ dataDir: dir });
+      assert.throws(() => store.addProvider({ name: 'a', baseUrl: 'https://a', apiKey: 'private' }), /系统加密不可用/);
+      assert.strictEqual(store.providers.length, 0);
+      assert.strictEqual(fs.existsSync(store.providersFile), false);
+      const { profileDataDir } = require('../inject/plugin');
+      assert.notStrictEqual(profileDataDir(path.join(dir, 'A')), profileDataDir(path.join(dir, 'B')));
+    } finally {
+      util.dpapiProtect = previous;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('runtime: gateway failure or a different profile cannot take over config', async () => {
+    const home = tmpDir('runtime');
+    const config = path.join(home, 'config.toml');
+    const bytes = Buffer.from('# saved\r\nmodel_provider = "openai"\r\n');
+    fs.writeFileSync(config, bytes);
+    const vm = require('node:vm');
+    const EventEmitter = require('node:events');
+    const realRequire = require('module').createRequire(path.join(RT, 'plugin.js'));
+    const source = fs.readFileSync(path.join(RT, 'plugin.js'), 'utf8');
+    let release;
+    const listening = new Promise(resolve => { release = resolve; });
+    const app = new EventEmitter();
+    const context = {
+      __dirname: RT, module: { exports: {} }, process: new EventEmitter(),
+      clearTimeout, setTimeout, console,
+      require(name) {
+        if (name === 'electron') return { app, safeStorage: null };
+        if (name === './gateway') return { createGateway: () => ({
+          start: () => listening, stop: async () => {}, activeThreads: () => [],
+        }) };
+        if (name === './util') return { ...realRequire(name), DATA_DIR: home, codexHome: () => home, log() {} };
+        if (name === './ccswitch') return { preview: () => ({}), publicPreview: () => ({ available: false }) };
+        return realRequire(name);
+      },
+    };
+    context.process.env = {};
+    app.whenReady = () => Promise.resolve();
+    try {
+      vm.runInNewContext(source, context);
+      context.module.exports.start();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(fs.readFileSync(config).equals(bytes));
+      release({ ok: false, error: 'unavailable' });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(fs.readFileSync(config).equals(bytes));
+      assert.deepStrictEqual(fs.readdirSync(home), ['config.toml']);
+    } finally {
+      app.emit('will-quit');
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  await test('ui: only the desktop app window receives plugin state', async () => {
+    const { installUiHooks } = require('../inject/ui-inject');
+    const EventEmitter = require('node:events');
+    const app = new EventEmitter(), calls = [];
+    const hooks = installUiHooks({ app, log() {}, getUiScript: () => 'demo', buildState: () => ({}), onDrain() {} });
+    hooks.install();
+    try {
+      for (const [id, url] of ['https://example.com', 'app://fs/file', 'app://-/index.html'].entries()) {
+        const wc = Object.assign(new EventEmitter(), {
+          id, getType: () => 'window', getURL: () => url, isDestroyed: () => false,
+          executeJavaScript: async () => { calls.push(url); },
+        });
+        app.emit('web-contents-created', null, wc);
+        wc.emit('dom-ready');
+      }
+      assert.deepStrictEqual(calls, ['app://-/index.html']);
+    } finally { hooks.stop(); }
+  });
+
+  await test('store: protect credentials in headers and prevent edits while busy', () => {
+    const dir = tmpDir('busy');
+    try {
+      let busy = false;
+      const store = new ProviderStore({ dataDir: dir, isBusy: () => busy });
+      const p = store.addProvider({ name: 'test', baseUrl: 'https://example.test', apiKey: 'hidden-secret',
+        headers: { 'x-api-key': 'hidden-header' }, query: { key: 'hidden-query' } });
+      assert.doesNotMatch(fs.readFileSync(store.providersFile, 'utf8'), /hidden-|b64:/);
+      const restored = new ProviderStore({ dataDir: dir });
+      assert.deepStrictEqual(restored.getProvider(p.id).headers, p.headers);
+      assert.deepStrictEqual(restored.getProvider(p.id).query, p.query);
+      busy = true;
+      assert.throws(() => store.deleteProvider(p.id), /正在使用/);
+      assert.throws(() => store.updateProvider(p.id, { apiKey: 'changed' }), /正在使用/);
+      assert.strictEqual(store.getProvider(p.id).key, 'hidden-secret');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

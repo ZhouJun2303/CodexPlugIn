@@ -1,3 +1,5 @@
+using System.IO;
+
 namespace CodexPlugIn.Core;
 
 public enum InstallState
@@ -7,6 +9,9 @@ public enum InstallState
     UnsupportedVersion,
     UnsupportedBuild,
     Modified,
+    Protected,
+    UpdatesUnverified,
+    PendingRecovery,
     Invalid,
 }
 
@@ -29,12 +34,24 @@ public sealed class CodexInstallation
     public string AsarSha256 { get; set; } = "";
     public string ExeSha256 { get; set; } = "";
 
+    public bool Protected => IsAppx || InstallLocation.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase)
+        || File.Exists(System.IO.Path.Combine(InstallLocation, "AppxManifest.xml"));
+    public bool LegacyCopy { get; set; }
+    public string AboutVersion { get; set; } = "";
+    public string HeaderSha256 { get; set; } = "";
+    public string Compatibility { get; set; } = "未评估";
+    public string UpdateControl { get; set; } = "无法验证应用及安装渠道的自动更新控制";
+    public bool IsKnownBuild { get; set; }
+
     public string DisplayName => string.IsNullOrEmpty(PackageFullName) ? InstallLocation : PackageFullName;
     public bool IsAppx => Source.StartsWith("Appx", StringComparison.Ordinal);
     public bool SelectableForInject => State == InstallState.Ready;
 
     public string StateLabel => State switch
     {
+        InstallState.Protected => "受系统保护",
+        InstallState.UpdatesUnverified => "更新控制未验证",
+        InstallState.PendingRecovery => "待恢复",
         InstallState.Ready => "可注入",
         InstallState.Injected => "已注入",
         InstallState.UnsupportedVersion => "版本不支持",

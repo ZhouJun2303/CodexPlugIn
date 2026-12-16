@@ -15,12 +15,16 @@ function installUiHooks(options) {
   const attached = new Map();
   let timer = null;
 
+  function trusted(wc) {
+    try {
+      const u = new URL(wc.getURL());
+      return u.protocol === 'app:' && u.host === '-';
+    } catch { return false; }
+  }
+
   function inject(wc) {
     if (!wc || wc.isDestroyed()) return;
-    try {
-      const url = typeof wc.getURL === 'function' ? String(wc.getURL() || '') : '';
-      if (url.startsWith('devtools://') || url.startsWith('chrome-devtools://')) return;
-    } catch (_) { /* ignore */ }
+    if (!trusted(wc)) return;
     let source;
     try { source = getUiScript(); } catch (e) { log('read ui script failed', e.message); return; }
     wc.executeJavaScript(source, false).then(() => {
@@ -31,17 +35,20 @@ function installUiHooks(options) {
   }
 
   async function tick() {
-    for (const entry of [...attached.values()]) {
+    await Promise.all([...attached.values()].map(async (entry) => {
       const wc = entry.wc;
-      if (!wc || wc.isDestroyed()) { attached.delete(entry.id); continue; }
-      if (entry.busy) continue;
+      if (!wc || wc.isDestroyed()) { attached.delete(entry.id); return; }
+      if (entry.busy || !trusted(wc)) return;
       entry.busy = true;
       try {
         const drained = await wc.executeJavaScript('window.__codexPluginDrain ? window.__codexPluginDrain() : null', false);
         if (drained && typeof drained === 'object') {
           if (typeof drained.threadId === 'string') entry.threadId = drained.threadId;
+          entry.pending = !!drained.pending;
+          if (!trusted(wc)) return;
           onDrain(drained, entry);
         }
+        if (!drained || !trusted(wc)) return;
         const state = buildState(entry);
         const arg = JSON.stringify(state);
         await wc.executeJavaScript(`window.__codexPluginApply && window.__codexPluginApply(${arg})`, false);
@@ -50,7 +57,7 @@ function installUiHooks(options) {
       } finally {
         entry.busy = false;
       }
-    }
+    }));
   }
 
   function install() {
@@ -59,9 +66,7 @@ function installUiHooks(options) {
       try {
         if (!wc || typeof wc.getType !== 'function') return;
         const type = wc.getType();
-        // The UI may live in a BrowserWindow, WebContentsView (browserView) or webview; attach
-        // to every page-like webContents except background pages.
-        if (type === 'backgroundPage') return;
+        if (!['window', 'browserView'].includes(type)) return;
         const entry = { id: wc.id, wc, threadId: '', busy: false };
         attached.set(wc.id, entry);
         wc.on('dom-ready', () => { if (attached.has(wc.id)) inject(wc); });

@@ -26,6 +26,7 @@ function createGateway(options) {
   const prefix = '/' + token;
   let server = null;
   let listening = false;
+  const inFlight = new Map();
 
   function handle(req, res) {
     const started = Date.now();
@@ -78,9 +79,15 @@ function createGateway(options) {
     if (provider.kind === 'api_key') {
       headers['authorization'] = `Bearer ${provider.key}`;
       delete headers['chatgpt-account-id'];
+      delete headers.cookie;
+      delete headers['x-api-key'];
     }
     if (provider.headers) {
-      for (const [k, v] of Object.entries(provider.headers)) headers[k.toLowerCase()] = v;
+      for (const [k, v] of Object.entries(provider.headers)) {
+        const name = k.toLowerCase();
+        if (HOP_BY_HOP.has(name) || ['authorization', 'cookie', 'chatgpt-account-id', 'content-length'].includes(name)) continue;
+        headers[name] = v;
+      }
     }
     headers['host'] = upstream.host;
 
@@ -131,13 +138,21 @@ function createGateway(options) {
     });
     req.on('aborted', () => { try { upstreamReq.destroy(); } catch (_) { /* ignore */ } });
     res.on('close', () => { if (!res.writableEnded) { try { upstreamReq.destroy(); } catch (_) { /* ignore */ } } });
+    if (threadId) {
+      inFlight.set(threadId, (inFlight.get(threadId) || 0) + 1);
+      res.once('close', () => {
+        const remaining = inFlight.get(threadId) - 1;
+        if (remaining > 0) inFlight.set(threadId, remaining);
+        else inFlight.delete(threadId);
+      });
+    }
     req.pipe(upstreamReq);
     log(`gateway >> ${req.method} ${suffix} thread=${threadId || '-'} provider=${providerId} upstream=${upstream.protocol}//${upstream.host}${fullPath}`);
   }
 
   function start() {
     return new Promise((resolve) => {
-      if (server && listening) { resolve({ ok: true, port }); return; }
+      if (server && listening) { resolve({ ok: true, port: server.address().port }); return; }
       server = http.createServer(handle);
       server.on('clientError', (err, socket) => { try { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch (_) { /* ignore */ } });
       let settled = false;
@@ -148,8 +163,8 @@ function createGateway(options) {
       });
       server.listen(port, '127.0.0.1', () => {
         listening = true;
-        log(`gateway listening 127.0.0.1:${port}`);
-        done({ ok: true, port });
+        log(`gateway listening 127.0.0.1:${server.address().port}`);
+        done({ ok: true, port: server.address().port });
       });
     });
   }
@@ -165,7 +180,7 @@ function createGateway(options) {
     });
   }
 
-  return { start, stop, get listening() { return listening; } };
+  return { start, stop, activeThreads: () => [...inFlight.keys()], get listening() { return listening; } };
 }
 
 module.exports = { createGateway };

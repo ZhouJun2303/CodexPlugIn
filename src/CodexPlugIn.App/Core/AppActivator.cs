@@ -89,16 +89,8 @@ public static class AppActivator
         return false;
     }
 
-    public static bool RelaunchOperation(bool inject, IReadOnlyCollection<string>? targetIds, PatchState? state,
-        IReadOnlyList<CodexInstallation> installs, string? runningExe, Action<string> log, out string message)
+    public static bool RelaunchOperation(IReadOnlyList<CodexInstallation> installs, string? runningExe, out string message)
     {
-        if (inject && state != null)
-        {
-            var rec = state.Installs.FirstOrDefault(r =>
-                string.Equals(r.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase) &&
-                (targetIds == null || targetIds.Count == 0 || targetIds.Contains(r.Id, StringComparer.OrdinalIgnoreCase)));
-            if (rec != null) return CopyInjector.LaunchViaEntry(rec, log, out message);
-        }
         var target = PickForRelaunch(installs, runningExe);
         if (target == null)
         {

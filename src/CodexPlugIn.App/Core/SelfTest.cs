@@ -32,10 +32,24 @@ public static class SelfTest
 
         try
         {
-            if (TestCopyMirror(out string copyDetail)) Ok("copy-mode mirror & safe cleanup", copyDetail);
-            else Fail("copy-mode mirror & safe cleanup", copyDetail);
+            TestCompatibility();
+            Ok("unlisted versions, protected packages, pending recovery and known hash mismatch");
         }
-        catch (Exception ex) { Fail("copy-mode mirror & safe cleanup", ex.ToString()); }
+        catch (Exception ex) { Fail("compatibility", ex.ToString()); }
+
+        try
+        {
+            TestConfigRecovery();
+            Ok("configuration backup, exact byte restore and external edits");
+        }
+        catch (Exception ex) { Fail("configuration recovery", ex.ToString()); }
+
+        try
+        {
+            TestRecoveryPreflight();
+            Ok("recovery preflight, backup and external change checks");
+        }
+        catch (Exception ex) { Fail("recovery preflight", ex.ToString()); }
 
         try
         {
@@ -47,10 +61,10 @@ public static class SelfTest
         try
         {
             string detail = TestRealInstallation(output, overrideDirectories);
-            if (detail.StartsWith("FAIL", StringComparison.Ordinal)) Fail("real installation patch (in-memory)", detail[5..].TrimStart(' ', ':'));
-            else Ok("real installation patch (in-memory)", detail);
+            if (detail.StartsWith("FAIL", StringComparison.Ordinal)) Fail("read-only compatibility", detail[5..].TrimStart(' ', ':'));
+            else Ok("read-only compatibility", detail);
         }
-        catch (Exception ex) { Fail("real installation patch (in-memory)", ex.ToString()); }
+        catch (Exception ex) { Fail("read-only compatibility", ex.ToString()); }
 
         try
         {
@@ -175,84 +189,114 @@ public static class SelfTest
         return ms.ToArray();
     }
 
-    private static bool TestCopyMirror(out string detail)
+    private static void TestCompatibility()
     {
-        detail = "";
-        string root = Path.Combine(Path.GetTempPath(), "codexplugin-selftest-" + Guid.NewGuid().ToString("N"));
-        try
+        using var test = new TemporaryInstall();
+        var rec = test.Record;
+        var package = new JsonObject
         {
-            string srcApp = Path.Combine(root, "src", "app");
-            string dstApp = Path.Combine(root, "dst", "app");
-            void WriteRel(string baseDir, string rel, string text)
-            {
-                string p = Path.Combine(baseDir, rel.Replace('/', Path.DirectorySeparatorChar));
-                Directory.CreateDirectory(Path.GetDirectoryName(p)!);
-                File.WriteAllText(p, text, Encoding.UTF8);
-            }
-            WriteRel(srcApp, "ChatGPT.exe", "orig-exe");
-            WriteRel(srcApp, "chrome.dll", "orig-dll");
-            WriteRel(srcApp, "resources/app.asar", "orig-asar");
-            WriteRel(srcApp, "resources/webview.asar", "orig-webview");
-            WriteRel(srcApp, "resources/locales.json", "locales-json");
-            WriteRel(srcApp, "resources/native/windows-updater.node", "node-binary");
-            WriteRel(srcApp, "resources/app.asar.unpacked/node_modules/x/index.js", "unpacked-x");
-            WriteRel(srcApp, "locales/zh-CN.pak", "pak-data");
+            ["version"] = "99.9999.99999",
+            ["name"] = "openai-codex-electron",
+            ["main"] = PatchManifest.All[0].MainEntryPath,
+        };
+        var additions = new Dictionary<string, byte[]> {
+            ["package.json"] = AsarUtil.Utf8(package.ToJsonString()),
+            [PatchManifest.All[0].MainEntryPath] = AsarUtil.Utf8("/* test */"),
+        };
+        var bytes = AsarPatcher.Build(BuildSyntheticAsar(), new Dictionary<string, byte[]>(), additions, out _, out _);
+        File.WriteAllBytes(rec.AsarPath, bytes);
+        File.WriteAllText(Path.Combine(rec.AppDir, "resources", "webview.asar"), "fixture");
+        CodexInstallation Probe(bool force, PatchState? state = null) =>
+            PackageLocator.Locate(state, [rec.AppDir], force).Single();
+        var standard = Probe(false);
+        if (standard.State != InstallState.UnsupportedVersion) throw new Exception(standard.Reason);
+        var forced = Probe(true);
+        if (forced.State != InstallState.UnsupportedBuild || forced.HeaderSha256.Length != 64 ||
+            forced.SelectableForInject || forced.Compatibility == "未评估") throw new Exception(forced.Reason);
+        var pending = Probe(true, new PatchState { Installs = [rec] });
+        if (pending.State != InstallState.PendingRecovery) throw new Exception(pending.Reason);
+        File.WriteAllText(Path.Combine(rec.AppDir, "AppxManifest.xml"), "<Package />");
+        var packaged = Probe(true);
+        if (packaged.State != InstallState.Protected || packaged.SelectableForInject) throw new Exception(packaged.Reason);
+        packaged.Version = PatchManifest.All[0].Version;
+        PackageLocator.Evaluate(packaged, null, true);
+        if (packaged.State != InstallState.UnsupportedBuild) throw new Exception("Known mismatch accepted");
+        bytes[^1] ^= 1;
+        File.WriteAllBytes(rec.AsarPath, bytes);
+        var damaged = Probe(true);
+        if (damaged.State != InstallState.Invalid || AsarUtil.Sha256File(rec.AsarPath) != AsarUtil.Sha256Hex(bytes))
+            throw new Exception("Damaged archive was accepted or changed");
+    }
 
-            byte[] patchedAsar = Encoding.UTF8.GetBytes("patched-asar-123");
-            byte[] patchedExe = Encoding.UTF8.GetBytes("patched-exe-456");
-            int logLines = 0;
-            CopyInjector.CreateMirror(srcApp, dstApp, patchedAsar, patchedExe, _ => logLines++);
-
-            if (logLines == 0) { detail = "mirror log was empty"; return false; }
-            string Read(string rel) => File.ReadAllText(Path.Combine(dstApp, rel.Replace('/', Path.DirectorySeparatorChar)), Encoding.UTF8);
-            if (Read("ChatGPT.exe") != "patched-exe-456") { detail = "patched exe not written"; return false; }
-            if (Read("resources/app.asar") != "patched-asar-123") { detail = "patched asar not written"; return false; }
-            foreach (var (rel, expected) in new[]
-            {
-                ("chrome.dll", "orig-dll"),
-                ("resources/webview.asar", "orig-webview"),
-                ("resources/locales.json", "locales-json"),
-                ("resources/native/windows-updater.node", "node-binary"),
-                ("resources/app.asar.unpacked/node_modules/x/index.js", "unpacked-x"),
-                ("locales/zh-CN.pak", "pak-data"),
-            })
-            {
-                if (Read(rel) != expected) { detail = "mirrored file mismatch: " + rel; return false; }
-            }
-            if (Read("locales/zh-CN.pak") != "pak-data") { detail = "second read mismatch"; return false; }
-            if (File.ReadAllText(Path.Combine(srcApp, "ChatGPT.exe")) != "orig-exe" ||
-                File.ReadAllText(Path.Combine(srcApp, "resources", "app.asar")) != "orig-asar")
-            {
-                detail = "source installation was modified";
-                return false;
-            }
-            foreach (var entry in Directory.EnumerateFileSystemEntries(dstApp, "*", SearchOption.AllDirectories))
-            {
-                if ((File.GetAttributes(entry) & FileAttributes.ReparsePoint) != 0)
-                {
-                    detail = "mirror contains a link/reparse point (must be fully self-contained): " + entry;
-                    return false;
-                }
-            }
-            // Remove the source tree to prove the mirror no longer depends on the original package.
-            CopyInjector.DeleteTreeSafe(Path.Combine(root, "src"));
-            if (Read("resources/native/windows-updater.node") != "node-binary" ||
-                Read("resources/app.asar.unpacked/node_modules/x/index.js") != "unpacked-x" ||
-                Read("locales/zh-CN.pak") != "pak-data")
-            {
-                detail = "mirror files vanished after source removal";
-                return false;
-            }
-
-            CopyInjector.DeleteTreeSafe(dstApp);
-            if (Directory.Exists(dstApp)) { detail = "copy destination still exists after cleanup"; return false; }
-            detail = "patched exe/asar applied, mirror fully copied & independent, cleanup OK";
-            return true;
-        }
-        finally
+    private static void TestConfigRecovery()
+    {
+        using var test = new TemporaryInstall();
+        var dir = test.Record.AppDir;
+        string config = Path.Combine(dir, "config.toml");
+        string backup = Path.Combine(dir, "original-config.toml");
+        var original = AsarUtil.Utf8("\uFEFF# user\r\nmodel_provider = \"demo\"\r\n");
+        var applied = AsarUtil.Utf8(ConfigRecovery.StartMark + "\n" + ConfigRecovery.EndMark);
+        File.WriteAllBytes(config, applied);
+        File.WriteAllBytes(backup, original);
+        var snapshot = new JsonObject
         {
-            try { CopyInjector.DeleteTreeSafe(root); } catch { }
+            ["existed"] = true,
+            ["originalHash"] = AsarUtil.Sha256Hex(original),
+            ["appliedHash"] = AsarUtil.Sha256Hex(applied),
+        };
+        File.WriteAllText(Path.Combine(dir, "overlay-state.json"), snapshot.ToJsonString());
+        if (!ConfigRecovery.Recover(config, dir, _ => {}) || !File.ReadAllBytes(config).SequenceEqual(original))
+            throw new Exception("Original bytes did not round trip");
+        File.WriteAllBytes(config, applied);
+        File.AppendAllText(config, "\n# edited");
+        try { ConfigRecovery.Recover(config, dir, _ => {}); throw new Exception("External config edit overwritten"); }
+        catch (InvalidDataException) { }
+        File.WriteAllBytes(config, applied);
+        File.WriteAllText(backup, "corrupt");
+        try { ConfigRecovery.Recover(config, dir, _ => {}); throw new Exception("Corrupted config accepted"); }
+        catch (InvalidDataException) { }
+        if (!File.ReadAllBytes(config).SequenceEqual(applied)) throw new Exception("Config changed on error");
+    }
+
+    private static void TestRecoveryPreflight()
+    {
+        using var test = new TemporaryInstall();
+        var rec = test.Record;
+        Injector.ValidateRestore(rec);
+        File.WriteAllText(rec.BackupExe, "corrupt");
+        try { Injector.ValidateRestore(rec); throw new Exception("Damaged backup accepted"); }
+        catch (InvalidDataException) { }
+        File.WriteAllText(rec.BackupExe, "exe");
+        File.WriteAllText(rec.AsarPath, "external");
+        try { Injector.ValidateRestore(rec); throw new Exception("External changes accepted"); }
+        catch (IOException) { }
+        if (File.ReadAllText(rec.AsarPath) != "external") throw new Exception("Preflight wrote to disk");
+    }
+
+    private sealed class TemporaryInstall : IDisposable
+    {
+        readonly string root = Directory.CreateTempSubdirectory("cp-recovery-").FullName;
+        public InstalledPatchRecord Record { get; }
+        public TemporaryInstall()
+        {
+            var app = Directory.CreateDirectory(Path.Combine(root, "app")).FullName;
+            var resources = Directory.CreateDirectory(Path.Combine(app, "resources")).FullName;
+            var backup = Directory.CreateDirectory(Path.Combine(root, "backup")).FullName;
+            var rec = new InstalledPatchRecord {
+                AppDir = app, BackupDir = backup,
+                AsarPath = Path.Combine(resources, "app.asar"), ExePath = Path.Combine(app, "ChatGPT.exe"),
+                BackupAsar = Path.Combine(backup, "app.asar"), BackupExe = Path.Combine(backup, "ChatGPT.exe")
+            };
+            File.WriteAllText(rec.BackupAsar, "asar");
+            File.WriteAllText(rec.BackupExe, "exe");
+            File.WriteAllText(rec.AsarPath, "patched");
+            File.WriteAllText(rec.ExePath, "exe");
+            rec.OriginalAsarSha256 = AsarUtil.Sha256File(rec.BackupAsar);
+            rec.OriginalExeSha256 = AsarUtil.Sha256File(rec.BackupExe);
+            rec.PatchedAsarSha256 = AsarUtil.Sha256File(rec.AsarPath);
+            Record = rec;
         }
+        public void Dispose() => LegacyCopy.DeleteTreeSafe(root);
     }
 
     private static bool TestSyntheticAsar(out string detail)
@@ -322,36 +366,11 @@ public static class SelfTest
     {
         var state = PatchStateStore.Load();
         var installs = PackageLocator.Locate(state, overrideDirectories);
-        var ready = installs.Where(i => i.State == InstallState.Ready).ToList();
-        if (ready.Count == 0)
+        foreach (var inst in installs)
         {
-            output("SKIP  real installation: no Ready (original, supported) installation found");
-            return "skipped (no supported original installation available)";
+            if (inst.Protected && inst.SelectableForInject) throw new InvalidOperationException("Protected installation selectable");
+            output($"{inst.DisplayName} {inst.Compatibility} {inst.Reason}");
         }
-        var runtimeFiles = RuntimeResources.LoadAll();
-        var parts = new List<string>();
-        foreach (var install in ready)
-        {
-            var manifest = install.Manifest!;
-            var sw = Stopwatch.StartNew();
-            byte[] asar = File.ReadAllBytes(install.AsarPath);
-            byte[] exe = File.ReadAllBytes(install.ExePath);
-            if (!AsarValidator.ValidateStructure(asar, out string se)) return "FAIL: original structure: " + se;
-            if (!AsarValidator.ValidateIntegrity(asar, out string ie)) return "FAIL: original integrity: " + ie;
-
-            var built = PatchBuilder.Build(asar, exe, manifest, runtimeFiles, "2000-01-01T00:00:00.0000000Z");
-            if (built.PatchedExeSize != exe.LongLength) return "FAIL: patched exe size changed";
-            if (!PatchBuilder.ContainsBytes(built.PatchedExe, Encoding.ASCII.GetBytes(built.NewHeaderSha256))) return "FAIL: new header hash missing in patched exe";
-            if (PatchBuilder.ContainsBytes(built.PatchedExe, Encoding.ASCII.GetBytes(manifest.OriginalHeaderSha256))) return "FAIL: old header hash still present in patched exe";
-            var layout = AsarLayout.Parse(built.PatchedAsar);
-            if (layout.Find(".codex-plugin/bootstrap.js") == null) return "FAIL: bootstrap.js missing from patched asar";
-            string mainText = Encoding.UTF8.GetString(AsarUtil.ReadFileBytes(layout, layout.Find(manifest.MainEntryPath)!));
-            if (!mainText.StartsWith(manifest.HookLine, StringComparison.Ordinal)) return "FAIL: hook not at start of main entry";
-
-            sw.Stop();
-            parts.Add($"{manifest.Version}: OK in {sw.ElapsedMilliseconds} ms — asar {asar.LongLength} → {built.PatchedAsarSize} bytes (+{built.PatchedAsarSize - asar.LongLength}), added {built.AddedFileCount} files, header {built.NewHeaderSha256[..12]}…");
-        }
-        output("INFO  " + string.Join(Environment.NewLine + "      ", parts));
-        return string.Join("; ", parts);
+        return $"checked {installs.Count} installation(s), {installs.Count(i => i.IsKnownBuild)} verified builds";
     }
 }

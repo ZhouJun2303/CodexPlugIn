@@ -19,7 +19,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        SupportText.Text = "支持的 Codex 版本：" + PatchManifest.SupportedVersionsText + "（仅此版本，其它版本会被拒绝并说明原因）";
+        SupportText.Text = "已收录构建 · " + PatchManifest.SupportedVersionsText;
         ModifierLog.Message += OnLogMessage;
         Loaded += OnLoaded;
         Closed += (_, _) => ModifierLog.Message -= OnLogMessage;
@@ -45,7 +45,7 @@ public partial class MainWindow : Window
         _loaded = true;
         HeaderVersionText.Text = "v" + ToolInfo.Version;
         AppendLog($"{ToolInfo.Name} {ToolInfo.Version} 已启动（管理员权限）。");
-        AppendLog("支持版本：" + PatchManifest.SupportedVersionsText);
+        AppendLog("已收录构建：" + PatchManifest.SupportedVersionsText);
         await RefreshAsync();
         _ = AutoCheckUpdateAsync();
     }
@@ -98,10 +98,11 @@ public partial class MainWindow : Window
         SetBusy(true, "正在检测…");
         try
         {
+            bool forceCompat = ForceCompatCheck.IsChecked == true;
             var result = await Task.Run(() =>
             {
                 var state = PatchStateStore.Load();
-                var installs = PackageLocator.Locate(state);
+                var installs = PackageLocator.Locate(state, forceCompat: forceCompat);
                 bool running = CodexProcesses.IsAppRunning(Injector.KnownExePaths(installs, state));
                 int? policy = PolicyHelper.ReadCurrent();
                 bool overlay = ConfigRecovery.HasOverlayMarker();
@@ -201,6 +202,11 @@ public partial class MainWindow : Window
                 FontSize = 12,
                 TextWrapping = TextWrapping.Wrap,
             });
+            panel.Children.Add(new TextBlock
+            {
+                Text = $"{(inst.Protected ? "MSIX" : "目录安装")} · {inst.AboutVersion} · {inst.Compatibility}",
+                TextWrapping = TextWrapping.Wrap, Foreground = (Brush)FindResource("TextSecondary"), FontSize = 12,
+            });
             if (!string.IsNullOrEmpty(inst.Reason))
             {
                 panel.Children.Add(new TextBlock
@@ -237,11 +243,11 @@ public partial class MainWindow : Window
         {
             $"Codex：{(running ? "正在运行" : "未运行")}",
             $"已注入 {injected} 个 / 可注入 {ready} 个" + (other > 0 ? $" / 其它 {other} 个" : ""),
-            $"更新屏蔽策略 AutoDownload：{(policy.HasValue ? policy.Value.ToString() : "未设置")}{(policy == 2 ? "（已屏蔽）" : "")}",
+            $"旧版全局策略 AutoDownload = {(policy.HasValue ? policy.Value.ToString() : "未设置")}（不能保证阻止更新）",
         };
-        if (overlay) parts.Add("config.toml 存在残留接管（点一键恢复清理）");
-        if (_state?.Installs.Any(r => string.Equals(r.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase) && r.Status == "injected") == true)
-            parts.Add("插件版独立副本已就绪（请只通过「Codex 插件版」快捷方式启动；原商店版直接启动仍可能自更新）");
+        if (overlay) parts.Add("检测到运行期配置，退出应用后可恢复");
+        if (_state?.Installs.Any(r => r.Mode == "copy") == true)
+            parts.Add("检测到旧副本，点击取消注入可清理");
         StatusText.Text = string.Join(" · ", parts);
     }
 
@@ -261,6 +267,7 @@ public partial class MainWindow : Window
     private void SetBusy(bool busy, string text)
     {
         _busy = busy;
+        ForceCompatCheck.IsEnabled = !busy;
         BusyText.Text = text ?? "";
         Mouse.OverrideCursor = busy ? Cursors.Wait : null;
         if (busy)
@@ -303,8 +310,15 @@ public partial class MainWindow : Window
     {
         try
         {
+            bool forceCompat = ForceCompatCheck.IsChecked == true;
             var preState = PatchStateStore.Load();
-            var preInstalls = await Task.Run(() => PackageLocator.Locate(preState));
+            var preInstalls = await Task.Run(() => PackageLocator.Locate(preState, forceCompat: forceCompat));
+            if (inject && !preInstalls.Any(i => i.SelectableForInject && selectedIds?.Contains(i.Id) == true))
+            {
+                AppendLog("选中的安装无法通过安全检查，未关闭应用");
+                await RefreshAsync();
+                return;
+            }
             var known = Injector.KnownExePaths(preInstalls, preState);
             bool running = await Task.Run(() => CodexProcesses.IsAppRunning(known));
             string? runningExe = running ? await Task.Run(() => CodexProcesses.RunningMainExePath(known)) : null;
@@ -312,7 +326,7 @@ public partial class MainWindow : Window
             if (running)
             {
                 var answer = MessageBox.Show(this,
-                    "Codex 正在运行，需要先关闭 Codex 才能继续。\n\n是否现在关闭 Codex？（操作完成后会自动重新启动）",
+                    "Codex 正在运行，需要先关闭 Codex 才能继续。\n\n是否现在关闭 Codex？",
                     ToolInfo.Name, MessageBoxButton.YesNo, MessageBoxImage.Question);
                 if (answer != MessageBoxResult.Yes) return;
                 SetBusy(true, "正在关闭 Codex…");
@@ -332,15 +346,14 @@ public partial class MainWindow : Window
             SetBusy(true, inject ? "正在注入…" : "正在恢复…");
             AppendLog(inject ? "开始一键注入…" : "开始一键恢复…");
             OperationResult res = await Task.Run(() => inject
-                ? Injector.Inject(new InjectOptions { TargetIds = selectedIds })
+                ? Injector.Inject(new InjectOptions { TargetIds = selectedIds, ForceCompat = forceCompat })
                 : Injector.Restore());
 
             if (res.Ok && AutoRestartCheck.IsChecked == true)
             {
                 var afterState = PatchStateStore.Load();
                 var afterInstalls = await Task.Run(() => PackageLocator.Locate(afterState));
-                AppActivator.RelaunchOperation(inject, selectedIds, afterState, afterInstalls, runningExe,
-                    m => AppendLog(m), out string launchMessage);
+                AppActivator.RelaunchOperation(afterInstalls, runningExe, out string launchMessage);
                 AppendLog("重启 Codex：" + launchMessage);
             }
 

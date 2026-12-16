@@ -17,6 +17,7 @@ function validateProviderInput(input, options) {
   try { url = new URL(baseUrl); } catch (_) { throw new Error('请填写有效的 http/https 服务地址'); }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('服务地址必须以 http:// 或 https:// 开头');
   if (url.username || url.password) throw new Error('服务地址不能包含用户名或密码');
+  if (url.search) throw new Error('请将查询参数单独配置，避免在服务地址中保存凭据');
   if (url.hash) throw new Error('服务地址不能包含 # 片段');
   const apiKey = String((input && input.apiKey) || '').trim();
   if (requireKey && !apiKey) throw new Error('请填写 API Key');
@@ -46,6 +47,7 @@ class ProviderStore {
   constructor(options = {}) {
     this.dataDir = options.dataDir || util.DATA_DIR;
     this.safeStorage = options.safeStorage || null;
+    this.isBusy = options.isBusy || (() => false);
     this.providersFile = path.join(this.dataDir, 'providers.json');
     this.bindingsFile = path.join(this.dataDir, 'bindings.json');
     this.settingsFile = path.join(this.dataDir, 'settings.json');
@@ -59,25 +61,37 @@ class ProviderStore {
 
   load() {
     const data = util.readJson(this.providersFile, null);
+    if (fs.existsSync(this.providersFile) && !Array.isArray(data?.providers)) {
+      throw new Error('供应商文件损坏，已保留原文件');
+    }
+    let migrateSecrets = false;
     if (data && typeof data === 'object') {
       this.defaultProviderId = typeof data.defaultProviderId === 'string' ? data.defaultProviderId : ORIGINAL_ID;
       if (Array.isArray(data.providers)) {
         for (const item of data.providers) {
           if (!item || typeof item !== 'object' || typeof item.id !== 'string') continue;
+          const key = this._decryptKey(typeof item.key === 'string' ? item.key : '');
+          if (!key) throw new Error('供应商密钥无法解密，保留原文件');
+          if (!/^(enc:|dpapi:)/.test(item.key) || !item.encryptedOptions) migrateSecrets = true;
+          const options = item.encryptedOptions ? JSON.parse(this._decryptKey(item.encryptedOptions)) : item;
           this.providers.push({
             id: item.id,
             name: typeof item.name === 'string' && item.name ? item.name : item.id,
             kind: 'api_key',
             source: typeof item.source === 'string' ? item.source : 'manual',
             baseUrl: typeof item.baseUrl === 'string' ? item.baseUrl : '',
-            key: this._decryptKey(typeof item.key === 'string' ? item.key : ''),
-            headers: util.isPlainObject(item.headers) ? item.headers : {},
-            query: util.isPlainObject(item.query) ? item.query : {},
+            key,
+            headers: util.isPlainObject(options.headers) ? options.headers : {},
+            query: util.isPlainObject(options.query) ? options.query : {},
           });
         }
       }
     }
     const bindings = util.readJson(this.bindingsFile, null);
+    if (fs.existsSync(this.bindingsFile) && !util.isPlainObject(bindings?.threads)) {
+      throw new Error('对话绑定文件损坏，已保留原文件');
+    }
+    if (migrateSecrets) this.saveProviders();
     if (bindings && util.isPlainObject(bindings.threads)) {
       for (const [thread, providerId] of Object.entries(bindings.threads)) {
         if (typeof thread === 'string' && typeof providerId === 'string') this.bindings[thread.toLowerCase()] = providerId;
@@ -100,7 +114,7 @@ class ProviderStore {
     } catch (_) { /* fall through */ }
     const dpapi = util.dpapiProtect(key);
     if (dpapi) return 'dpapi:' + dpapi;
-    return 'b64:' + Buffer.from(key, 'utf8').toString('base64');
+    throw new Error('系统加密不可用，未保存 API Key');
   }
 
   _decryptKey(stored) {
@@ -119,17 +133,18 @@ class ProviderStore {
     return stored;
   }
 
-  saveProviders() {
-    const out = this.providers.map((p) => ({
+  saveProviders(providers = this.providers, defaultProviderId = this.defaultProviderId) {
+    const out = providers.map((p) => ({
       id: p.id,
       name: p.name,
       source: p.source,
       baseUrl: p.baseUrl,
       key: this._encryptKey(p.key),
-      headers: p.headers || {},
-      query: p.query || {},
+      encryptedOptions: this._encryptKey(JSON.stringify({ headers: p.headers || {}, query: p.query || {} })),
     }));
-    util.writeJsonAtomic(this.providersFile, { version: 1, defaultProviderId: this.defaultProviderId, providers: out });
+    util.writeJsonAtomic(this.providersFile, { version: 2, defaultProviderId, providers: out });
+    this.providers = providers;
+    this.defaultProviderId = defaultProviderId;
   }
 
   saveBindings() {
@@ -169,8 +184,7 @@ class ProviderStore {
       headers: v.headers,
       query: v.query,
     };
-    this.providers.push(provider);
-    this.saveProviders();
+    this.saveProviders([...this.providers, provider]);
     return provider;
   }
 
@@ -185,48 +199,38 @@ class ProviderStore {
       query: patch && patch.query !== undefined ? patch.query : provider.query,
     };
     const v = validateProviderInput(merged, { requireKey: true });
-    provider.name = v.name;
-    provider.baseUrl = v.baseUrl;
-    provider.key = v.apiKey;
-    provider.headers = v.headers;
-    provider.query = v.query;
-    this.saveProviders();
-    return provider;
+    return this._replace(provider, v);
+  }
+
+  _replace(previous, v) {
+    if (this.isBusy(previous.id)) throw new Error('供应商正在使用中');
+    const p = { ...previous, name: v.name, baseUrl: v.baseUrl, key: v.apiKey, headers: v.headers, query: v.query };
+    const next = this.providers.slice();
+    const index = next.findIndex((item) => item.id === p.id);
+    if (index < 0) next.push(p); else next[index] = p;
+    this.saveProviders(next);
+    return p;
   }
 
   upsertImported(input) {
     const v = validateProviderInput(input, { requireKey: true });
-    let provider = this.providers.find((p) => p.id === input.id);
-    if (!provider) {
-      provider = { id: input.id, kind: 'api_key', source: input.source || 'ccswitch' };
-      this.providers.push(provider);
-    }
-    provider.name = v.name;
-    provider.baseUrl = v.baseUrl;
-    provider.key = v.apiKey;
-    provider.headers = v.headers;
-    provider.query = v.query;
-    if (input.source) provider.source = input.source;
-    this.saveProviders();
-    return provider;
+    return this._replace({ id: input.id, kind: 'api_key', source: input.source || 'ccswitch' }, v);
   }
 
   deleteProvider(id) {
-    const before = this.providers.length;
-    this.providers = this.providers.filter((p) => p.id !== id);
-    if (this.providers.length === before) throw new Error('供应商不存在');
+    if (this.isBusy(id)) throw new Error('供应商正在使用中');
+    const next = this.providers.filter((p) => p.id !== id);
+    if (next.length === this.providers.length) throw new Error('供应商不存在');
+    this.saveProviders(next, this.defaultProviderId === id ? ORIGINAL_ID : this.defaultProviderId);
     for (const [thread, providerId] of Object.entries(this.bindings)) {
       if (providerId === id) delete this.bindings[thread];
     }
-    if (this.defaultProviderId === id) this.defaultProviderId = ORIGINAL_ID;
-    this.saveProviders();
     this.saveBindings();
   }
 
   setDefaultProvider(id) {
     if (id !== ORIGINAL_ID && !this.getProvider(id)) throw new Error('供应商不存在');
-    this.defaultProviderId = id;
-    this.saveProviders();
+    this.saveProviders(this.providers, id);
   }
 
   getBinding(threadId) {
@@ -243,8 +247,9 @@ class ProviderStore {
       return;
     }
     if (!this.getProvider(providerId)) throw new Error('供应商不存在');
-    this.bindings[thread] = providerId;
-    this.saveBindings();
+    const next = { ...this.bindings, [thread]: providerId };
+    util.writeJsonAtomic(this.bindingsFile, { version: 1, threads: next });
+    this.bindings = next;
   }
 
   setPrefs(patch) {

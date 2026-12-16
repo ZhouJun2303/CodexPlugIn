@@ -46,8 +46,11 @@ public sealed class InstalledPatchRecord
     public string ExeSddl { get; set; } = "";
     public string InjectedAt { get; set; } = "";
     public string Status { get; set; } = "pending";
-    // "inplace": original files were patched in place. "copy": WindowsApps installs are
-    // protected by the Windows process trust label, so a mirrored writable copy is used.
+    public FileAttributes? AsarAttributes { get; set; }
+    public FileAttributes? ExeAttributes { get; set; }
+    public DateTime? AsarWrittenUtc { get; set; }
+    public DateTime? ExeWrittenUtc { get; set; }
+    // "copy" is accepted only to recover v1 records.
     public string Mode { get; set; } = "inplace";
     public string CopyRoot { get; set; } = "";
     public string CopyAppDir { get; set; } = "";
@@ -86,14 +89,13 @@ public static class PatchStateStore
             if (!File.Exists(FilePath)) return null;
             string json = File.ReadAllText(FilePath, Encoding.UTF8);
             var state = JsonSerializer.Deserialize<PatchState>(json, Options);
-            if (state == null) return null;
+            if (state == null) throw new InvalidDataException("恢复记录为空");
             state.Installs ??= new List<InstalledPatchRecord>();
             return state;
         }
         catch (Exception ex)
         {
-            ModifierLog.Warn("读取 patch-state.json 失败：" + ex.Message);
-            return null;
+            throw new InvalidDataException("恢复记录损坏，已保留原文件：" + ex.Message, ex);
         }
     }
 
@@ -110,6 +112,6 @@ public static class PatchStateStore
 
     public static void Delete()
     {
-        try { if (File.Exists(FilePath)) File.Delete(FilePath); } catch (Exception ex) { ModifierLog.Warn("删除 patch-state.json 失败：" + ex.Message); }
+        File.Delete(FilePath);
     }
 }

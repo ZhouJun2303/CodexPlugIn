@@ -33,7 +33,7 @@
             <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
                 <TextBlock x:Name="HeaderVersionText" VerticalAlignment="Center" Margin="0,0,6,0"
                            Foreground="{StaticResource TextSecondary}" FontSize="12" />
-                <Button x:Name="CheckUpdateButton" Content="检查更新" Click="CheckUpdateButton_Click"
+                <Button x:Name="CheckUpdateButton" Content="检查修改器更新" Click="CheckUpdateButton_Click"
                         Style="{StaticResource SecondaryButton}" Padding="12,5" FontSize="12.5" />
             </StackPanel>
         </Grid>
@@ -79,14 +79,19 @@
                     <StackPanel Orientation="Horizontal">
                         <Button x:Name="InjectButton" Content="一键注入" Click="InjectButton_Click"
                                 Style="{StaticResource PrimaryButton}" MinWidth="132" />
-                        <Button x:Name="RestoreButton" Content="一键恢复" Click="RestoreButton_Click"
+                        <Button x:Name="RestoreButton" Content="取消注入" Click="RestoreButton_Click"
                                 Style="{StaticResource DangerButton}" Margin="10,0,0,0" MinWidth="132" />
-                        <CheckBox x:Name="AutoRestartCheck" Content="操作后自动重启 Codex" IsChecked="True"
+                        <CheckBox x:Name="AutoRestartCheck" Content="操作成功后重启 Codex" IsChecked="False"
                                   VerticalAlignment="Center" Margin="18,0,0,0" Foreground="{StaticResource TextPrimary}" />
                     </StackPanel>
                     <TextBlock x:Name="BusyText" HorizontalAlignment="Right" VerticalAlignment="Center"
                                Foreground="{StaticResource AccentBrush}" FontWeight="SemiBold" />
                 </Grid>
+                <WrapPanel Margin="0,10,0,0">
+                    <CheckBox Content="屏蔽 Codex 自动更新（必选，须验证）" IsChecked="True" IsEnabled="False" />
+                    <CheckBox x:Name="ForceCompatCheck" Content="强制兼容未收录版本（评估）" Margin="18,0,0,0"
+                              Checked="RefreshButton_Click" Unchecked="RefreshButton_Click" />
+                </WrapPanel>
                 <TextBlock x:Name="StatusText" Margin="0,10,0,0" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" />
             </StackPanel>
         </Border>
@@ -96,13 +101,9 @@
             <StackPanel>
                 <TextBlock x:Name="SupportText" FontWeight="SemiBold" Foreground="#1E3A8A" TextWrapping="Wrap" />
                 <TextBlock Margin="0,4,0,0" Foreground="#1E40AF" FontSize="12" TextWrapping="Wrap"
-                           Text="· 注入会把运行时逻辑写入 Codex 的 app.asar 并更新 ChatGPT.exe 的 Electron 完整性哈希；此后每次启动 Codex 自动生效（无需本工具常驻）。" />
+                           Text="只允许已验证可原地修改且能控制自动更新的安装。受保护的商店版仅提供检测和旧版恢复。" />
                 <TextBlock Margin="0,2,0,0" Foreground="#1E40AF" FontSize="12" TextWrapping="Wrap"
-                           Text="· 更新屏蔽：注入时设置 HKLM\SOFTWARE\Policies\Microsoft\WindowsStore\AutoDownload = 2（副作用：本机 Microsoft Store 应用暂停自动更新）；一键恢复按原值还原。" />
-                <TextBlock Margin="0,2,0,0" Foreground="#1E40AF" FontSize="12" TextWrapping="Wrap"
-                           Text="· 多个安装：自动检测本机所有 OpenAI.Codex 安装（当前用户/全部用户/MSIX 目录/常见独立目录），逐个校验版本与哈希；仅处理受支持的安装，其余明确列出原因。" />
-                <TextBlock Margin="0,2,0,0" Foreground="#1E40AF" FontSize="12" TextWrapping="Wrap"
-                           Text="· 数据与备份位于 %LOCALAPPDATA%\CodexPlugIn\；供应商 API Key 由 Windows 安全存储（DPAPI）加密保存，配置文件位于 %USERPROFILE%\.codex\ 的仅运行期改写会在退出时还原。" />
+                           Text="强制兼容仅评估版本、入口和文件结构。无法确认来源或更新控制时不写入。旧副本可通过取消注入清理。" />
             </StackPanel>
         </Border>
 
