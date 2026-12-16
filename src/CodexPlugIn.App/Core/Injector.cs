@@ -40,7 +40,7 @@ public static class Injector
                 ModifierLog.Warn(msg);
                 return OperationResult.Failure(msg, lines);
             }
-            if (CodexProcesses.IsAppRunning(installs.Select(i => i.ExePath)))
+            if (CodexProcesses.IsAppRunning(KnownExePaths(installs, state)))
             {
                 string msg = "Codex 正在运行，请先退出 Codex 后再注入。";
                 ModifierLog.Warn(msg);
@@ -117,7 +117,13 @@ public static class Injector
             }
 
             if (errors.Count == 0 && policyErrors.Count == 0)
-                return OperationResult.Success($"注入成功（{okCount} 个安装）。关闭并重新启动 Codex 后生效；之后每次启动都会自动生效。", lines);
+            {
+                bool anyCopy = state.Installs.Any(r => string.Equals(r.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase));
+                string detail = anyCopy
+                    ? "已创建独立副本与「Codex 插件版」桌面/开始菜单快捷方式（原商店安装保持不变）；请通过「Codex 插件版」快捷方式启动。"
+                    : "关闭并重新启动 Codex 后生效；之后每次启动都会自动生效。";
+                return OperationResult.Success($"注入成功（{okCount} 个安装）。{detail}", lines);
+            }
             var allErrors = errors.Concat(policyErrors).ToList();
             return OperationResult.Failure($"注入未完全成功：成功 {okCount} 个，失败 {errors.Count + policyErrors.Count} 项。{string.Join("；", allErrors)}", lines);
         }
@@ -149,17 +155,24 @@ public static class Injector
         L("正在构建补丁（app.asar + Electron 完整性资源）…");
         var built = PatchBuilder.Build(origAsar, origExe, manifest, runtimeFiles);
 
-        string safeId = SafeDirName(inst.Id);
-        string backupDir = Path.Combine(ModifierLog.DataDir, "backup", safeId);
-        string backupAsar = Path.Combine(backupDir, "app.asar");
-        string backupExe = Path.Combine(backupDir, "ChatGPT.exe");
-        Directory.CreateDirectory(backupDir);
-        WriteFileAtomic(backupAsar, origAsar);
-        WriteFileAtomic(backupExe, origExe);
-        L("已备份原始 app.asar 与 ChatGPT.exe 到 " + backupDir);
-
-        string asarSddl = AclHelper.CaptureSddl(inst.AsarPath);
-        string exeSddl = AclHelper.CaptureSddl(inst.ExePath);
+        bool copyMode = CopyInjector.IsWindowsAppsInstall(inst);
+        string copyRoot = copyMode ? CopyInjector.CopyRootFor(inst.Id) : "";
+        string copyAppDir = copyMode ? CopyInjector.CopyAppDirFor(copyRoot) : "";
+        string backupDir = "", backupAsar = "", backupExe = "";
+        string asarSddl = "", exeSddl = "";
+        if (!copyMode)
+        {
+            string safeId = SafeDirName(inst.Id);
+            backupDir = Path.Combine(ModifierLog.DataDir, "backup", safeId);
+            backupAsar = Path.Combine(backupDir, "app.asar");
+            backupExe = Path.Combine(backupDir, "ChatGPT.exe");
+            Directory.CreateDirectory(backupDir);
+            WriteFileAtomic(backupAsar, origAsar);
+            WriteFileAtomic(backupExe, origExe);
+            L("已备份原始 app.asar 与 ChatGPT.exe 到 " + backupDir);
+            asarSddl = AclHelper.CaptureSddl(inst.AsarPath);
+            exeSddl = AclHelper.CaptureSddl(inst.ExePath);
+        }
 
         var rec = new InstalledPatchRecord
         {
@@ -187,6 +200,12 @@ public static class Injector
             PatchedExeSize = built.PatchedExeSize,
             AsarSddl = asarSddl,
             ExeSddl = exeSddl,
+            Mode = copyMode ? CopyInjector.CopyMode : CopyInjector.InPlaceMode,
+            CopyRoot = copyRoot,
+            CopyAppDir = copyAppDir,
+            CopyExePath = copyMode ? Path.Combine(copyAppDir, "ChatGPT.exe") : "",
+            CopyAsarPath = copyMode ? Path.Combine(copyAppDir, "resources", "app.asar") : "",
+            ProfileDir = copyMode ? CopyInjector.ProfileDir : "",
             Status = "pending",
         };
 
@@ -194,6 +213,9 @@ public static class Injector
         state.Installs.RemoveAll(r => SameInstall(r, rec));
         state.Installs.Add(rec);
         PatchStateStore.Save(state);
+
+        if (copyMode)
+            return InjectCopy(inst, rec, built, state, L);
 
         bool asarTouched = false;
         bool exeTouched = false;
@@ -248,6 +270,37 @@ public static class Injector
         }
     }
 
+    private static InstalledPatchRecord InjectCopy(CodexInstallation inst, InstalledPatchRecord rec, PatchBuildResult built, PatchState state, Action<string> L)
+    {
+        L("检测到商店/MSIX 安装位于 WindowsApps（受系统进程信任标签保护，无法原地写入），改用独立副本注入…");
+        var shortcuts = new List<string>();
+        try
+        {
+            CopyInjector.CreateMirror(inst.AppDir, rec.CopyAppDir, built.PatchedAsar, built.PatchedExe, L);
+            VerifyOnDisk(rec.CopyAsarPath, built.PatchedAsarSha256, "副本 app.asar");
+            VerifyOnDisk(rec.CopyExePath, built.PatchedExeSha256, "副本 ChatGPT.exe");
+            rec.ProfileDir = CopyInjector.EnsureProfile(inst.PackageFamilyName, L);
+            shortcuts = CopyInjector.CreateShortcuts(inst.Id, rec.CopyExePath, L);
+            rec.Shortcuts = shortcuts;
+            rec.Status = "injected";
+            rec.InjectedAt = DateTime.UtcNow.ToString("o");
+            L("已创建独立副本：" + rec.CopyAppDir + "（原安装保持未修改）");
+            return rec;
+        }
+        catch
+        {
+            L("创建独立副本失败，正在清理…");
+            try { CopyInjector.DeleteTreeSafe(rec.CopyRoot); } catch (Exception rex) { L("清理独立副本失败：" + rex.Message); ModifierLog.Error("清理独立副本失败：" + rex); }
+            foreach (var lnk in shortcuts)
+            {
+                try { if (File.Exists(lnk)) File.Delete(lnk); } catch { /* ignore */ }
+            }
+            state.Installs.RemoveAll(r => SameInstall(r, rec));
+            try { PatchStateStore.Save(state); } catch { /* ignore */ }
+            throw;
+        }
+    }
+
     private static void VerifyAclRestored(string path, string originalSddl, string label, Action<string> L)
     {
         try
@@ -286,7 +339,7 @@ public static class Injector
         {
             var state = PatchStateStore.Load();
             var installs = PackageLocator.Locate(state, options.OverrideDirectories);
-            if (CodexProcesses.IsAppRunning(installs.Select(i => i.ExePath)))
+            if (CodexProcesses.IsAppRunning(KnownExePaths(installs, state)))
             {
                 string msg = "Codex 正在运行，请先退出 Codex 后再恢复。";
                 ModifierLog.Warn(msg);
@@ -380,9 +433,60 @@ public static class Injector
     {
         string label = !string.IsNullOrEmpty(rec.PackageFullName) ? rec.PackageFullName
             : (!string.IsNullOrEmpty(rec.InstallLocation) ? rec.InstallLocation : rec.Id);
+        if (string.Equals(rec.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase))
+        {
+            RestoreCopy(rec, label, L);
+            return;
+        }
         L($"恢复安装：{label}");
         RestoreFile(rec.AsarPath, rec.BackupAsar, rec.OriginalAsarSha256, rec.AsarSddl, "app.asar", L);
         RestoreFile(rec.ExePath, rec.BackupExe, rec.OriginalExeSha256, rec.ExeSddl, "ChatGPT.exe", L);
+    }
+
+    private static void RestoreCopy(InstalledPatchRecord rec, string label, Action<string> L)
+    {
+        L($"恢复安装（独立副本模式，原安装未改动）：{label}");
+        if (rec.Shortcuts != null)
+        {
+            foreach (var lnk in rec.Shortcuts)
+            {
+                try
+                {
+                    if (File.Exists(lnk)) { File.Delete(lnk); L("已删除快捷方式：" + lnk); }
+                }
+                catch (Exception ex)
+                {
+                    L("删除快捷方式失败：" + lnk + "：" + ex.Message);
+                }
+            }
+        }
+        string root = !string.IsNullOrEmpty(rec.CopyRoot) ? rec.CopyRoot : CopyInjector.CopyRootFor(rec.Id);
+        if (Directory.Exists(root))
+        {
+            CopyInjector.DeleteTreeSafe(root);
+            if (Directory.Exists(root)) throw new InvalidOperationException("无法完全删除独立副本目录：" + root);
+            L("已删除独立副本：" + root);
+        }
+        else
+        {
+            L("独立副本目录已不存在：" + root);
+        }
+    }
+
+    public static List<string> KnownExePaths(IEnumerable<CodexInstallation>? installs, PatchState? state)
+    {
+        var list = new List<string>();
+        if (installs != null)
+        {
+            foreach (var i in installs)
+                if (!string.IsNullOrWhiteSpace(i.ExePath)) list.Add(i.ExePath);
+        }
+        if (state != null)
+        {
+            foreach (var r in state.Installs)
+                if (!string.IsNullOrWhiteSpace(r.CopyExePath)) list.Add(r.CopyExePath);
+        }
+        return list;
     }
 
     private static void RestoreFile(string targetPath, string backupPath, string originalSha, string originalSddl, string label, Action<string> L)
@@ -435,7 +539,7 @@ public static class Injector
         => string.Equals(rec.Id, inst.Id, StringComparison.OrdinalIgnoreCase) ||
            string.Equals(PackageLocator.NormalizePath(rec.AsarPath), PackageLocator.NormalizePath(inst.AsarPath), StringComparison.OrdinalIgnoreCase);
 
-    private static string SafeDirName(string id)
+    internal static string SafeDirName(string id)
     {
         var sb = new StringBuilder();
         foreach (char c in id)

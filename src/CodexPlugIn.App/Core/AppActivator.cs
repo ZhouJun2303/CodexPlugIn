@@ -89,6 +89,25 @@ public static class AppActivator
         return false;
     }
 
+    public static bool RelaunchOperation(bool inject, IReadOnlyCollection<string>? targetIds, PatchState? state,
+        IReadOnlyList<CodexInstallation> installs, string? runningExe, Action<string> log, out string message)
+    {
+        if (inject && state != null)
+        {
+            var rec = state.Installs.FirstOrDefault(r =>
+                string.Equals(r.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase) &&
+                (targetIds == null || targetIds.Count == 0 || targetIds.Contains(r.Id, StringComparer.OrdinalIgnoreCase)));
+            if (rec != null) return CopyInjector.LaunchViaEntry(rec, log, out message);
+        }
+        var target = PickForRelaunch(installs, runningExe);
+        if (target == null)
+        {
+            message = "未找到可启动的安装";
+            return false;
+        }
+        return Launch(target, out message);
+    }
+
     /// <summary>Picks the best installation to relaunch (prefers the exe that was running, then current-user package, then any).</summary>
     public static CodexInstallation? PickForRelaunch(IReadOnlyList<CodexInstallation> installs, string? runningExePath)
     {

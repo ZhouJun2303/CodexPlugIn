@@ -46,6 +46,15 @@ public sealed class InstalledPatchRecord
     public string ExeSddl { get; set; } = "";
     public string InjectedAt { get; set; } = "";
     public string Status { get; set; } = "pending";
+    // "inplace": original files were patched in place. "copy": WindowsApps installs are
+    // protected by the Windows process trust label, so a mirrored writable copy is used.
+    public string Mode { get; set; } = "inplace";
+    public string CopyRoot { get; set; } = "";
+    public string CopyAppDir { get; set; } = "";
+    public string CopyExePath { get; set; } = "";
+    public string CopyAsarPath { get; set; } = "";
+    public string ProfileDir { get; set; } = "";
+    public List<string> Shortcuts { get; set; } = new();
 }
 
 public sealed class PatchState

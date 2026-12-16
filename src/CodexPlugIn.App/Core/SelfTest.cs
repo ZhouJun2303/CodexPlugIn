@@ -32,6 +32,13 @@ public static class SelfTest
 
         try
         {
+            if (TestCopyMirror(out string copyDetail)) Ok("copy-mode mirror & safe cleanup", copyDetail);
+            else Fail("copy-mode mirror & safe cleanup", copyDetail);
+        }
+        catch (Exception ex) { Fail("copy-mode mirror & safe cleanup", ex.ToString()); }
+
+        try
+        {
             if (TestSyntheticAsar(out string synDetail)) Ok("synthetic asar round-trip & patch", synDetail);
             else Fail("synthetic asar round-trip & patch", synDetail);
         }
@@ -166,6 +173,77 @@ public static class SelfTest
         for (int i = 0; i < pad; i++) ms.WriteByte(0);
         ms.Write(data, 0, data.Length);
         return ms.ToArray();
+    }
+
+    private static bool TestCopyMirror(out string detail)
+    {
+        detail = "";
+        string root = Path.Combine(Path.GetTempPath(), "codexplugin-selftest-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string srcApp = Path.Combine(root, "src", "app");
+            string dstApp = Path.Combine(root, "dst", "app");
+            void WriteRel(string baseDir, string rel, string text)
+            {
+                string p = Path.Combine(baseDir, rel.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(p)!);
+                File.WriteAllText(p, text, Encoding.UTF8);
+            }
+            WriteRel(srcApp, "ChatGPT.exe", "orig-exe");
+            WriteRel(srcApp, "chrome.dll", "orig-dll");
+            WriteRel(srcApp, "resources/app.asar", "orig-asar");
+            WriteRel(srcApp, "resources/webview.asar", "orig-webview");
+            WriteRel(srcApp, "resources/locales.json", "locales-json");
+            WriteRel(srcApp, "resources/native/windows-updater.node", "node-binary");
+            WriteRel(srcApp, "resources/app.asar.unpacked/node_modules/x/index.js", "unpacked-x");
+            WriteRel(srcApp, "locales/zh-CN.pak", "pak-data");
+
+            byte[] patchedAsar = Encoding.UTF8.GetBytes("patched-asar-123");
+            byte[] patchedExe = Encoding.UTF8.GetBytes("patched-exe-456");
+            int logLines = 0;
+            CopyInjector.CreateMirror(srcApp, dstApp, patchedAsar, patchedExe, _ => logLines++);
+
+            if (logLines == 0) { detail = "mirror log was empty"; return false; }
+            string Read(string rel) => File.ReadAllText(Path.Combine(dstApp, rel.Replace('/', Path.DirectorySeparatorChar)), Encoding.UTF8);
+            if (Read("ChatGPT.exe") != "patched-exe-456") { detail = "patched exe not written"; return false; }
+            if (Read("resources/app.asar") != "patched-asar-123") { detail = "patched asar not written"; return false; }
+            foreach (var (rel, expected) in new[]
+            {
+                ("chrome.dll", "orig-dll"),
+                ("resources/webview.asar", "orig-webview"),
+                ("resources/locales.json", "locales-json"),
+                ("resources/native/windows-updater.node", "node-binary"),
+                ("resources/app.asar.unpacked/node_modules/x/index.js", "unpacked-x"),
+                ("locales/zh-CN.pak", "pak-data"),
+            })
+            {
+                if (Read(rel) != expected) { detail = "mirrored file mismatch: " + rel; return false; }
+            }
+            if (Read("locales/zh-CN.pak") != "pak-data") { detail = "second read mismatch"; return false; }
+            if (File.ReadAllText(Path.Combine(srcApp, "ChatGPT.exe")) != "orig-exe" ||
+                File.ReadAllText(Path.Combine(srcApp, "resources", "app.asar")) != "orig-asar")
+            {
+                detail = "source installation was modified";
+                return false;
+            }
+
+            CopyInjector.DeleteTreeSafe(dstApp);
+            if (Directory.Exists(dstApp)) { detail = "copy destination still exists after cleanup"; return false; }
+            if (!File.Exists(Path.Combine(srcApp, "ChatGPT.exe")) ||
+                File.ReadAllText(Path.Combine(srcApp, "resources", "app.asar")) != "orig-asar" ||
+                File.ReadAllText(Path.Combine(srcApp, "locales", "zh-CN.pak")) != "pak-data" ||
+                !File.Exists(Path.Combine(srcApp, "resources", "app.asar.unpacked", "node_modules", "x", "index.js")))
+            {
+                detail = "cleanup followed a link and damaged the source tree";
+                return false;
+            }
+            detail = "patched exe/asar applied, other files linked or copied, cleanup preserved source";
+            return true;
+        }
+        finally
+        {
+            try { CopyInjector.DeleteTreeSafe(root); } catch { }
+        }
     }
 
     private static bool TestSyntheticAsar(out string detail)

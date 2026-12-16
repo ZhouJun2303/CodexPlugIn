@@ -55,9 +55,9 @@ public static class CodexProcesses
         }
     }
 
-    public static string? RunningMainExePath()
+    public static string? RunningMainExePath(IEnumerable<string>? knownExePaths = null)
     {
-        var procs = FindAppProcesses();
+        var procs = FindAppProcesses(knownExePaths);
         try
         {
             foreach (var p in procs)
@@ -82,9 +82,9 @@ public static class CodexProcesses
     }
 
     /// <summary>Asks every visible Codex window to close and waits up to timeoutMs. Returns remaining process count.</summary>
-    public static int CloseAllGracefully(int timeoutMs = 10000)
+    public static int CloseAllGracefully(int timeoutMs = 10000, IEnumerable<string>? knownExePaths = null)
     {
-        var procs = FindAppProcesses();
+        var procs = FindAppProcesses(knownExePaths);
         foreach (var p in procs)
         {
             try
@@ -98,16 +98,16 @@ public static class CodexProcesses
         var sw = Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < timeoutMs)
         {
-            int alive = CountAlive();
+            int alive = CountAlive(knownExePaths);
             if (alive == 0) return 0;
             Thread.Sleep(250);
         }
-        return CountAlive();
+        return CountAlive(knownExePaths);
     }
 
-    public static void KillAll()
+    public static void KillAll(IEnumerable<string>? knownExePaths = null)
     {
-        var procs = FindAppProcesses();
+        var procs = FindAppProcesses(knownExePaths);
         foreach (var p in procs)
         {
             try { p.Kill(true); } catch { /* ignore */ }
@@ -115,9 +115,9 @@ public static class CodexProcesses
         }
     }
 
-    private static int CountAlive()
+    private static int CountAlive(IEnumerable<string>? knownExePaths = null)
     {
-        var procs = FindAppProcesses();
+        var procs = FindAppProcesses(knownExePaths);
         int alive = 0;
         foreach (var p in procs)
         {

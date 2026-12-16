@@ -10,7 +10,7 @@ const path = require('path');
 const http = require('http');
 
 const ROOT = path.join(__dirname, '..');
-const RT = path.join(ROOT, 'src', 'CodexPlugIn.App', 'Resources', 'plugin-runtime');
+const RT = path.join(ROOT, 'inject');
 
 const { parseToml, parseTomlSafe } = require(path.join(RT, 'toml'));
 const { analyzeConfig } = require(path.join(RT, 'provider-parse'));
@@ -361,6 +361,91 @@ experimental_bearer_token = "sk-second"
     const reloaded = new ProviderStore({ dataDir: dir });
     assert.strictEqual(reloaded.defaultProviderId, 'cfg:extra');
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('update-block: URL filter matches only Codex update feeds', () => {
+    const { isBlockedUpdateUrl } = require(path.join(RT, 'update-block'));
+    assert.strictEqual(isBlockedUpdateUrl('https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json'), true);
+    assert.strictEqual(isBlockedUpdateUrl('https://persistent.oaistatic.com/codex-app-prod/windows-release.json'), true);
+    assert.strictEqual(isBlockedUpdateUrl('https://persistent.oaistatic.com/codex-app-prod/appcast.xml'), true);
+    assert.strictEqual(isBlockedUpdateUrl('https://updates.oaistatic.com/anything'), true);
+    assert.strictEqual(isBlockedUpdateUrl('https://chatgpt.com/backend-api/codex/responses'), false);
+    assert.strictEqual(isBlockedUpdateUrl('https://persistent.oaistatic.com/other/asset.js'), false);
+    assert.strictEqual(isBlockedUpdateUrl('https://example.com/windows-update.json'), false);
+    assert.strictEqual(isBlockedUpdateUrl('not a url'), false);
+  });
+
+  await test('update-block: wrapAddon neutralizes update methods only', () => {
+    const { wrapAddon } = require(path.join(RT, 'update-block'));
+    const addon = {
+      marker: 'M',
+      family: 'OpenAI.Codex_2p2nqsd0c76g0',
+      discoverStoreUpdates() { return { hasUpdate: true, canSilentlyDownload: true }; },
+      isStoreUpdateBlockedByPolicy() { return true; },
+      trySilentDownloadStoreUpdates() { return { hasUpdate: true, canSilentlyDownload: true, completed: true, overallState: 'Completed' }; },
+      trySilentDownloadAndInstallStoreUpdates() { return { overallState: 'Completed' }; },
+      requestDownloadAndInstallStoreUpdates() { return { overallState: 'Completed' }; },
+      stagePackage() { return '/tmp/x'; },
+      getCurrentPackageFamily() { return this.family; },
+      getPackageLocalCachePath(p) { return 'cache:' + p; },
+    };
+    const wrapped = wrapAddon(addon);
+    assert.notStrictEqual(wrapped, addon);
+    assert.strictEqual(wrapped.marker, 'M');
+    assert.strictEqual(wrapped.getCurrentPackageFamily(), 'OpenAI.Codex_2p2nqsd0c76g0');
+    assert.strictEqual(wrapped.getPackageLocalCachePath('a'), 'cache:a');
+    assert.strictEqual(wrapped.isStoreUpdateBlockedByPolicy(), false);
+    assert.deepStrictEqual(wrapped.discoverStoreUpdates(), { hasUpdate: false, canSilentlyDownload: false });
+    assert.deepStrictEqual(wrapped.trySilentDownloadStoreUpdates(), { hasUpdate: false, canSilentlyDownload: false, completed: false, overallState: 'NoUpdates' });
+    assert.deepStrictEqual(wrapped.trySilentDownloadAndInstallStoreUpdates(), { hasUpdate: false, canSilentlyDownload: false, completed: false, overallState: 'NoUpdates' });
+    assert.deepStrictEqual(wrapped.requestDownloadAndInstallStoreUpdates(), { overallState: 'NoUpdates' });
+    assert.strictEqual(wrapped.stagePackage('p'), undefined);
+    assert.strictEqual(wrapped.__codexPluginWrapped, true);
+    assert.strictEqual(wrapAddon(wrapped), wrapped, 'wrapping must be idempotent');
+    assert.strictEqual(addon.discoverStoreUpdates().hasUpdate, true, 'original addon must stay untouched');
+  });
+
+  await test('update-block: installHooks blocks net.fetch and wraps windows-updater.node', async () => {
+    const { installHooks } = require(path.join(RT, 'update-block'));
+    const origDlopen = process.dlopen;
+    process.dlopen = function fakeDlopen(module, filename) {
+      module.exports = {
+        discoverStoreUpdates() { return { hasUpdate: true, canSilentlyDownload: true }; },
+        getCurrentPackageFamily() { return 'fam'; },
+        filename,
+      };
+    };
+    try {
+      const calls = [];
+      const fakeNet = {
+        fetch(input) { calls.push(typeof input === 'string' ? input : input.url); return Promise.resolve({ ok: true, url: calls[calls.length - 1] }); },
+      };
+      installHooks({ net: fakeNet });
+      assert.strictEqual(process.dlopen.__codexPluginUpdateBlock, true);
+      assert.strictEqual(fakeNet.fetch.__codexPluginUpdateBlock, true);
+
+      const updaterMod = { exports: {} };
+      process.dlopen(updaterMod, 'C:\\x\\resources\\native\\windows-updater.node');
+      assert.strictEqual(updaterMod.exports.discoverStoreUpdates().hasUpdate, false);
+      assert.strictEqual(updaterMod.exports.getCurrentPackageFamily(), 'fam');
+
+      const otherMod = { exports: {} };
+      process.dlopen(otherMod, 'C:\\x\\resources\\native\\other.node');
+      assert.strictEqual(otherMod.exports.discoverStoreUpdates().hasUpdate, true);
+
+      await assert.rejects(() => fakeNet.fetch('https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json'), /blocked by CodexPlugIn/);
+      await assert.rejects(() => fakeNet.fetch({ url: 'https://persistent.oaistatic.com/codex-app-prod/windows-release.json' }), /blocked by CodexPlugIn/);
+      await assert.rejects(() => fakeNet.fetch({ href: 'https://updates.oaistatic.com/x' }), /blocked by CodexPlugIn/);
+      const allowed = await fakeNet.fetch('https://chatgpt.com/backend-api/codex/responses');
+      assert.strictEqual(allowed.ok, true);
+      assert.deepStrictEqual(calls, ['https://chatgpt.com/backend-api/codex/responses']);
+
+      const bootstrap = fs.readFileSync(path.join(RT, 'bootstrap.js'), 'utf8');
+      assert.ok(bootstrap.includes("require('./update-block').installHooks()"), 'bootstrap must install update hooks');
+      assert.ok(bootstrap.includes('CODEX_PLUGIN_COPY'), 'bootstrap must allow copy-mode launches');
+    } finally {
+      process.dlopen = origDlopen;
+    }
   });
 
   await test('ui/runtime: bind requires stopped conversation, confirm modal, default tracking', () => {

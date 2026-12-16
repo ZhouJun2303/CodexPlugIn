@@ -260,7 +260,21 @@ if ($items.Count -eq 0) {
             return null;
         if (string.IsNullOrEmpty(inst.Version)) inst.Version = InferVersionFromName(Path.GetFileName(full));
         if (string.IsNullOrEmpty(inst.Version)) inst.Version = InferVersionFromName(full);
+        string norm = full.TrimEnd('\\');
+        bool inWindowsApps = norm.IndexOf(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            norm.EndsWith(@"\WindowsApps", StringComparison.OrdinalIgnoreCase);
+        string? family = inWindowsApps ? InferPackageFamilyFromPath(full) : null;
+        if (!string.IsNullOrEmpty(family)) inst.PackageFamilyName = family;
         return inst;
+    }
+
+    private static string? InferPackageFamilyFromPath(string path)
+    {
+        string name = Path.GetFileName(NormalizePath(path));
+        var parts = name.Split('_');
+        if (parts.Length < 5 || parts[0].Length == 0 || parts[^1].Length == 0) return null;
+        if (!parts[0].Contains('.')) return null;
+        return parts[0] + "_" + parts[^1];
     }
 
     private static void HydrateLayout(CodexInstallation inst, string location)
@@ -289,6 +303,46 @@ if ($items.Count -eq 0) {
 
     // ---------- State evaluation ----------
 
+    private static void EvaluateCopyRecord(CodexInstallation inst, InstalledPatchRecord rec, PatchManifest? manifest)
+    {
+        var recManifest = PatchManifest.MatchById(rec.ManifestId);
+        if (string.IsNullOrEmpty(inst.Version) && !string.IsNullOrEmpty(rec.Version)) inst.Version = rec.Version;
+        bool asarOrig = string.Equals(inst.AsarSha256, rec.OriginalAsarSha256, StringComparison.OrdinalIgnoreCase);
+        bool exeOrig = string.Equals(inst.ExeSha256, rec.OriginalExeSha256, StringComparison.OrdinalIgnoreCase);
+
+        bool copyOk = false;
+        if (!string.IsNullOrEmpty(rec.CopyAppDir) && Directory.Exists(rec.CopyAppDir))
+        {
+            string copyAsar = Path.Combine(rec.CopyAppDir, "resources", "app.asar");
+            string copyExe = Path.Combine(rec.CopyAppDir, "ChatGPT.exe");
+            try
+            {
+                copyOk = File.Exists(copyAsar) && File.Exists(copyExe)
+                    && string.Equals(AsarUtil.Sha256File(copyAsar), rec.PatchedAsarSha256, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(AsarUtil.Sha256File(copyExe), rec.PatchedExeSha256, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { copyOk = false; }
+        }
+
+        if (!(asarOrig && exeOrig))
+        {
+            inst.State = InstallState.Modified;
+            inst.Manifest = recManifest ?? manifest;
+            inst.Reason = "Codex 原安装已变化（可能已更新），独立副本不可用；请执行一键恢复后重新注入";
+            return;
+        }
+        if (copyOk)
+        {
+            inst.State = InstallState.Injected;
+            inst.Manifest = recManifest ?? manifest;
+            inst.Reason = "已注入（独立副本：原商店安装未改动，请用「Codex 插件版」快捷方式启动）";
+            return;
+        }
+        inst.State = InstallState.Ready;
+        inst.Manifest = manifest ?? recManifest;
+        inst.Reason = "受支持版本，可注入（独立副本缺失或不完整，重新注入可修复）";
+    }
+
     private static void Evaluate(CodexInstallation inst, PatchState? state)
     {
         try
@@ -315,6 +369,11 @@ if ($items.Count -eq 0) {
 
             if (rec != null)
             {
+                if (string.Equals(rec.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase))
+                {
+                    EvaluateCopyRecord(inst, rec, manifest);
+                    return;
+                }
                 var recManifest = PatchManifest.MatchById(rec.ManifestId);
                 if (string.IsNullOrEmpty(inst.Version) && !string.IsNullOrEmpty(rec.Version)) inst.Version = rec.Version;
                 bool asarPatched = string.Equals(inst.AsarSha256, rec.PatchedAsarSha256, StringComparison.OrdinalIgnoreCase);

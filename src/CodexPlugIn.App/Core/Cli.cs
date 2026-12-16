@@ -50,6 +50,7 @@ public static class Cli
             {
                 case "--inject": if (command.Length == 0) command = "inject"; break;
                 case "--restore": command = "restore"; break;
+                case "--launch": if (command.Length == 0) command = "launch"; break;
                 case "--status": if (command.Length == 0) command = "status"; break;
                 case "--self-test": command = "self-test"; break;
                 case "--check-update": if (command.Length == 0) command = "check-update"; break;
@@ -97,6 +98,7 @@ public static class Cli
             {
                 "self-test" => SelfTest.Run(WriteLine),
                 "status" => RunStatus(json, dirs),
+                "launch" => RunLaunch(ids),
                 "check-update" => RunCheckUpdate(json),
                 "download-update" => RunDownloadUpdate(json),
                 "apply-update" => UpdateService.ApplyUpdateHelper(applyPid, applyTarget ?? "", applySource, applyRelaunch, WriteLine),
@@ -122,6 +124,7 @@ public static class Cli
         WriteLine("  CodexPlugIn.exe                          打开图形界面");
         WriteLine("  CodexPlugIn.exe --inject [选项]          一键注入（自动检测并处理所有受支持的 Codex 安装）");
         WriteLine("  CodexPlugIn.exe --restore [选项]         一键恢复（还原文件、ACL、更新策略与 config.toml）");
+        WriteLine("  CodexPlugIn.exe --launch [--id <安装 ID>] 启动已注入的 Codex 插件版副本（快捷方式使用，无需管理员权限）");
         WriteLine("  CodexPlugIn.exe --status [--json]        显示检测结果与注入状态");
         WriteLine("  CodexPlugIn.exe --self-test              运行内建自检（不修改任何安装）");
         WriteLine("  CodexPlugIn.exe --check-update [--json]  检查 GitHub 上的新版本（不下载）");
@@ -140,7 +143,7 @@ public static class Cli
     {
         var state = PatchStateStore.Load();
         var installs = PackageLocator.Locate(state, dirs.Count > 0 ? dirs : null);
-        bool running = CodexProcesses.IsAppRunning(installs.Select(i => i.ExePath));
+        bool running = CodexProcesses.IsAppRunning(Injector.KnownExePaths(installs, state));
         int? policy = PolicyHelper.ReadCurrent();
         bool overlay = ConfigRecovery.HasOverlayMarker();
 
@@ -155,7 +158,7 @@ public static class Cli
                 updatePolicyAutoDownload = policy,
                 overlayLeftover = overlay,
                 patchStatePresent = state != null,
-                patchStateInstalls = state?.Installs.Select(r => new { r.Id, r.Version, r.InstallLocation, r.Status }).ToArray(),
+                patchStateInstalls = state?.Installs.Select(r => new { r.Id, r.Version, r.InstallLocation, r.Status, r.Mode, r.CopyAppDir }).ToArray(),
                 installs = installs.Select(i => new
                 {
                     i.Id, i.Source, i.PackageFullName, i.PackageFamilyName, i.Version, i.InstallLocation,
@@ -184,6 +187,11 @@ public static class Cli
             WriteLine($"      路径: {i.InstallLocation}");
             WriteLine($"      app.asar: {ShortSha(i.AsarSha256)}  ChatGPT.exe: {ShortSha(i.ExeSha256)}");
             if (!string.IsNullOrEmpty(i.Reason)) WriteLine($"      说明: {i.Reason}");
+        }
+        if (state != null)
+        {
+            foreach (var r in state.Installs.Where(r => !string.IsNullOrEmpty(r.CopyAppDir)))
+                WriteLine($"  独立副本: {r.CopyAppDir}（状态 {r.Status}）");
         }
         return 0;
     }
@@ -274,13 +282,38 @@ public static class Cli
         }
     }
 
+    private static int RunLaunch(List<string> ids)
+    {
+        var state = PatchStateStore.Load();
+        var copies = state?.Installs
+            .Where(r => string.Equals(r.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase))
+            .ToList() ?? new List<InstalledPatchRecord>();
+        var rec = ids.Count > 0
+            ? copies.FirstOrDefault(r => ids.Contains(r.Id, StringComparer.OrdinalIgnoreCase))
+            : copies.FirstOrDefault();
+        if (rec == null)
+        {
+            WriteLine("没有可启动的 Codex 插件版副本，请先执行一键注入。");
+            return 1;
+        }
+        bool ok = CopyInjector.LaunchDirect(rec, out string message);
+        WriteLine(message);
+        return ok ? 0 : 1;
+    }
+
     private static int RunOperation(string command, bool restart, bool forceClose, bool skipPolicy, List<string> dirs, List<string> ids)
     {
+        if (!Elevation.IsElevated())
+        {
+            WriteLine("需要管理员权限：请允许 UAC 提权，或在管理员终端中运行。");
+            return 1;
+        }
         var overrideDirs = dirs.Count > 0 ? dirs : null;
         var stateBefore = PatchStateStore.Load();
         var preInstalls = PackageLocator.Locate(stateBefore, overrideDirs);
-        bool wasRunning = CodexProcesses.IsAppRunning(preInstalls.Select(i => i.ExePath));
-        string? runningExe = wasRunning ? CodexProcesses.RunningMainExePath() : null;
+        var known = Injector.KnownExePaths(preInstalls, stateBefore);
+        bool wasRunning = CodexProcesses.IsAppRunning(known);
+        string? runningExe = wasRunning ? CodexProcesses.RunningMainExePath(known) : null;
 
         if (wasRunning)
         {
@@ -290,13 +323,13 @@ public static class Cli
                 return 1;
             }
             WriteLine("Codex 正在运行，正在请求其优雅退出…");
-            int remaining = CodexProcesses.CloseAllGracefully(10000);
+            int remaining = CodexProcesses.CloseAllGracefully(10000, known);
             if (remaining > 0 && forceClose)
             {
                 WriteLine($"仍有 {remaining} 个 Codex 进程未退出，按 --force-close 强制结束。");
-                CodexProcesses.KillAll();
+                CodexProcesses.KillAll(known);
                 Thread.Sleep(1200);
-                remaining = CodexProcesses.FindAppProcesses().Count(p => { try { return !p.HasExited; } catch { return false; } });
+                remaining = CodexProcesses.FindAppProcesses(known).Count(p => { try { return !p.HasExited; } catch { return false; } });
             }
             if (remaining > 0)
             {
@@ -326,16 +359,9 @@ public static class Cli
         {
             var afterState = PatchStateStore.Load();
             var afterInstalls = PackageLocator.Locate(afterState, overrideDirs);
-            var target = AppActivator.PickForRelaunch(afterInstalls, runningExe);
-            if (target != null)
-            {
-                AppActivator.Launch(target, out string launchMessage);
-                WriteLine("重启 Codex：" + launchMessage);
-            }
-            else
-            {
-                WriteLine("重启 Codex：未找到可启动的安装");
-            }
+            AppActivator.RelaunchOperation(command == "inject", ids, afterState, afterInstalls, runningExe,
+                m => WriteLine(m), out string launchMessage);
+            WriteLine("重启 Codex：" + launchMessage);
         }
         return result.Ok ? 0 : 1;
     }

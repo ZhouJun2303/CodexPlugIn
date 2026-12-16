@@ -73,6 +73,7 @@ public static class AclHelper
         "SeRestorePrivilege",
         "SeBackupPrivilege",
         "SeSecurityPrivilege",
+        "SeCreateSymbolicLinkPrivilege",
     };
 
     public static void EnablePrivileges()

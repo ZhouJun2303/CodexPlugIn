@@ -24,7 +24,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="Resources\plugin-runtime\*.*" LogicalName="plugin-runtime/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="..\..\inject\*.*" LogicalName="plugin-runtime/%(Filename)%(Extension)" />
     <Resource Include="Assets\app.ico" />
   </ItemGroup>
 

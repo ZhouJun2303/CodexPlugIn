@@ -102,7 +102,7 @@ public partial class MainWindow : Window
             {
                 var state = PatchStateStore.Load();
                 var installs = PackageLocator.Locate(state);
-                bool running = CodexProcesses.IsAppRunning(installs.Select(i => i.ExePath));
+                bool running = CodexProcesses.IsAppRunning(Injector.KnownExePaths(installs, state));
                 int? policy = PolicyHelper.ReadCurrent();
                 bool overlay = ConfigRecovery.HasOverlayMarker();
                 return (state, installs, running, policy, overlay);
@@ -240,6 +240,8 @@ public partial class MainWindow : Window
             $"更新屏蔽策略 AutoDownload：{(policy.HasValue ? policy.Value.ToString() : "未设置")}{(policy == 2 ? "（已屏蔽）" : "")}",
         };
         if (overlay) parts.Add("config.toml 存在残留接管（点一键恢复清理）");
+        if (_state?.Installs.Any(r => string.Equals(r.Mode, CopyInjector.CopyMode, StringComparison.OrdinalIgnoreCase) && r.Status == "injected") == true)
+            parts.Add("独立副本已就绪（通过「Codex 插件版」快捷方式启动）");
         StatusText.Text = string.Join(" · ", parts);
     }
 
@@ -303,8 +305,9 @@ public partial class MainWindow : Window
         {
             var preState = PatchStateStore.Load();
             var preInstalls = await Task.Run(() => PackageLocator.Locate(preState));
-            bool running = await Task.Run(() => CodexProcesses.IsAppRunning(preInstalls.Select(i => i.ExePath)));
-            string? runningExe = running ? await Task.Run(() => CodexProcesses.RunningMainExePath()) : null;
+            var known = Injector.KnownExePaths(preInstalls, preState);
+            bool running = await Task.Run(() => CodexProcesses.IsAppRunning(known));
+            string? runningExe = running ? await Task.Run(() => CodexProcesses.RunningMainExePath(known)) : null;
 
             if (running)
             {
@@ -314,7 +317,7 @@ public partial class MainWindow : Window
                 if (answer != MessageBoxResult.Yes) return;
                 SetBusy(true, "正在关闭 Codex…");
                 AppendLog("请求 Codex 优雅退出…");
-                int remaining = await Task.Run(() => CodexProcesses.CloseAllGracefully(10000));
+                int remaining = await Task.Run(() => CodexProcesses.CloseAllGracefully(10000, known));
                 if (remaining > 0)
                 {
                     SetBusy(false, "");
@@ -336,12 +339,9 @@ public partial class MainWindow : Window
             {
                 var afterState = PatchStateStore.Load();
                 var afterInstalls = await Task.Run(() => PackageLocator.Locate(afterState));
-                var target = AppActivator.PickForRelaunch(afterInstalls, runningExe);
-                if (target != null)
-                {
-                    AppActivator.Launch(target, out string launchMessage);
-                    AppendLog("重启 Codex：" + launchMessage);
-                }
+                AppActivator.RelaunchOperation(inject, selectedIds, afterState, afterInstalls, runningExe,
+                    m => AppendLog(m), out string launchMessage);
+                AppendLog("重启 Codex：" + launchMessage);
             }
 
             SetBusy(false, "");
