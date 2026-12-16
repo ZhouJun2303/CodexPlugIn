@@ -15,6 +15,7 @@ const RT = path.join(ROOT, 'inject');
 const { parseToml, parseTomlSafe } = require(path.join(RT, 'toml'));
 const { analyzeConfig } = require(path.join(RT, 'provider-parse'));
 const overlay = require(path.join(RT, 'config-overlay'));
+const ccswitch = require(path.join(RT, 'ccswitch'));
 const { ProviderStore } = require(path.join(RT, 'provider-store'));
 const router = require(path.join(RT, 'router'));
 const { createGateway } = require(path.join(RT, 'gateway'));
@@ -35,6 +36,16 @@ async function test(name, fn) {
 
 function tmpDir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'codex-plugin-test-' + name + '-'));
+}
+
+function ccRow(id, url, key, extra = '') {
+  return {
+    id, name: 'Relay ' + id,
+    settings_config: JSON.stringify({
+      config: 'model_provider = "custom"\n[model_providers.custom]\nbase_url = "' + url + '"\n' + extra,
+      auth: { OPENAI_API_KEY: key },
+    }),
+  };
 }
 
 (async () => {
@@ -198,6 +209,75 @@ experimental_bearer_token = "sk-second"
     }), {});
     assert.strictEqual(chat.importable, false);
     assert.ok(/responses/.test(chat.reason));
+  });
+
+  await test('ccswitch: auto-merge the original by full request settings without importing its key', () => {
+    const dir = tmpDir('cc-original');
+    const store = new ProviderStore({ dataDir: dir });
+    const key = 'sk-test-original-secret';
+    const url = 'https://code.example/v1';
+    const { original } = analyzeConfig(parseToml(
+      'model_provider = "custom"\n[model_providers.custom]\nbase_url = "https://CODE.example:443/v1/"\n'
+    ), { OPENAI_API_KEY: key }, {});
+    store.setRuntimeProviders(original, []);
+    const rows = [
+      ccRow('remote', url, key),
+      ccRow('other-key', url, 'sk-test-different-secret'),
+      ccRow('other-path', 'https://code.example', key),
+      ccRow('header', url, key, 'http_headers = { "X-Tenant" = "different" }'),
+      ccRow('query', url, key, 'query_params = { tenant = "different" }'),
+    ];
+    const result = ccswitch.previewRows(store, rows);
+    const preview = ccswitch.publicPreview(result);
+    assert.deepStrictEqual(preview.items.map((p) => p.selectable), [false, true, true, true, true]);
+    assert.strictEqual(preview.items[0].matchesOriginal, true);
+    assert.strictEqual(preview.items[0].alreadyImported, true);
+    assert.ok(!JSON.stringify(preview).includes('sk-test-'));
+    const view = ccswitch.providerView(store, preview, '');
+    assert.strictEqual(view.providers.length, 1);
+    assert.strictEqual(view.providers[0].name, 'Relay remote');
+    assert.strictEqual(view.providers[0].mergedCcSwitch, true);
+    assert.strictEqual(view.providers[0].id, '__original__');
+    assert.strictEqual(original.name, '原配置（custom）');
+    assert.deepStrictEqual(ccswitch.importItems(store, ['remote'], result.items), { imported: 0, skipped: 1 });
+    assert.ok(!fs.existsSync(store.providersFile));
+    store.setRuntimeProviders({ ...original, kind: 'forward', key: '' }, []);
+    assert.strictEqual(ccswitch.previewRows(store, rows).items[0].selectable, true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('ccswitch: saved duplicates collapse in the UI while old bindings and updates still work', () => {
+    const dir = tmpDir('cc-saved');
+    const store = new ProviderStore({ dataDir: dir });
+    const url = 'https://relay.example';
+    const rows = [ccRow('one', url, 'key-a'), ccRow('two', url + '/', 'key-a')];
+    const result = ccswitch.previewRows(store, rows);
+    assert.deepStrictEqual(ccswitch.importItems(store, ['one', 'two'], result.items), { imported: 1, skipped: 1 });
+    assert.strictEqual(store.providers.length, 1);
+    const thread = '11111111-2222-3333-4444-555555555555';
+    store.bindThread(thread, 'cc:one');
+    store.setDefaultProvider('cc:one');
+    const original = { id: '__original__', name: 'original', kind: 'api_key', baseUrl: url, key: 'key-a' };
+    store.setRuntimeProviders(original, []);
+    const view = ccswitch.providerView(store, null, thread);
+    assert.strictEqual(view.providers.length, 1);
+    assert.strictEqual(view.providers[0].name, 'Relay one');
+    assert.strictEqual(view.providers[0].isDefault, true);
+    assert.strictEqual(view.bindingProviderId, '__original__');
+    assert.strictEqual(view.defaultProviderId, '__original__');
+    assert.strictEqual(store.defaultProviderId, 'cc:one');
+    assert.strictEqual(router.resolveRoute(store, { session_id: thread }).providerId, 'cc:one');
+
+    // A changed CC Switch key must be offered as an update, never silently applied.
+    const update = ccswitch.previewRows(store, [ccRow('one', url, 'key-b')]);
+    assert.ok(update.items[0].selectable && update.items[0].changed);
+    assert.strictEqual(store.getProvider('cc:one').key, 'key-a');
+    assert.strictEqual(ccswitch.importItems(store, ['one'], update.items).imported, 1);
+    assert.strictEqual(ccswitch.providerView(store, null, thread).providers.length, 2);
+    assert.strictEqual(store.getBinding(thread), 'cc:one');
+    assert.strictEqual(store.getProvider('cc:one').key, 'key-b');
+    assert.strictEqual(original.key, 'key-a');
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   await test('util: stale temp resource paths in config are repaired', () => {
@@ -478,7 +558,8 @@ experimental_bearer_token = "sk-second"
     assert.ok(ui.includes('cp-modal') && css.includes('#cp-modal'), 'confirm modal must exist');
     assert.ok(ui.includes('openBindConfirm') && ui.includes('data-cp-confirm="ok"'), 'modal confirm wiring');
     assert.ok(ui.includes('当前对话正在生成中，停止后才能切换供应商'), 'ui running guard');
-    assert.ok(ui.includes('新对话默认（上次使用）'), 'default label');
+    assert.ok(ui.includes('新对话默认') && ui.includes('已与原配置合并'), 'default and merge labels');
+    assert.ok(css.includes(':where(#cp-layer) button') && css.includes('color: var(--cp-primary-fg)'), 'button reset must not override primary text color');
     assert.ok(plugin.includes('当前对话正在生成中，请等待对话停止后再切换供应商'), 'backend running guard');
     assert.ok(plugin.includes('s.setDefaultProvider(providerId)'), 'switching also updates new-conversation default');
     // HUD click opens the compact provider switcher only; full panel is reachable from it and from the sidebar entry.
@@ -486,6 +567,51 @@ experimental_bearer_token = "sk-second"
     assert.ok(ui.includes('toggleQuick()') && ui.includes('open-panel') && ui.includes('详细面板'), 'HUD click -> quick popover -> detailed panel jump');
     assert.ok(ui.includes('data-cp-quick-provider') && ui.includes('openBindConfirm(st.threadId, pid, provider, false)'), 'quick switch uses confirm modal');
     assert.ok(ui.includes('总平均速度') && ui.includes('hud-avg') && ui.includes('sp.avg'), 'HUD/panel show current and overall average speed');
+  });
+
+  await test('ui: confirm a new-chat default before a thread exists, bind only existing threads', () => {
+    // Exercise the real renderer event listeners and its outbound action queue.
+    const nodes = {};
+    function element() {
+      return {
+        style: {}, classList: { add() {}, remove() {}, contains() { return false; } },
+        setAttribute(name, value) { if (name === 'id') nodes[value] = this; this[name] = value; },
+        getAttribute(name) { return this[name]; },
+        addEventListener(name, fn) { this[name] = fn; },
+        appendChild() {}, focus() {}, querySelector() { return null; }, querySelectorAll() { return []; },
+        getBoundingClientRect() { return { right: 400, top: 400, bottom: 440 }; },
+      };
+    }
+    const window = { addEventListener() {}, innerWidth: 1000, innerHeight: 800 };
+    const document = Object.assign(element(), { createElement: element, documentElement: element() });
+    require('vm').runInNewContext(fs.readFileSync(path.join(RT, 'ui.js'), 'utf8'), {
+      window, document, setInterval() {}, location: {}, console,
+    });
+    const quick = nodes['cp-quick'], hud = nodes['cp-hud'], modal = nodes['cp-modal'];
+    modal.querySelector = element;
+    const click = (node, attrs) => node.click({ target: { closest: () => Object.assign(element(), attrs) } });
+    const drain = () => JSON.parse(JSON.stringify(window.__codexPluginDrain().actions));
+    const state = { threadId: '', providers: [{ id: '__original__', name: 'Original' }, { id: 'cc:local', name: 'Local' }] };
+    function selectLocal() {
+      hud.pointerdown({ button: 0, preventDefault() {} });
+      hud.pointerup({});
+      assert.ok(quick.innerHTML.includes('aria-checked="true"'));
+      assert.ok(!quick.innerHTML.includes(' disabled'));
+      click(quick, { 'data-cp-quick-provider': 'cc:local' });
+    }
+    window.__codexPluginApply(state);
+    selectLocal();
+    assert.ok(modal.innerHTML.includes('设置新对话默认供应商'));
+    click(modal, { 'data-cp-confirm': 'cancel' });
+    assert.deepStrictEqual(drain(), []);
+    selectLocal();
+    click(modal, { 'data-cp-confirm': 'ok' });
+    assert.deepStrictEqual(drain(), [{ type: 'setDefaultProvider', providerId: 'cc:local' }]);
+    const threadId = '11111111-2222-3333-4444-555555555555';
+    window.__codexPluginApply({ ...state, threadId });
+    selectLocal();
+    click(modal, { 'data-cp-confirm': 'ok' });
+    assert.deepStrictEqual(drain(), [{ type: 'bindThread', threadId, providerId: 'cc:local' }]);
   });
 
   await test('gateway: concurrent conversations stream independently to different providers', async () => {

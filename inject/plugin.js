@@ -77,6 +77,13 @@ function start() {
     throw new Error(storeReadyError || '插件尚未初始化完成');
   }
 
+  // Read once on startup and when provider settings change, never on the UI timer.
+  function refreshCcSwitch(explicit = false) {
+    const preview = ccswitch.publicPreview(ccswitch.preview(store));
+    state.ccPreview = preview.available || explicit || state.ccPreview ? preview : null;
+    if (explicit && !preview.available) setNotice(preview.error);
+  }
+
   // ---------- config.toml overlay ----------
 
   function readConfigRaw() {
@@ -141,7 +148,10 @@ function start() {
     } catch (_) { authJson = null; }
     const analysis = analyzeConfig(parsed.value, authJson, process.env);
     pending.analysis = analysis;
-    if (store) store.setRuntimeProviders(analysis.original, analysis.candidates);
+    if (store) {
+      store.setRuntimeProviders(analysis.original, analysis.candidates);
+      refreshCcSwitch();
+    }
 
     const next = overlay.applyOverlay(baseText, { port: PORT, token, localToken, mode: analysis.overlayMode });
     const check = parseTomlSafe(next);
@@ -229,9 +239,10 @@ function start() {
     let defaultProviderId = ORIGINAL_ID;
     let providers = [];
     if (store) {
-      binding = threadId ? store.getBinding(threadId) : '';
-      defaultProviderId = store.defaultProviderId || ORIGINAL_ID;
-      providers = store.sanitizeForUi();
+      const view = ccswitch.providerView(store, state.ccPreview, threadId);
+      binding = view.bindingProviderId;
+      defaultProviderId = view.defaultProviderId;
+      providers = view.providers;
     } else if (pending.analysis) {
       providers = [pending.analysis.original, ...(pending.analysis.candidates || [])].map((p) => ({
         id: p.id, name: p.name, kind: p.kind, source: p.source || 'original', baseUrl: p.baseUrl, host: '',
@@ -285,6 +296,10 @@ function start() {
   function providerName(id) {
     const s = store;
     if (!s) return id;
+    if (id === ORIGINAL_ID) {
+      const original = ccswitch.providerView(s, state.ccPreview).providers.find((p) => p.isOriginal);
+      if (original) return original.name;
+    }
     const p = s.getProvider(id);
     return p ? p.name : id;
   }
@@ -320,11 +335,13 @@ function start() {
       }
       case 'addProvider': {
         const p = s.addProvider({ name: action.name, baseUrl: action.baseUrl, apiKey: action.apiKey, headers: action.headers, query: action.query });
+        refreshCcSwitch();
         setNotice(`已添加供应商「${p.name}」`);
         break;
       }
       case 'updateProvider': {
         const p = s.updateProvider(String(action.id || ''), action.patch || action);
+        refreshCcSwitch();
         setNotice(`已更新供应商「${p.name}」`);
         break;
       }
@@ -332,12 +349,12 @@ function start() {
         const id = String(action.id || '');
         const name = providerName(id);
         s.deleteProvider(id);
+        refreshCcSwitch();
         setNotice(`已删除供应商「${name}」`);
         break;
       }
       case 'ccSwitchPreview': {
-        state.ccPreview = ccswitch.publicPreview(ccswitch.preview(s));
-        if (!state.ccPreview.available) setNotice(state.ccPreview.error || '无法读取 CC Switch 数据库');
+        refreshCcSwitch(true);
         break;
       }
       case 'importCcSwitch': {
@@ -381,6 +398,7 @@ function start() {
       }
       store = new ProviderStore({ dataDir: util.DATA_DIR, safeStorage });
       if (pending.analysis) store.setRuntimeProviders(pending.analysis.original, pending.analysis.candidates);
+      refreshCcSwitch();
       util.log('store ready: providers=', store.providers.length, 'default=', store.defaultProviderId, 'settings=', JSON.stringify(store.settings));
     } catch (e) {
       storeReadyError = e.message;

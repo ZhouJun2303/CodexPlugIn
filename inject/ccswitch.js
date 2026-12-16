@@ -2,11 +2,36 @@
 
 const fs = require('fs');
 const path = require('path');
+const { isDeepStrictEqual } = require('util');
 const util = require('./util');
 const { parseCcSwitchProvider } = require('./config-overlay');
+const { ORIGINAL_ID } = require('./provider-store');
 
 function defaultDbPath() {
   return path.join(util.HOME, '.cc-switch', 'cc-switch.db');
+}
+
+function normalizedUrl(baseUrl) {
+  try {
+    const url = new URL(baseUrl);
+    url.pathname = url.pathname.replace(/\/+$/, '');
+    return url.href;
+  } catch (_) { return ''; }
+}
+
+function normalizedHeaders(headers) {
+  return Object.fromEntries(Object.entries(headers || {}).map(([k, v]) => [k.toLowerCase(), v]));
+}
+
+// Compare the actual request settings in the main process. Never match on
+// the hostname, display name or masked key alone.
+function sameProvider(provider, item) {
+  if (!provider || provider.kind !== 'api_key' || !provider.key || provider.key !== item.key) return false;
+  if (provider.wireApi && provider.wireApi !== 'responses') return false;
+  const url = normalizedUrl(provider.baseUrl);
+  return !!url && url === normalizedUrl(item.baseUrl) &&
+    isDeepStrictEqual(normalizedHeaders(provider.headers), normalizedHeaders(item.headers)) &&
+    isDeepStrictEqual(provider.query || {}, item.query || {});
 }
 
 function preview(store, dbPath) {
@@ -26,6 +51,11 @@ function preview(store, dbPath) {
     util.log('ccswitch read failed', e.message);
     return { available: false, error: `读取 CC Switch 数据库失败：${e.message}`, items: [] };
   }
+  return previewRows(store, rows);
+}
+
+function previewRows(store, rows) {
+  const providers = store.allProviders();
   const items = [];
   for (const row of rows) {
     let parsed;
@@ -34,21 +64,24 @@ function preview(store, dbPath) {
     }
     const id = String(row.id);
     const persistentId = 'cc:' + id;
-    const existing = store.providers.find((p) => p.id === persistentId);
-    let changed = false;
-    if (existing && parsed.importable) {
-      changed = existing.name !== String(row.name || '').trim() || existing.baseUrl !== (parsed.baseUrl || '').replace(/\/+$/, '') || existing.key !== parsed.key;
-    }
+    const name = String(row.name || '').trim() || id;
+    const existing = store.getProvider(persistentId);
+    const match = parsed.importable && providers.find((p) => sameProvider(p, parsed));
+    const matchesOriginal = !!match && match.id === ORIGINAL_ID;
+    const changed = !!existing && !!parsed.importable &&
+      (!sameProvider(existing, parsed) || (!matchesOriginal && existing.name !== name));
     items.push({
       id,
       persistentId,
-      name: String(row.name || '').trim() || id,
+      name,
       baseUrl: parsed.baseUrl || '',
       model: parsed.model || '',
       wireApi: parsed.wireApi || '',
       importable: !!parsed.importable,
       reason: parsed.reason || '',
-      alreadyImported: !!existing,
+      alreadyImported: !!existing || !!match,
+      matchesOriginal,
+      selectable: !!parsed.importable && (changed || (!existing && !match)),
       changed,
       key: parsed.importable ? parsed.key : '',
       headers: parsed.headers || {},
@@ -72,20 +105,45 @@ function publicPreview(result) {
       importable: it.importable,
       reason: it.reason,
       alreadyImported: it.alreadyImported,
+      matchesOriginal: it.matchesOriginal,
+      selectable: it.selectable,
       changed: it.changed,
     })),
   };
 }
 
-function importSelected(store, ids, dbPath) {
+// Collapse saved copies only for display. Existing bindings and the gateway
+// must keep using their real IDs, even if the original config later changes.
+function providerView(store, ccPreview, threadId) {
+  const original = store.getProvider(ORIGINAL_ID);
+  const copies = store.providers.filter((p) => p.id.startsWith('cc:') && sameProvider(original, p));
+  const match = ccPreview && ccPreview.items.find((item) => item.matchesOriginal);
+  const alias = match || copies[0];
+  const hidden = new Set(copies.map((p) => p.id));
+  const displayId = (id) => hidden.has(id) ? ORIGINAL_ID : id;
+  const defaultProviderId = displayId(store.defaultProviderId);
+  const providers = store.sanitizeForUi().filter((p) => !hidden.has(p.id));
+  for (const p of providers) {
+    p.isDefault = p.id === defaultProviderId;
+    if (p.isOriginal && alias) {
+      p.name = alias.name;
+      p.mergedCcSwitch = true;
+    }
+  }
+  return { providers, defaultProviderId, bindingProviderId: displayId(store.getBinding(threadId)) };
+}
+
+function importItems(store, ids, items) {
   const wanted = new Set((ids || []).map(String));
-  if (wanted.size === 0) return { imported: 0, skipped: 0, result: preview(store, dbPath) };
-  const result = preview(store, dbPath);
   let imported = 0;
   let skipped = 0;
-  for (const item of result.items) {
+  for (const item of items) {
     if (!wanted.has(item.id)) continue;
-    if (!item.importable) { skipped++; continue; }
+    // A previous selection in the same batch may already have added this provider.
+    if (!item.selectable || (!item.changed && store.providers.some((p) => sameProvider(p, item)))) {
+      skipped++;
+      continue;
+    }
     store.upsertImported({
       id: item.persistentId,
       name: item.name,
@@ -97,7 +155,13 @@ function importSelected(store, ids, dbPath) {
     });
     imported++;
   }
-  return { imported, skipped, result: preview(store, dbPath) };
+  return { imported, skipped };
 }
 
-module.exports = { defaultDbPath, preview, publicPreview, importSelected };
+function importSelected(store, ids, dbPath) {
+  const result = preview(store, dbPath);
+  const counts = importItems(store, ids, result.items);
+  return { ...counts, result: counts.imported ? preview(store, dbPath) : result };
+}
+
+module.exports = { defaultDbPath, preview, previewRows, publicPreview, providerView, importItems, importSelected };
