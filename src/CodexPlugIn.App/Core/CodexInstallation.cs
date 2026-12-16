@@ -34,16 +34,18 @@ public sealed class CodexInstallation
     public string AsarSha256 { get; set; } = "";
     public string ExeSha256 { get; set; } = "";
 
-    public bool Protected => IsAppx || InstallLocation.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase)
-        || File.Exists(System.IO.Path.Combine(InstallLocation, "AppxManifest.xml"));
+    public bool Protected => WritablePackage.IsProtectedLocation(InstallLocation);
+    public bool IsWritablePackage => IsAppx && !Protected;
+    public bool IsUnregisteredLayout => Source == "UnregisteredLayout";
     public bool LegacyCopy { get; set; }
     public string AboutVersion { get; set; } = "";
     public string HeaderSha256 { get; set; } = "";
     public string Compatibility { get; set; } = "未评估";
-    public string UpdateControl { get; set; } = "无法验证应用及安装渠道的自动更新控制";
+    public string UpdateControl { get; set; } = "注入时启用商店更新屏蔽策略与应用内更新拦截";
     public bool IsKnownBuild { get; set; }
 
-    public string DisplayName => string.IsNullOrEmpty(PackageFullName) ? InstallLocation : PackageFullName;
+    public string DisplayName => IsUnregisteredLayout ? "Codex（独立目录）" :
+        string.IsNullOrEmpty(PackageFullName) ? InstallLocation : PackageFullName;
     public bool IsAppx => Source.StartsWith("Appx", StringComparison.Ordinal);
     public bool SelectableForInject => State == InstallState.Ready;
 

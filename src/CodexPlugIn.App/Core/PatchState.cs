@@ -60,6 +60,16 @@ public sealed class InstalledPatchRecord
     public List<string> Shortcuts { get; set; } = new();
 }
 
+public sealed record LaunchValue(string? Data, bool Expand = false);
+public sealed record LaunchLink(byte[]? Original, byte[] Installed);
+
+public sealed class LaunchSnapshot
+{
+    public Dictionary<string, LaunchValue> Values { get; set; } = new();
+    public List<string> CreatedKeys { get; set; } = new();
+    public Dictionary<string, LaunchLink> Links { get; set; } = new();
+}
+
 public sealed class PatchState
 {
     public int Version { get; set; } = 1;
@@ -67,6 +77,7 @@ public sealed class PatchState
     public string ToolVersion { get; set; } = "";
     public List<InstalledPatchRecord> Installs { get; set; } = new();
     public PolicySnapshot? Policy { get; set; }
+    public LaunchSnapshot? Launch { get; set; }
 }
 
 public static class PatchStateStore

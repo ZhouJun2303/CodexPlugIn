@@ -26,6 +26,48 @@ public static class PolicyHelper
         }
     }
 
+    public static PolicySnapshot CaptureAndApply()
+    {
+        var snap = new PolicySnapshot { ChangedAt = DateTime.UtcNow.ToString("o") };
+        using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using (var key = baseKey.OpenSubKey(SubKeyPath, false))
+        {
+            if (key != null)
+            {
+                snap.KeyExisted = true;
+                object? val = key.GetValue(ValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                if (val != null)
+                {
+                    snap.ValueExisted = true;
+                    var kind = key.GetValueKind(ValueName);
+                    snap.OldKind = (int)kind;
+                    if (kind == RegistryValueKind.DWord || kind == RegistryValueKind.QWord)
+                    {
+                        try { snap.OldNumber = Convert.ToInt64(val); }
+                        catch { snap.OldString = val.ToString(); snap.OldKind = (int)RegistryValueKind.String; }
+                    }
+                    else
+                    {
+                        snap.OldString = val.ToString();
+                    }
+                }
+            }
+        }
+        ForceBlocked();
+        return snap;
+    }
+
+    public static void ForceBlocked()
+    {
+        using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using var key = baseKey.CreateSubKey(SubKeyPath, true)
+            ?? throw new InvalidOperationException(@"无法创建注册表项 HKLM\" + SubKeyPath);
+        key.SetValue(ValueName, BlockedValue, RegistryValueKind.DWord);
+        object? check = key.GetValue(ValueName, null);
+        if (check == null || Convert.ToInt32(check) != BlockedValue)
+            throw new InvalidOperationException("写入更新屏蔽策略后校验失败");
+    }
+
     public static void Restore(PolicySnapshot snap)
     {
         using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);

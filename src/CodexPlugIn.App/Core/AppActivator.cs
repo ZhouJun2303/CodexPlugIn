@@ -100,16 +100,19 @@ public static class AppActivator
         return Launch(target, out message);
     }
 
-    /// <summary>Picks the best installation to relaunch (prefers the exe that was running, then current-user package, then any).</summary>
+    /// <summary>Prefer the injected directory when a Store entry would launch the unmodified app.</summary>
     public static CodexInstallation? PickForRelaunch(IReadOnlyList<CodexInstallation> installs, string? runningExePath)
     {
+        var directory = installs.FirstOrDefault(i => i.IsUnregisteredLayout && i.State == InstallState.Injected);
+        var registered = installs.FirstOrDefault(i => i.CurrentUserRegistered && i.IsAppx);
         if (!string.IsNullOrWhiteSpace(runningExePath))
         {
             string norm = PackageLocator.NormalizePath(runningExePath);
             var match = installs.FirstOrDefault(i => string.Equals(PackageLocator.NormalizePath(i.ExePath), norm, StringComparison.OrdinalIgnoreCase));
-            if (match != null) return match;
+            if (match?.IsUnregisteredLayout == true && directory == null) return registered ?? match;
+            if (match != null) return match.Protected && directory != null ? directory : match;
         }
-        return installs.FirstOrDefault(i => i.CurrentUserRegistered && i.IsAppx)
+        return directory ?? registered
             ?? installs.FirstOrDefault(i => i.State == InstallState.Injected || i.State == InstallState.Ready)
             ?? installs.FirstOrDefault();
     }

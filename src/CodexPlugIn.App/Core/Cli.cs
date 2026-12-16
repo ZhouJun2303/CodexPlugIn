@@ -10,22 +10,56 @@ public static class Cli
     [DllImport("kernel32.dll")]
     private static extern bool AttachConsole(int processId);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetFileType(IntPtr hFile);
+
+    private const int StdOutputHandle = -11;
+    private const uint FileTypeDisk = 1;
+    private const uint FileTypePipe = 3;
+    private const uint FileTypeRemote = 4;
+
     private static void WriteLine(string text = "")
     {
         try { Console.WriteLine(text); } catch { /* no console attached */ }
+    }
+
+    private static bool IsOutputHandleRedirected()
+    {
+        try
+        {
+            IntPtr h = GetStdHandle(StdOutputHandle);
+            if (h == IntPtr.Zero || h == new IntPtr(-1)) return false;
+            uint type = GetFileType(h);
+            return type == FileTypeDisk || type == FileTypePipe || type == FileTypeRemote;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static void EnsureConsole()
     {
         try
         {
-            if (!Console.IsOutputRedirected) AttachConsole(-1);
+            // A WinExe started from cmd has no console attached; its output handle is NULL,
+            // which Console.IsOutputRedirected wrongly reports as redirected. Check the real
+            // Win32 handle type so piped/redirected output stays intact while console windows work.
+            if (!IsOutputHandleRedirected()) AttachConsole(-1);
             var enc = new UTF8Encoding(false);
             try { Console.OutputEncoding = enc; } catch { }
             var stdout = Console.OpenStandardOutput();
             if (stdout != null && stdout != Stream.Null)
             {
                 Console.SetOut(new StreamWriter(stdout, enc) { AutoFlush = true });
+            }
+            var stderr = Console.OpenStandardError();
+            if (stderr != null && stderr != Stream.Null)
+            {
+                Console.SetError(new StreamWriter(stderr, enc) { AutoFlush = true });
             }
         }
         catch { /* ignore */ }
@@ -35,7 +69,7 @@ public static class Cli
     {
         EnsureConsole();
         string command = "";
-        bool restart = false, forceClose = false, forceCompat = false, json = false;
+        bool restart = false, forceClose = false, forceCompat = false, json = false, noLaunchPrompt = false;
         int applyPid = 0;
         bool applyRelaunch = false;
         string? applyTarget = null;
@@ -50,6 +84,10 @@ public static class Cli
             {
                 case "--inject": if (command.Length == 0) command = "inject"; break;
                 case "--restore": command = "restore"; break;
+                case "--repair-launch": command = "repair-launch"; break;
+                case "--choose-launch": command = "choose-launch"; break;
+                case "--no-launch-prompt": noLaunchPrompt = true; break;
+                case "--restore-launch": command = "restore-launch"; break;
                 case "--status": if (command.Length == 0) command = "status"; break;
                 case "--self-test": command = "self-test"; break;
                 case "--check-update": if (command.Length == 0) command = "check-update"; break;
@@ -97,10 +135,12 @@ public static class Cli
             {
                 "self-test" => SelfTest.Run(WriteLine, dirs),
                 "status" => RunStatus(json, dirs, forceCompat),
+                "choose-launch" or "repair-launch" or "restore-launch" when args.Length == 1 => RunLaunch(command),
                 "check-update" => RunCheckUpdate(json),
                 "download-update" => RunDownloadUpdate(json),
                 "apply-update" => UpdateService.ApplyUpdateHelper(applyPid, applyTarget ?? "", applySource, applyRelaunch, WriteLine),
-                "inject" => RunOperation("inject", restart, forceClose, forceCompat, dirs, ids),
+                "inject" => RunOperation("inject", restart, forceClose, forceCompat, dirs, ids,
+                    prompt: !noLaunchPrompt && Environment.UserInteractive && !IsOutputHandleRedirected()),
                 "restore" => RunOperation("restore", restart, forceClose, forceCompat, dirs, ids),
                 _ => 2,
             };
@@ -123,17 +163,39 @@ public static class Cli
         WriteLine("  CodexPlugIn.exe --inject [选项]          一键注入（自动检测并处理所有受支持的 Codex 安装）");
         WriteLine("  CodexPlugIn.exe --restore [选项]         一键恢复（还原文件、ACL、更新策略与 config.toml）");
         WriteLine("  CodexPlugIn.exe --status [--json]        显示检测结果与注入状态");
+        WriteLine("  CodexPlugIn.exe --repair-launch          为已注入独立目录设置当前用户的 Codex 快捷方式和协议");
+        WriteLine("  CodexPlugIn.exe --choose-launch          打开 Windows 的 CODEX 默认应用选择框");
+        WriteLine("  CodexPlugIn.exe --restore-launch         只还原工具管理的启动入口，保留注入");
         WriteLine("  CodexPlugIn.exe --self-test              运行内建自检（不修改任何安装）");
         WriteLine("  CodexPlugIn.exe --check-update [--json]  检查 GitHub 上的新版本（不下载）");
         WriteLine("  CodexPlugIn.exe --download-update [--json] 下载并校验最新版本更新包（不替换当前程序）");
         WriteLine("");
         WriteLine("选项：");
+        WriteLine("  --no-launch-prompt  注入后跳过 Windows 默认应用选择框");
         WriteLine("  --restart        若 Codex 正在运行则先关闭（需优雅退出成功），操作完成后自动重启");
         WriteLine("  --force-close    与 --restart 同用：优雅退出超时后强制结束 Codex 进程");
         WriteLine("  --install-dir <目录>  仅对指定安装目录操作（可重复，用于测试/便携副本）");
         WriteLine("  --id <安装 ID>   仅操作指定安装 ID（可重复）");
-        WriteLine("  --force-compat      评估未收录构建，保留完整性及系统保护检查");
+        WriteLine("  --force-compat      评估未收录构建，保留完整性检查");
         WriteLine("  --json           --status 以 JSON 输出");
+    }
+
+    private static int RunLaunch(string command)
+    {
+        if (command == "choose-launch")
+        {
+            if (PatchStateStore.Load()?.Launch == null)
+            {
+                WriteLine("请先为已注入的独立目录执行 --repair-launch。");
+                return 1;
+            }
+            if (DesktopLaunch.NeedsChoice(DesktopLaunch.ProtocolTarget())) WriteLine(DesktopLaunch.ChoiceHint);
+            WriteLine(DesktopLaunch.ChooseProtocolAsync(IntPtr.Zero).GetAwaiter().GetResult());
+        }
+        else if (command == "repair-launch") WriteLine(DesktopLaunch.Repair());
+        else if (PatchStateStore.Load() is { Launch: not null } state) DesktopLaunch.Restore(state, WriteLine);
+        else WriteLine("没有需要还原的启动入口。");
+        return 0;
     }
 
     private static int RunStatus(bool json, List<string> dirs, bool forceCompat)
@@ -143,6 +205,7 @@ public static class Cli
         bool running = CodexProcesses.IsAppRunning(Injector.KnownExePaths(installs, state));
         int? policy = PolicyHelper.ReadCurrent();
         bool overlay = ConfigRecovery.HasOverlayMarker();
+        string protocolTarget = DesktopLaunch.ProtocolTarget();
 
         if (json)
         {
@@ -156,11 +219,13 @@ public static class Cli
                 updatePolicyAutoDownload = policy,
                 overlayLeftover = overlay,
                 patchStatePresent = state != null,
+                launchEntriesManaged = state?.Launch != null,
+                protocolTarget,
                 patchStateInstalls = state?.Installs.Select(r => new { r.Id, r.Version, r.InstallLocation, r.Status, r.Mode, r.CopyAppDir }).ToArray(),
                 installs = installs.Select(i => new
                 {
-                    i.Id, i.Source, i.PackageFullName, i.PackageFamilyName, i.Version, i.InstallLocation,
-                    i.AboutVersion, i.HeaderSha256, i.IsKnownBuild, i.Protected, i.LegacyCopy, i.Compatibility,
+                    i.Id, i.Source, i.PackageFullName, i.PackageFamilyName, i.Version, i.InstallLocation, i.AppDir, i.ExePath,
+                    i.AboutVersion, i.HeaderSha256, i.IsKnownBuild, i.Protected, i.IsWritablePackage, i.IsUnregisteredLayout, i.LegacyCopy, i.Compatibility,
                     i.UpdateControl, i.SelectableForInject, i.CurrentUserRegistered, state = i.State.ToString(), i.Reason, i.AsarSha256, i.ExeSha256,
                 }),
             };
@@ -175,7 +240,8 @@ public static class Cli
         WriteLine($"{ToolInfo.Name} {ToolInfo.Version}");
         WriteLine("已收录构建：" + PatchManifest.SupportedVersionsText);
         WriteLine($"Codex 运行中：{(running ? "是" : "否")}");
-        WriteLine($"旧版全局策略 AutoDownload：{(policy.HasValue ? policy.Value.ToString() : "未设置")}{(policy == 2 ? "（不保证 Codex 停止更新）" : "")}");
+        WriteLine($"启动入口：{(state?.Launch == null ? "未接管" : "已记录")} · codex:// → {(protocolTarget.Length == 0 ? "未解析" : protocolTarget)}");
+        WriteLine($"AutoDownload：{(policy.HasValue ? policy.Value.ToString() : "未设置")}{(policy == 2 ? "（注入策略）" : "")}");
         WriteLine($"patch-state.json：{(state == null ? "不存在" : $"存在（{state.Installs.Count} 个安装记录，策略快照{(state.Policy == null ? "无" : "有")}）")}");
         WriteLine($"config.toml 残留接管：{(overlay ? "是（可执行 --restore 清理）" : "否")}");
         WriteLine($"检测到 {installs.Count} 个 Codex 安装：");
@@ -282,9 +348,10 @@ public static class Cli
         }
     }
 
-    private static int RunOperation(string command, bool restart, bool forceClose, bool forceCompat, List<string> dirs, List<string> ids)
+    private static int RunOperation(string command, bool restart, bool forceClose, bool forceCompat, List<string> dirs, List<string> ids, bool prompt = false)
     {
         var overrideDirs = dirs.Count > 0 ? dirs : null;
+        WriteLine(command == "inject" ? "正在检测 Codex 安装并执行注入…" : "正在检测 Codex 安装并执行恢复…");
         var stateBefore = PatchStateStore.Load();
         var preInstalls = PackageLocator.Locate(stateBefore, overrideDirs, forceCompat);
         if (command == "inject")
@@ -302,57 +369,71 @@ public static class Cli
             WriteLine("写入操作需要管理员权限");
             return 1;
         }
-        var known = Injector.KnownExePaths(preInstalls, stateBefore);
-        bool wasRunning = CodexProcesses.IsAppRunning(known);
-        string? runningExe = wasRunning ? CodexProcesses.RunningMainExePath(known) : null;
-
-        if (wasRunning)
+        Action<string> progressSink = line =>
         {
-            if (!restart)
-            {
-                WriteLine("Codex 正在运行。请先退出 Codex 后重试，或追加 --restart 让工具关闭并在操作后重新启动 Codex。");
-                return 1;
-            }
-            WriteLine("Codex 正在运行，正在请求其优雅退出…");
-            int remaining = CodexProcesses.CloseAllGracefully(10000, known);
-            if (remaining > 0 && forceClose)
-            {
-                WriteLine($"仍有 {remaining} 个 Codex 进程未退出，按 --force-close 强制结束。");
-                CodexProcesses.KillAll(known);
-                Thread.Sleep(1200);
-                remaining = CodexProcesses.FindAppProcesses(known).Count(p => { try { return !p.HasExited; } catch { return false; } });
-            }
-            if (remaining > 0)
-            {
-                WriteLine($"无法关闭 Codex（仍有 {remaining} 个进程）。请在 Codex 界面中手动退出后重试。");
-                return 1;
-            }
-            Thread.Sleep(500);
-        }
-
-        OperationResult result = command == "inject"
-            ? Injector.Inject(new InjectOptions
-            {
-                OverrideDirectories = overrideDirs,
-                TargetIds = ids.Count > 0 ? ids : null,
-                ForceCompat = forceCompat,
-            })
-            : Injector.Restore(new InjectOptions
-            {
-                OverrideDirectories = overrideDirs,
-                ForceCompat = forceCompat,
-            });
-
-        foreach (var line in result.Lines) WriteLine(line);
-        WriteLine((result.Ok ? "RESULT: OK — " : "RESULT: FAILED — ") + result.Message);
-
-        if (result.Ok && restart)
+            int mark = line.IndexOf("] ", StringComparison.Ordinal);
+            WriteLine(mark >= 0 ? line[(mark + 2)..] : line);
+        };
+        ModifierLog.Message += progressSink;
+        try
         {
-            var afterState = PatchStateStore.Load();
-            var afterInstalls = PackageLocator.Locate(afterState, overrideDirs);
-            AppActivator.RelaunchOperation(afterInstalls, runningExe, out string launchMessage);
-            WriteLine("重启 Codex：" + launchMessage);
+            var known = Injector.KnownExePaths(preInstalls, stateBefore);
+            bool wasRunning = CodexProcesses.IsAppRunning(known);
+            string? runningExe = wasRunning ? CodexProcesses.RunningMainExePath(known) : null;
+
+            if (wasRunning)
+            {
+                if (!restart)
+                {
+                    WriteLine("Codex 正在运行。请先退出 Codex 后重试，或追加 --restart 让工具关闭并在操作后重新启动 Codex。");
+                    return 1;
+                }
+                WriteLine("Codex 正在运行，正在请求其优雅退出…");
+                int remaining = CodexProcesses.CloseAllGracefully(10000, known);
+                if (remaining > 0 && forceClose)
+                {
+                    WriteLine($"仍有 {remaining} 个 Codex 进程未退出，按 --force-close 强制结束。");
+                    CodexProcesses.KillAll(known);
+                    Thread.Sleep(1200);
+                    remaining = CodexProcesses.FindAppProcesses(known).Count(p => { try { return !p.HasExited; } catch { return false; } });
+                }
+                if (remaining > 0)
+                {
+                    WriteLine($"无法关闭 Codex（仍有 {remaining} 个进程）。请在 Codex 界面中手动退出后重试。");
+                    return 1;
+                }
+                Thread.Sleep(500);
+            }
+
+            OperationResult result = command == "inject"
+                ? Injector.Inject(new InjectOptions
+                {
+                    OverrideDirectories = overrideDirs,
+                    TargetIds = ids.Count > 0 ? ids : null,
+                    ForceCompat = forceCompat,
+                })
+                : Injector.Restore(new InjectOptions
+                {
+                    OverrideDirectories = overrideDirs,
+                    ForceCompat = forceCompat,
+                });
+
+            WriteLine((result.Ok ? "RESULT: OK — " : "RESULT: FAILED — ") + result.Message);
+            if (prompt && result.Ok && result.LaunchConfigured && DesktopLaunch.NeedsChoice(DesktopLaunch.ProtocolTarget()))
+                WriteLine(DesktopLaunch.ChooseProtocolAsync(IntPtr.Zero).GetAwaiter().GetResult());
+
+            if (result.Ok && restart)
+            {
+                var afterState = PatchStateStore.Load();
+                var afterInstalls = PackageLocator.Locate(afterState, overrideDirs);
+                AppActivator.RelaunchOperation(afterInstalls, runningExe, out string launchMessage);
+                WriteLine("重启 Codex：" + launchMessage);
+            }
+            return result.Ok ? 0 : 1;
         }
-        return result.Ok ? 0 : 1;
+        finally
+        {
+            ModifierLog.Message -= progressSink;
+        }
     }
 }

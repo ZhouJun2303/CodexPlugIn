@@ -59,19 +59,21 @@ internal static class LegacyCopy
     /// <summary>Deletes a directory tree without following junctions or symlinks into their targets.</summary>
     public static void DeleteTreeSafe(string root)
     {
-        if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) return;
+        if (string.IsNullOrWhiteSpace(root)) return;
+        string extended = WritablePackage.ExtendedPath(root);
+        if (!Directory.Exists(extended) && !File.Exists(extended)) return;
         try
         {
-            if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
+            if ((File.GetAttributes(extended) & FileAttributes.ReparsePoint) != 0)
             {
-                Directory.Delete(root, false);
+                Directory.Delete(extended, false);
                 return;
             }
         }
         catch { return; }
 
         IEnumerable<string> entries;
-        try { entries = Directory.EnumerateFileSystemEntries(root).ToList(); }
+        try { entries = Directory.EnumerateFileSystemEntries(extended).ToList(); }
         catch { return; }
 
         foreach (var entry in entries)
@@ -97,6 +99,6 @@ internal static class LegacyCopy
             }
             catch { /* best effort; caller verifies */ }
         }
-        try { Directory.Delete(root, false); } catch { }
+        try { Directory.Delete(extended, false); } catch { }
     }
 }

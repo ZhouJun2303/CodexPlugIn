@@ -6,6 +6,7 @@ namespace CodexPlugIn.Core;
 public sealed class OperationResult
 {
     public bool Ok { get; set; }
+    public bool LaunchConfigured { get; set; }
     public string Message { get; set; } = "";
     public List<string> Lines { get; set; } = new();
 
@@ -21,6 +22,7 @@ public sealed class InjectOptions
     public IReadOnlyList<string>? OverrideDirectories { get; set; }
     public IReadOnlyCollection<string>? TargetIds { get; set; }
     public bool ForceCompat { get; set; }
+    public bool SkipPolicy { get; set; }
 }
 
 public static class Injector
@@ -29,7 +31,7 @@ public static class Injector
     {
         options ??= new InjectOptions();
         var lines = new List<string>();
-        void L(string m) { lines.Add(m); }
+        void L(string m) { lines.Add(m); try { ModifierLog.Info(m); } catch { } }
         try
         {
             var state = PatchStateStore.Load() ?? new PatchState();
@@ -69,17 +71,49 @@ public static class Injector
             foreach (var inst in targets) ModifierLog.Info("目标：" + inst.DisplayName + " -> " + inst.InstallLocation);
 
             int okCount = 0;
+            bool applyStorePolicy = false;
+            string? directoryMessage = null;
             var errors = new List<string>();
             foreach (var target in targets)
             {
                 try
                 {
-                    var rec = InjectOne(target, state, L);
+                    var working = target;
+                    if (working.Protected)
+                    {
+                        L($"检测到受系统保护的商店 MSIX：{working.DisplayName}");
+                        working = WritablePackage.Migrate(working, state, options.ForceCompat, L);
+                        L($"可写目录已就绪：{working.DisplayName} -> {working.InstallLocation}");
+                    }
+                    if (working.IsUnregisteredLayout)
+                    {
+                        var users = WritablePackage.InspectRegistrations();
+                        L($"独立目录模式（暂存 {users.Staged}，其他用户安装 {users.OtherInstalled}）。不替换商店包。");
+                        if (CodexProcesses.IsAppRunning([working.ExePath]))
+                            throw new InvalidOperationException("请先退出独立目录中的 Codex。");
+                    }
+                    var rec = InjectOne(working, state, L);
                     state.Installs.RemoveAll(r => SameInstall(r, rec));
                     state.Installs.Add(rec);
                     PatchStateStore.Save(state);
                     okCount++;
-                    L($"已注入：{target.DisplayName}（app.asar {Short(rec.PatchedAsarSha256)} / ChatGPT.exe {Short(rec.PatchedExeSha256)}）");
+                    L($"已注入：{working.DisplayName}（app.asar {Short(rec.PatchedAsarSha256)} / ChatGPT.exe {Short(rec.PatchedExeSha256)}）");
+                    if (working.IsUnregisteredLayout)
+                    {
+                        working.State = InstallState.Injected;
+                        try
+                        {
+                            directoryMessage = DesktopLaunch.Install(state, working);
+                            L(directoryMessage);
+                        }
+                        catch (Exception ex)
+                        {
+                            string msg = "独立目录已注入，设置启动入口失败，可使用「修复启动入口」重试：" + ex.Message;
+                            L(msg);
+                            errors.Add(msg);
+                        }
+                    }
+                    else applyStorePolicy = true;
                 }
                 catch (Exception ex)
                 {
@@ -89,9 +123,43 @@ public static class Injector
                 }
             }
 
-            if (errors.Count > 0)
-                return OperationResult.Failure($"成功 {okCount} 个，失败 {errors.Count} 个", lines);
-            return OperationResult.Success($"已原地注入 {okCount} 个安装", lines);
+            var policyErrors = new List<string>();
+            bool overrideDirs = options.OverrideDirectories != null && options.OverrideDirectories.Count > 0;
+            if (applyStorePolicy && !overrideDirs && !options.SkipPolicy)
+            {
+                try
+                {
+                    if (state.Policy == null)
+                    {
+                        state.Policy = PolicyHelper.CaptureAndApply();
+                        PatchStateStore.Save(state);
+                        L($"已设置更新屏蔽策略：HKLM\\{PolicyHelper.SubKeyPath}\\{PolicyHelper.ValueName} = {PolicyHelper.BlockedValue}（{PolicyHelper.Describe(state.Policy)}）");
+                    }
+                    else
+                    {
+                        PolicyHelper.ForceBlocked();
+                        L($"已确认更新屏蔽策略生效（{PolicyHelper.Describe(state.Policy)}）");
+                    }
+                    ModifierLog.Info($"更新屏蔽策略已生效（{PolicyHelper.Describe(state.Policy)}）");
+                }
+                catch (Exception ex)
+                {
+                    string msg = "设置更新屏蔽策略失败：" + ex.Message;
+                    ModifierLog.Error(msg + " " + ex);
+                    L(msg);
+                    policyErrors.Add(msg);
+                }
+            }
+
+            if (errors.Count == 0 && policyErrors.Count == 0)
+            {
+                string detail = directoryMessage ?? "关闭并重新启动 Codex 后生效；之后每次启动都会自动生效。";
+                var success = OperationResult.Success($"注入成功（{okCount} 个安装）。{detail}", lines);
+                success.LaunchConfigured = directoryMessage != null;
+                return success;
+            }
+            var allErrors = errors.Concat(policyErrors).ToList();
+            return OperationResult.Failure($"注入未完全成功：成功 {okCount} 个，失败 {errors.Count + policyErrors.Count} 项。{string.Join("；", allErrors)}", lines);
         }
         catch (Exception ex)
         {
@@ -279,7 +347,7 @@ public static class Injector
                 return OperationResult.Failure(msg, lines);
             }
 
-            if (state == null || (state.Installs.Count == 0 && state.Policy == null))
+            if (state == null || (state.Installs.Count == 0 && state.Policy == null && state.Launch == null))
             {
                 bool cfg = false;
                 try { cfg = ConfigRecovery.RecoverIfNeeded(L); }
@@ -310,6 +378,7 @@ public static class Injector
             bool policyOk = true;
             if (remaining.Count != 0)
                 return OperationResult.Failure("有安装恢复失败，保留恢复记录、策略和备份以便重试", lines);
+            DesktopLaunch.Restore(state, L);
             if (state.Policy != null)
             {
                 try
@@ -350,7 +419,7 @@ public static class Injector
                     }
                     catch (Exception ex) { L("已保留未清理的备份：" + ex.Message); }
                 }
-                return OperationResult.Success($"恢复完成：已处理 {restoredCount} 条安装记录，原地文件已校验，旧副本已清理。", lines);
+                return OperationResult.Success($"恢复完成，已处理 {restoredCount} 条安装记录。原始文件已校验，工具设置的启动入口已还原。", lines);
             }
 
             // Keep successful records until configuration and policy have also been recovered.

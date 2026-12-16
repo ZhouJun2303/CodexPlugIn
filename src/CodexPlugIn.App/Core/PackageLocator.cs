@@ -35,6 +35,25 @@ public static class PackageLocator
         }
 
         var merged = MergeByLocation(raw);
+        if (overrideDirectories == null || overrideDirectories.Count == 0)
+        {
+            // Keep the retained directory visible even when the Store app was reinstalled.
+            // It is not an AppX registration and must not share the Store ID or activation path.
+            var retained = FindUnregisteredLayout(merged, WritablePackage.LayoutRoot);
+            if (retained != null) merged.Add(retained);
+
+            // Once the current user has a writable registered package (for example after migration),
+            // ignore unregistered stale WindowsApps folder scans for the same package family.
+            var registeredFamilies = merged
+                .Where(i => i.CurrentUserRegistered && i.IsAppx && !string.IsNullOrEmpty(i.PackageFamilyName))
+                .Select(i => i.PackageFamilyName)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (registeredFamilies.Count > 0)
+            {
+                merged.RemoveAll(i => !i.CurrentUserRegistered &&
+                    !string.IsNullOrEmpty(i.PackageFamilyName) && registeredFamilies.Contains(i.PackageFamilyName));
+            }
+        }
         if (state != null && (overrideDirectories == null || overrideDirectories.Count == 0))
         {
             // Show pending or orphaned records separately for recovery.
@@ -61,12 +80,42 @@ public static class PackageLocator
             }
         }
         foreach (var inst in merged) Evaluate(inst, state, forceCompat);
+        if (merged.Any(i => i.IsUnregisteredLayout))
+        {
+            foreach (var store in merged.Where(i => i.Protected && i.State == InstallState.Ready &&
+                         i.PackageFamilyName.Equals(WritablePackage.FamilyName, StringComparison.OrdinalIgnoreCase)))
+            {
+                store.State = InstallState.Protected;
+                store.Reason = "已有独立目录，保留商店安装。请查看独立目录的校验结果。";
+                store.UpdateControl = "保留商店更新策略";
+            }
+        }
 
         return merged
-            .OrderByDescending(i => i.CurrentUserRegistered)
+            .OrderByDescending(i => i.IsUnregisteredLayout)
+            .ThenByDescending(i => i.CurrentUserRegistered)
             .ThenByDescending(i => ParseVersion(i.Version))
             .ThenBy(i => i.InstallLocation, StringComparer.OrdinalIgnoreCase)
             .ToList();
+    }
+
+    internal static CodexInstallation? FindUnregisteredLayout(IEnumerable<CodexInstallation> known, string root)
+    {
+        if (!Directory.Exists(root) || known.Any(i => LegacyCopy.Same(i.InstallLocation, root))) return null;
+        try
+        {
+            string version = WritablePackage.ReadLayoutVersion(root);
+            var inst = FromDirectory(root, version);
+            if (inst == null || !LegacyCopy.Same(inst.AppDir, Path.Combine(root, "app"))) return null;
+            inst.Source = "UnregisteredLayout";
+            inst.UpdateControl = "仅拦截目录版应用内更新，保留商店更新策略";
+            return inst;
+        }
+        catch (Exception ex)
+        {
+            ModifierLog.Warn("未使用保留的可写目录：" + ex.Message);
+            return null;
+        }
     }
 
     public static string NormalizePath(string path)
@@ -115,6 +164,7 @@ public static class PackageLocator
         var list = new List<CodexInstallation>();
         string script = """
 $ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $items = New-Object System.Collections.ArrayList
 function Add-Pkg($p, $src) {
@@ -146,7 +196,7 @@ if ($items.Count -eq 0) {
             var psi = new ProcessStartInfo
             {
                 FileName = "powershell.exe",
-                Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " +
+                Arguments = "-NoProfile -NonInteractive -OutputFormat Text -EncodedCommand " +
                             Convert.ToBase64String(Encoding.Unicode.GetBytes(script)),
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -157,13 +207,15 @@ if ($items.Count -eq 0) {
             };
             using var proc = Process.Start(psi);
             if (proc == null) return list;
-            string stdout = proc.StandardOutput.ReadToEnd();
-            proc.StandardError.ReadToEnd();
+            var output = proc.StandardOutput.ReadToEndAsync();
+            var error = proc.StandardError.ReadToEndAsync();
             if (!proc.WaitForExit(25000))
             {
                 try { proc.Kill(true); } catch { }
+                throw new TimeoutException("查询 AppX 注册超时");
             }
-            string trimmed = stdout.Trim();
+            if (proc.ExitCode != 0) throw new InvalidOperationException(error.GetAwaiter().GetResult().Trim());
+            string trimmed = output.GetAwaiter().GetResult().Trim();
             int start = trimmed.IndexOf('[');
             if (start < 0) return list;
             using var doc = JsonDocument.Parse(trimmed[start..]);
@@ -351,6 +403,11 @@ if ($items.Count -eq 0) {
                 Reject(InstallState.PendingRecovery, "检测到未完成的操作，请先取消注入并校验备份");
                 return;
             }
+            if (inst.IsWritablePackage && !inst.CurrentUserRegistered)
+            {
+                Reject(InstallState.Protected, "该可写包仅在其他账号下注册，不修改其安装文件");
+                return;
+            }
             if (!File.Exists(inst.ExePath) || !File.Exists(inst.AsarPath) || !File.Exists(inst.WebviewAsarPath))
             {
                 Reject(InstallState.Invalid, "关键文件缺失或旧安装已移除");
@@ -362,7 +419,9 @@ if ($items.Count -eq 0) {
             {
                 bool ours = rec.PatchedAsarSha256 == inst.AsarSha256 && rec.PatchedExeSha256 == inst.ExeSha256;
                 Reject(ours ? InstallState.Injected : InstallState.Modified,
-                    ours ? "旧版原地补丁，可取消注入。更新控制未验证" : "安装状态已变化，请检查恢复记录");
+                    ours ? "已注入，可取消注入并恢复原始文件" : "安装状态已变化，请检查恢复记录");
+                if (ours && inst.IsUnregisteredLayout)
+                    inst.Reason += state?.Launch != null ? "。可从桌面或 Windows 搜索「Codex」启动。" : "。可点击「修复启动入口」创建快捷方式。";
                 return;
             }
 
@@ -377,9 +436,10 @@ if ($items.Count -eq 0) {
             using var doc = JsonDocument.Parse(AsarUtil.ReadFileBytes(layout, meta));
             var json = doc.RootElement;
             inst.AboutVersion = json.GetProperty("version").GetString() ?? "";
-            var manifest = string.IsNullOrEmpty(inst.Version)
-                ? PatchManifest.All.FirstOrDefault(m => m.AboutVersion == inst.AboutVersion)
-                : PatchManifest.MatchByVersion(inst.Version);
+            var manifest = string.IsNullOrEmpty(inst.Version) ? null : PatchManifest.MatchByVersion(inst.Version);
+            // A writable registration keeps the original app content but raises the MSIX revision,
+            // so fall back to the about-page version when the package revision no longer matches.
+            manifest ??= PatchManifest.All.FirstOrDefault(m => m.AboutVersion == inst.AboutVersion);
             if (manifest != null && (manifest.OriginalAsarSha256 != inst.AsarSha256 ||
                 manifest.OriginalExeSha256 != inst.ExeSha256 || manifest.AboutVersion != inst.AboutVersion ||
                 manifest.OriginalHeaderSha256 != inst.HeaderSha256 || manifest.OriginalAsarSize != bytes.LongLength ||
@@ -411,19 +471,19 @@ if ($items.Count -eq 0) {
             inst.IsKnownBuild = manifest != null;
             inst.Compatibility = manifest != null ? "原始版本、文件哈希及归档完整性通过"
                 : "归档和入口检查通过，未收录构建的来源及运行接口未验证";
-            if (inst.Protected)
-            {
-                Reject(InstallState.Protected, "MSIX 受系统保护，禁止原地修改。无法验证商店及应用内更新控制");
-                return;
-            }
             if (manifest == null)
             {
                 Reject(InstallState.UnsupportedBuild, inst.Compatibility);
                 return;
             }
-            // No verified application-specific update policy exists for the known builds.
-            // A machine-wide Store setting is never an update-control guarantee.
-            Reject(InstallState.UpdatesUnverified, inst.UpdateControl);
+            inst.State = InstallState.Ready;
+            inst.Reason = inst.IsUnregisteredLayout
+                ? "注入后自动创建「Codex」快捷方式并注册 codex://，保留商店版。"
+                : inst.Protected
+                ? "将复制到独立目录并设置「Codex」启动入口，保留商店版。"
+                : inst.IsAppx
+                    ? "可写注册包：可直接原地修改并保留原 Codex 入口"
+                    : "可原地修改：注入时启用更新屏蔽策略并拦截应用内更新";
         }
         catch (Exception ex)
         {

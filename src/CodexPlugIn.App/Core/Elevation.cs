@@ -23,7 +23,8 @@ public static class Elevation
         if (args.Length == 0) return true;
         foreach (var a in args)
         {
-            if (a.Equals("--restore", StringComparison.OrdinalIgnoreCase))
+            if (a.Equals("--restore", StringComparison.OrdinalIgnoreCase) ||
+                a.Equals("--inject", StringComparison.OrdinalIgnoreCase))
                 return true;
         }
         return false;

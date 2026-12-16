@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.Json.Nodes;
+using Microsoft.Win32;
 
 namespace CodexPlugIn.Core;
 
@@ -33,9 +34,44 @@ public static class SelfTest
         try
         {
             TestCompatibility();
-            Ok("unlisted versions, protected packages, pending recovery and known hash mismatch");
+            Ok("unlisted versions, writable packages, pending recovery and known hash mismatch");
         }
         catch (Exception ex) { Fail("compatibility", ex.ToString()); }
+
+        try
+        {
+            TestWritablePackage();
+            TestDirectoryLaunch();
+            Ok("writable package layout and independent launch selection before and after restore");
+        }
+        catch (Exception ex) { Fail("writable package helpers", ex.ToString()); }
+
+        try
+        {
+            TestDesktopLaunch();
+            Ok("Codex shortcuts, URL protocol, App Paths, repair, restore and external edits");
+        }
+        catch (Exception ex) { Fail("desktop launch", ex.ToString()); }
+
+        try
+        {
+            int reads = 0;
+            string delayed() => ++reads < 3 ? @"C:\Windows\System32\OpenWith.exe" : DesktopLaunch.LayoutExe;
+            if (DesktopLaunch.NeedsChoice(DesktopLaunch.LayoutExe.ToUpperInvariant()) ||
+                !DesktopLaunch.NeedsChoice(@"C:\Program Files\WindowsApps\OpenAI.Codex_test\app\ChatGPT.exe") ||
+                !DesktopLaunch.WaitForChoiceAsync(delayed, 0).GetAwaiter().GetResult() || reads != 3 ||
+                DesktopLaunch.WaitForChoiceAsync(() => "", 0).GetAwaiter().GetResult())
+                throw new InvalidOperationException("Protocol target detection or retry failed");
+            Ok("CODEX protocol picker, matching executable, delayed association and no selection");
+        }
+        catch (Exception ex) { Fail("protocol choice", ex.ToString()); }
+
+        try
+        {
+            TestConsoleLauncher();
+            Ok("visible cmd launcher quoting and batch script");
+        }
+        catch (Exception ex) { Fail("cmd launcher helpers", ex.ToString()); }
 
         try
         {
@@ -61,10 +97,10 @@ public static class SelfTest
         try
         {
             string detail = TestRealInstallation(output, overrideDirectories);
-            if (detail.StartsWith("FAIL", StringComparison.Ordinal)) Fail("read-only compatibility", detail[5..].TrimStart(' ', ':'));
-            else Ok("read-only compatibility", detail);
+            if (detail.StartsWith("FAIL", StringComparison.Ordinal)) Fail("installation compatibility", detail[5..].TrimStart(' ', ':'));
+            else Ok("installation compatibility", detail);
         }
-        catch (Exception ex) { Fail("read-only compatibility", ex.ToString()); }
+        catch (Exception ex) { Fail("installation compatibility", ex.ToString()); }
 
         try
         {
@@ -115,7 +151,7 @@ public static class SelfTest
         if (missing.Count > 0) { detail = "missing: " + string.Join(", ", missing); return false; }
         string bootstrap = Encoding.UTF8.GetString(files["bootstrap.js"]);
         string ui = Encoding.UTF8.GetString(files["ui.js"]);
-        if (!bootstrap.Contains("plugin.js") || !ui.Contains("__codexPluginApply"))
+        if (!bootstrap.Contains("plugin.js") || !bootstrap.Contains("update-block") || !ui.Contains("__codexPluginApply"))
         {
             detail = "resource content sanity check failed";
             return false;
@@ -217,7 +253,13 @@ public static class SelfTest
         if (pending.State != InstallState.PendingRecovery) throw new Exception(pending.Reason);
         File.WriteAllText(Path.Combine(rec.AppDir, "AppxManifest.xml"), "<Package />");
         var packaged = Probe(true);
-        if (packaged.State != InstallState.Protected || packaged.SelectableForInject) throw new Exception(packaged.Reason);
+        if (packaged.State != InstallState.UnsupportedBuild || packaged.Protected || packaged.SelectableForInject)
+            throw new Exception(packaged.Reason + " (loose package must not be treated as protected)");
+        var store = new CodexInstallation
+        {
+            InstallLocation = @"C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0",
+        };
+        if (!store.Protected) throw new Exception("WindowsApps location was not marked protected");
         packaged.Version = PatchManifest.All[0].Version;
         PackageLocator.Evaluate(packaged, null, true);
         if (packaged.State != InstallState.UnsupportedBuild) throw new Exception("Known mismatch accepted");
@@ -226,6 +268,156 @@ public static class SelfTest
         var damaged = Probe(true);
         if (damaged.State != InstallState.Invalid || AsarUtil.Sha256File(rec.AsarPath) != AsarUtil.Sha256Hex(bytes))
             throw new Exception("Damaged archive was accepted or changed");
+    }
+
+    private static void TestWritablePackage()
+    {
+        if (!WritablePackage.IsProtectedLocation(@"C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__x"))
+            throw new Exception("WindowsApps path not detected as protected");
+        if (WritablePackage.IsProtectedLocation(@"C:\Users\test\AppData\Local\CodexPlugIn\registered\OpenAI.Codex_2p2nqsd0c76g0"))
+            throw new Exception("User-writable registered package marked protected");
+        string manifest = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Package><Identity Name=\"OpenAI.Codex\" ProcessorArchitecture=\"x64\" Version=\"26.1212.4238.0\" Publisher=\"CN=test\" /></Package>";
+        using var test = new TemporaryInstall();
+        string source = Directory.CreateDirectory(Path.Combine(test.Root, "package")).FullName;
+        string dest = Path.Combine(test.Root, "copy");
+        Directory.CreateDirectory(Path.Combine(source, "app", "resources"));
+        Directory.CreateDirectory(Path.Combine(source, "AppxMetadata"));
+        File.WriteAllText(Path.Combine(source, "AppxManifest.xml"), manifest);
+        File.WriteAllText(Path.Combine(source, "AppxSignature.p7x"), "sig");
+        File.WriteAllText(Path.Combine(source, "AppxBlockMap.xml"), "map");
+        File.WriteAllText(Path.Combine(source, "AppxMetadata", "CodeIntegrity.cat"), "cat");
+        File.WriteAllText(Path.Combine(source, "app", "ChatGPT.exe"), "exe");
+        string asar = Path.Combine(source, "app", "resources", "app.asar");
+        File.WriteAllText(asar, "asar");
+        File.SetAttributes(asar, File.GetAttributes(asar) | FileAttributes.ReadOnly);
+        int copied = WritablePackage.CopyPackageLayout(source, dest);
+        if (copied != 3 || !File.Exists(Path.Combine(dest, "AppxManifest.xml")) ||
+            !File.Exists(Path.Combine(dest, "app", "resources", "app.asar")) ||
+            File.Exists(Path.Combine(dest, "AppxSignature.p7x")) ||
+            File.Exists(Path.Combine(dest, "AppxBlockMap.xml")) ||
+            Directory.Exists(Path.Combine(dest, "AppxMetadata")))
+            throw new Exception("Package layout copy filtering failed");
+        if ((File.GetAttributes(Path.Combine(dest, "app", "resources", "app.asar")) & FileAttributes.ReadOnly) != 0)
+            throw new Exception("Copied package file kept ReadOnly attribute");
+        if (File.ReadAllText(Path.Combine(dest, "AppxManifest.xml")) != manifest)
+            throw new Exception("Independent directory must keep the original manifest");
+    }
+
+    private static void TestDirectoryLaunch()
+    {
+        using var test = new TemporaryInstall();
+        string manifest = Path.Combine(test.Root, "AppxManifest.xml");
+        File.WriteAllText(manifest, """
+            <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+              <Identity Name="OpenAI.Codex" ProcessorArchitecture="x64" Version="26.1212.4238.1"
+                        Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" />
+            </Package>
+            """);
+        File.WriteAllText(Path.Combine(test.Record.AppDir, "resources", "webview.asar"), "fixture");
+        var retained = PackageLocator.FindUnregisteredLayout([], test.Root)
+            ?? throw new Exception("Retained directory missing from discovery");
+        if (!retained.IsUnregisteredLayout || retained.IsAppx || retained.CurrentUserRegistered ||
+            retained.Version != "26.1212.4238.1" ||
+            PackageLocator.FindUnregisteredLayout([retained], test.Root) != null)
+            throw new Exception("Unregistered layout mistaken for an AppX registration or duplicated");
+        PackageLocator.Evaluate(retained, null, true);
+        if (retained.SelectableForInject) throw new Exception("Invalid retained files passed verification");
+
+        var store = new CodexInstallation {
+            Source = "AppxCurrentUser", CurrentUserRegistered = true,
+            InstallLocation = @"C:\Program Files\WindowsApps\OpenAI.Codex_test",
+            ExePath = @"C:\Program Files\WindowsApps\OpenAI.Codex_test\app\ChatGPT.exe"
+        };
+        retained.State = InstallState.Injected;
+        if (AppActivator.PickForRelaunch([store, retained], store.ExePath) != retained ||
+            AppActivator.PickForRelaunch([store, retained], null) != retained)
+            throw new Exception("Relaunch selected the unaffected Store app");
+        retained.State = InstallState.Ready;
+        if (AppActivator.PickForRelaunch([retained, store], retained.ExePath) != store ||
+            AppActivator.PickForRelaunch([retained], retained.ExePath) != retained)
+            throw new Exception("Restore must prefer the registered app when available");
+        File.WriteAllText(manifest, File.ReadAllText(manifest).Replace("CN=50BDFD77", "CN=wrong"));
+        try { WritablePackage.ReadLayoutVersion(test.Root); throw new Exception("Wrong publisher accepted"); }
+        catch (InvalidDataException) { }
+    }
+
+    private static void TestDesktopLaunch()
+    {
+        using var test = new TemporaryInstall();
+        string desktop = Directory.CreateDirectory(Path.Combine(test.Root, "我的桌面")).FullName;
+        string programs = Directory.CreateDirectory(Path.Combine(test.Root, "Start Menu")).FullName;
+        string desktopLink = Path.Combine(desktop, "Codex.lnk");
+        string startLink = Path.Combine(programs, "Codex.lnk");
+        string exe = Path.Combine(Directory.CreateDirectory(Path.Combine(test.Root, "测试 App")).FullName, "ChatGPT.exe");
+        File.Copy(test.Record.ExePath, exe);
+        const string command = @"Software\Classes\codex\shell\open\command";
+        const string appPath = @"Software\Microsoft\Windows\CurrentVersion\App Paths\Codex.exe";
+        const string old = @"""%LOCALAPPDATA%\OldApp.exe"" ""%1""";
+        string testKey = @"Software\CodexPlugIn-Test-" + Guid.NewGuid().ToString("N");
+        using var root = Registry.CurrentUser.CreateSubKey(testKey);
+        try
+        {
+            var shell = new DesktopLaunch(root, exe, desktop, programs);
+            using (var key = root.CreateSubKey(command)) key.SetValue("", old, RegistryValueKind.ExpandString);
+            File.WriteAllText(desktopLink, "original");
+            var backup = shell.Capture();
+            shell.Apply(backup);
+            string json = System.Text.Json.JsonSerializer.Serialize(backup);
+            var saved = System.Text.Json.JsonSerializer.Deserialize<LaunchSnapshot>(json)!;
+            File.Delete(startLink);
+            shell.Apply(saved);
+            using (var open = root.OpenSubKey(command))
+            using (var app = root.OpenSubKey(appPath))
+            using (var handler = root.OpenSubKey(@"Software\Classes\CodexPlugIn.CodexUrl\shell\open\command"))
+            {
+                string expected = $"\"{exe}\" --single-argument \"%1\"";
+                if ((string?)open?.GetValue("") != expected || (string?)handler?.GetValue("") != expected ||
+                    (string?)app?.GetValue("") != exe || (string?)app?.GetValue("Path") != Path.GetDirectoryName(exe))
+                    throw new Exception("Shell discovery paths or URI arguments incorrect");
+            }
+            if (!File.ReadAllBytes(startLink).SequenceEqual(File.ReadAllBytes(desktopLink)) ||
+                File.ReadAllBytes(startLink).AsSpan().IndexOf(Encoding.Unicode.GetBytes("CodexPlugIn.Codex")) < 0)
+                throw new Exception("Start shortcut has no separate app ID");
+            shell.Undo(saved, _ => { });
+            shell.Undo(saved, _ => { });
+            using (var open = root.OpenSubKey(command))
+            using (var app = root.OpenSubKey(appPath))
+            using (var handler = root.OpenSubKey(@"Software\Classes\CodexPlugIn.CodexUrl"))
+            {
+                if (open?.GetValueKind("") != RegistryValueKind.ExpandString ||
+                    (string?)open.GetValue("", null, RegistryValueOptions.DoNotExpandEnvironmentNames) != old ||
+                    app != null || handler != null || File.Exists(startLink) || File.ReadAllText(desktopLink) != "original")
+                    throw new Exception("Restore did not preserve the original values and shortcuts");
+            }
+            shell.Apply(saved);
+            File.WriteAllText(startLink, "custom");
+            using (var open = root.CreateSubKey(command)) open.SetValue("", "custom");
+            shell.Undo(saved, _ => { });
+            using var custom = root.OpenSubKey(command);
+            if ((string?)custom?.GetValue("") != "custom" || File.ReadAllText(startLink) != "custom")
+                throw new Exception("External changes lost on restore");
+        }
+        finally { Registry.CurrentUser.DeleteSubKeyTree(testKey, false); }
+    }
+
+    private static void TestConsoleLauncher()
+    {
+        if (ConsoleLauncher.QuoteArg("--inject") != "--inject")
+            throw new Exception("simple argument should not be quoted");
+        if (ConsoleLauncher.QuoteArg(@"C:\Program Files\Codex PlugIn\app.exe") != "\"C:\\Program Files\\Codex PlugIn\\app.exe\"")
+            throw new Exception("path with spaces was not quoted");
+        if (ConsoleLauncher.QuoteArg("a\"b") != "\"a\\\"b\"")
+            throw new Exception("embedded quote escaping failed");
+        if (ConsoleLauncher.QuoteArg("a&b") != "\"a&b\"")
+            throw new Exception("shell metacharacter argument was not quoted");
+        string argLine = ConsoleLauncher.BuildArgLine(new[] { @"C:\My App\CodexPlugIn.exe", "--inject", "--id", "OpenAI.Codex_1.0.0.0_x64__abc" });
+        if (argLine != "\"C:\\My App\\CodexPlugIn.exe\" --inject --id OpenAI.Codex_1.0.0.0_x64__abc")
+            throw new Exception("argument line mismatch: " + argLine);
+        string batch = ConsoleLauncher.BuildBatchScript("CodexPlugIn - Inject & bad");
+        if (!batch.Contains("\"%CODEXPLUGIN_EXE%\" %CODEXPLUGIN_ARGS%") ||
+            batch.Contains("& bad") || !batch.Contains("pause") || !batch.Contains("exit /b %RC%") ||
+            !batch.Contains("chcp 65001"))
+            throw new Exception("batch script content mismatch");
     }
 
     private static void TestConfigRecovery()
@@ -276,6 +468,7 @@ public static class SelfTest
     private sealed class TemporaryInstall : IDisposable
     {
         readonly string root = Directory.CreateTempSubdirectory("cp-recovery-").FullName;
+        public string Root => root;
         public InstalledPatchRecord Record { get; }
         public TemporaryInstall()
         {
@@ -368,7 +561,8 @@ public static class SelfTest
         var installs = PackageLocator.Locate(state, overrideDirectories);
         foreach (var inst in installs)
         {
-            if (inst.Protected && inst.SelectableForInject) throw new InvalidOperationException("Protected installation selectable");
+            if (inst.SelectableForInject && (!inst.IsKnownBuild || inst.State != InstallState.Ready))
+                throw new InvalidOperationException("Unverified installation selectable");
             output($"{inst.DisplayName} {inst.Compatibility} {inst.Reason}");
         }
         return $"checked {installs.Count} installation(s), {installs.Count(i => i.IsKnownBuild)} verified builds";

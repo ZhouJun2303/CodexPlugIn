@@ -204,7 +204,7 @@ public partial class MainWindow : Window
             });
             panel.Children.Add(new TextBlock
             {
-                Text = $"{(inst.Protected ? "MSIX" : "目录安装")} · {inst.AboutVersion} · {inst.Compatibility}",
+                Text = $"{(inst.Protected ? "MSIX（商店保护）" : inst.IsAppx ? "MSIX（可写注册）" : "目录安装")} · {inst.AboutVersion} · {inst.Compatibility}",
                 TextWrapping = TextWrapping.Wrap, Foreground = (Brush)FindResource("TextSecondary"), FontSize = 12,
             });
             if (!string.IsNullOrEmpty(inst.Reason))
@@ -220,11 +220,82 @@ public partial class MainWindow : Window
                     TextWrapping = TextWrapping.Wrap,
                 });
             }
+            if (inst.IsUnregisteredLayout && inst.State is InstallState.Ready or InstallState.Injected)
+            {
+                var reveal = new Button
+                {
+                    Content = "定位独立目录中的 ChatGPT.exe",
+                    Style = (Style)FindResource("LinkButton"),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                };
+                reveal.Click += (_, _) =>
+                {
+                    try
+                    {
+                        System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{inst.ExePath}\"");
+                    }
+                    catch (Exception ex) { AppendLog("无法打开目录：" + ex.Message); }
+                };
+                var actions = new WrapPanel();
+                actions.Children.Add(reveal);
+                if (inst.State == InstallState.Injected)
+                {
+                    var repair = new Button { Content = "修复启动入口", Style = (Style)FindResource("LinkButton") };
+                    repair.Click += RepairLaunch_Click;
+                    actions.Children.Add(repair);
+                    if (_state?.Launch != null && DesktopLaunch.NeedsChoice(DesktopLaunch.ProtocolTarget()))
+                    {
+                        var choose = new Button { Content = "设置 CODEX 默认应用", Style = (Style)FindResource("LinkButton") };
+                        choose.Click += async (_, _) =>
+                        {
+                            if (_busy) return;
+                            await ChooseProtocolAsync();
+                            await RefreshAsync();
+                        };
+                        actions.Children.Add(choose);
+                        panel.Children.Add(new TextBlock {
+                            Text = DesktopLaunch.ChoiceHint, TextWrapping = TextWrapping.Wrap,
+                            Foreground = (Brush)FindResource("TextSecondary"), FontSize = 12,
+                        });
+                    }
+                }
+                panel.Children.Add(actions);
+            }
             Grid.SetColumn(panel, 1);
             grid.Children.Add(panel);
             card.Child = grid;
             InstallPanel.Children.Add(card);
         }
+    }
+
+    private async Task ChooseProtocolAsync()
+    {
+        SetBusy(true, "请选择「Codex」…");
+        var owner = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        AppendLog(await DesktopLaunch.ChooseProtocolAsync(owner));
+    }
+
+    private async void RepairLaunch_Click(object sender, RoutedEventArgs e)
+    {
+        if (_busy) return;
+        SetBusy(true, "正在修复启动入口…");
+        try
+        {
+            string text = await Task.Run(DesktopLaunch.Repair);
+            AppendLog(text);
+            if (DesktopLaunch.NeedsChoice(DesktopLaunch.ProtocolTarget()))
+            {
+                MessageBox.Show(this, "启动入口已修复。点击「确定」后，" + DesktopLaunch.ChoiceHint,
+                    ToolInfo.Name, MessageBoxButton.OK, MessageBoxImage.Information);
+                await ChooseProtocolAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog("修复启动入口失败：" + ex.Message);
+            MessageBox.Show(this, ex.Message, ToolInfo.Name, MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally { await RefreshAsync(); }
     }
 
     private Brush StateBrush(InstallState state) => state switch
@@ -243,7 +314,7 @@ public partial class MainWindow : Window
         {
             $"Codex：{(running ? "正在运行" : "未运行")}",
             $"已注入 {injected} 个 / 可注入 {ready} 个" + (other > 0 ? $" / 其它 {other} 个" : ""),
-            $"旧版全局策略 AutoDownload = {(policy.HasValue ? policy.Value.ToString() : "未设置")}（不能保证阻止更新）",
+            $"商店 AutoDownload = {(policy.HasValue ? policy.Value.ToString() : "未设置")}",
         };
         if (overlay) parts.Add("检测到运行期配置，退出应用后可恢复");
         if (_state?.Installs.Any(r => r.Mode == "copy") == true)
@@ -257,7 +328,7 @@ public partial class MainWindow : Window
         bool anyChecked = _checks.Values.Any(c => c.IsChecked == true);
         InjectButton.IsEnabled = !_busy && anyChecked;
         bool canRestore = !_busy && (
-            (_state != null && (_state.Installs.Count > 0 || _state.Policy != null)) ||
+            (_state != null && (_state.Installs.Count > 0 || _state.Policy != null || _state.Launch != null)) ||
             _installs.Any(i => i.State == InstallState.Injected || i.State == InstallState.Modified) ||
             ConfigRecovery.HasOverlayMarker());
         RestoreButton.IsEnabled = canRestore;
@@ -345,9 +416,39 @@ public partial class MainWindow : Window
 
             SetBusy(true, inject ? "正在注入…" : "正在恢复…");
             AppendLog(inject ? "开始一键注入…" : "开始一键恢复…");
-            OperationResult res = await Task.Run(() => inject
-                ? Injector.Inject(new InjectOptions { TargetIds = selectedIds, ForceCompat = forceCompat })
-                : Injector.Restore());
+            OperationResult res;
+            if (inject)
+            {
+                if (!Elevation.IsElevated())
+                {
+                    SetBusy(false, "");
+                    MessageBox.Show(this, "注入操作需要管理员权限，请以管理员身份重新启动 CodexPlugIn。",
+                        ToolInfo.Name, MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                // The parent owns the dialog and explains the choice after the console closes.
+                var cliArgs = new List<string> { "--inject", "--no-launch-prompt" };
+                if (selectedIds != null)
+                {
+                    foreach (var id in selectedIds)
+                    {
+                        cliArgs.Add("--id");
+                        cliArgs.Add(id);
+                    }
+                }
+                if (forceCompat) cliArgs.Add("--force-compat");
+                BusyText.Text = "请在 cmd 窗口中查看进度，完成后按任意键返回…";
+                AppendLog("已弹出 cmd 窗口执行注入。");
+                int exitCode = await ConsoleLauncher.RunVisibleAsync(cliArgs, "CodexPlugIn - Inject");
+                AppendLog($"cmd 注入结束（退出代码 {exitCode}）。");
+                res = exitCode == 0
+                    ? OperationResult.Success("注入成功。详细日志已显示在 cmd 窗口中；重新启动 Codex 后生效。")
+                    : OperationResult.Failure($"注入失败（退出代码 {exitCode}）。请查看 cmd 窗口中的日志，或打开 {ModifierLog.LogFile} 查看记录。");
+            }
+            else
+            {
+                res = await Task.Run(() => Injector.Restore());
+            }
 
             if (res.Ok && AutoRestartCheck.IsChecked == true)
             {
@@ -359,7 +460,24 @@ public partial class MainWindow : Window
 
             SetBusy(false, "");
             await RefreshAsync();
+            bool needsChoice = false;
+            if (inject && res.Ok && _state?.Launch != null &&
+                preInstalls.Any(i => selectedIds?.Contains(i.Id) == true && (i.Protected || i.IsUnregisteredLayout)) &&
+                _installs.FirstOrDefault(i =>
+                    i.IsUnregisteredLayout && i.State == InstallState.Injected) is { } directory)
+            {
+                needsChoice = DesktopLaunch.NeedsChoice(DesktopLaunch.ProtocolTarget());
+                res = OperationResult.Success("已注入独立目录。从桌面或 Windows 搜索「Codex」启动。\n" + directory.ExePath +
+                    (needsChoice ? "\n\n点击「确定」后，" + DesktopLaunch.ChoiceHint : "\n\ncodex:// 已指向该目录。"));
+            }
+            if (!inject && res.Ok && preState?.Launch != null)
+                res.Message += "\n请让外部工具重新检测。如 Windows 询问 CODEX 协议的打开方式，请选择原应用。";
             MessageBox.Show(this, res.Message, ToolInfo.Name, MessageBoxButton.OK, res.Ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            if (needsChoice)
+            {
+                await ChooseProtocolAsync();
+                await RefreshAsync();
+            }
         }
         catch (Exception ex)
         {
