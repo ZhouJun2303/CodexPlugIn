@@ -15,6 +15,7 @@ const RT = path.join(ROOT, 'inject');
 const { parseToml, parseTomlSafe } = require(path.join(RT, 'toml'));
 const { analyzeConfig } = require(path.join(RT, 'provider-parse'));
 const overlay = require(path.join(RT, 'config-overlay'));
+const { sha256Hex } = require(path.join(RT, 'util'));
 const ccswitch = require(path.join(RT, 'ccswitch'));
 const { ProviderStore } = require(path.join(RT, 'provider-store'));
 const router = require(path.join(RT, 'router'));
@@ -188,6 +189,27 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(parsed.model_providers.codex_plugin.requires_openai_auth, true);
     assert.strictEqual(parsed.model_providers.codex_plugin.experimental_bearer_token, undefined);
     assert.strictEqual(parsed.model_providers.custom.base_url, 'https://x');
+  });
+
+  await test('overlay: verify the gateway independently of project, MCP and notify edits', () => {
+    const original = '# settings\nmodel_provider = "demo" # active\nnotify = ["old"]\n[profiles.work]\nmodel_provider = "other"\n';
+    const opts = { port: 49552, token: 'test', localToken: 'temp', mode: 'local_token' };
+    const applied = overlay.applyOverlay(original, opts);
+    const hash = sha256Hex(applied);
+    const edit = text => text.replace('old', 'new').replace('[profiles.work]',
+      '[projects.test]\ntrust_level = "trusted"\n[mcp_servers.test]\ncommand = "test"\n[profiles.work]');
+    assert.strictEqual(overlay.recoverOverlay(edit(applied), original, hash), edit(original));
+    const extra = '[projects.second]\ntrust_level = "trusted"\n';
+    assert.strictEqual(overlay.recoverOverlay(applied + extra, original, hash), original + extra);
+    for (const bad of [
+      applied.replace('49552', '9999'), applied.replace('temp', 'new'), applied.replace(overlay.START_MARK, ''),
+      applied.replace(overlay.END_MARK, ''), applied + overlay.START_MARK, applied + 'extra = true\n',
+      applied.replace('model_provider = "codex_plugin"', 'model_provider = "different"'),
+      'model_provider = "other"\n' + applied, applied + '[model_providers.codex_plugin.http_headers]\nfoo = "bad"',
+      applied + '[unterminated',
+    ]) assert.throws(() => overlay.recoverOverlay(bad, original, hash), /已保留/);
+    const empty = overlay.applyOverlay('', opts);
+    assert.strictEqual(overlay.recoverOverlay(empty + extra, '', sha256Hex(empty)), extra);
   });
 
   await test('overlay: parseCcSwitchProvider variants', () => {
@@ -428,7 +450,7 @@ experimental_bearer_token = "sk-second"
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  await test('router: last switched provider becomes default for new conversations', () => {
+  await test('router: switching an existing chat, resetting it and changing the new-chat default are independent', () => {
     const dir = tmpDir('router-default');
     const store = new ProviderStore({ dataDir: dir });
     const orig = { id: '__original__', name: 'orig', kind: 'api_key', baseUrl: 'https://orig', key: 'k0' };
@@ -440,16 +462,17 @@ experimental_bearer_token = "sk-second"
     const t2 = '11111111-2222-3333-4444-555555555555';
     const t3 = '99999999-2222-3333-4444-555555555555';
 
-    // Mimics plugin.js bindThread: switching a conversation also makes it the new-conversation default.
     store.bindThread(t1, a.id);
+    assert.strictEqual(store.defaultProviderId, orig.id);
     store.setDefaultProvider(a.id);
     assert.strictEqual(router.resolveRoute(store, { session_id: t2 }).providerId, a.id);
 
     store.bindThread(t2, b.id);
+    assert.strictEqual(store.defaultProviderId, a.id);
     store.setDefaultProvider(b.id);
     assert.strictEqual(router.resolveRoute(store, { session_id: t1 }).providerId, a.id, 'bound conversation keeps its own provider');
     assert.strictEqual(router.resolveRoute(store, { session_id: t2 }).providerId, b.id);
-    assert.strictEqual(router.resolveRoute(store, { session_id: t3 }).providerId, b.id, 'new conversation follows last switched provider');
+    assert.strictEqual(router.resolveRoute(store, { session_id: t3 }).providerId, b.id, 'new conversation uses explicit default');
 
     // Runtime config.toml candidates can also be selected as the default.
     store.bindThread(t2, 'cfg:extra');
@@ -457,12 +480,14 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(router.resolveRoute(store, { session_id: t3 }).providerId, b.id, 'first request pins binding');
     assert.strictEqual(router.resolveRoute(store, { session_id: t1 }).providerId, a.id);
 
-    // Reset a binding -> falls back to the current default (last used).
+    // Reset takes a snapshot of today's default, including across a restart.
     store.bindThread(t1, '');
+    store.setDefaultProvider(a.id);
     assert.strictEqual(router.resolveRoute(store, { session_id: t1 }).providerId, 'cfg:extra');
 
     const reloaded = new ProviderStore({ dataDir: dir });
-    assert.strictEqual(reloaded.defaultProviderId, 'cfg:extra');
+    assert.strictEqual(reloaded.defaultProviderId, a.id);
+    assert.strictEqual(reloaded.getBinding(t1), 'cfg:extra');
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -476,7 +501,6 @@ experimental_bearer_token = "sk-second"
     assert.ok(ui.includes('新对话默认') && ui.includes('已与原配置合并'), 'default and merge labels');
     assert.ok(css.includes(':where(#cp-layer) button') && css.includes('color: var(--cp-primary-fg)'), 'button reset must not override primary text color');
     assert.ok(plugin.includes('当前对话正在生成中，请等待对话停止后再切换供应商'), 'backend running guard');
-    assert.ok(plugin.includes('s.setDefaultProvider(providerId)'), 'switching also updates new-conversation default');
     // HUD click opens the compact provider switcher only; full panel is reachable from it and from the sidebar entry.
     assert.ok(ui.includes('id: \'cp-quick\'') && css.includes('#cp-quick'), 'quick switch popover must exist');
     assert.ok(ui.includes('toggleQuick()') && ui.includes('open-panel') && ui.includes('详细面板'), 'HUD click -> quick popover -> detailed panel jump');
@@ -499,7 +523,7 @@ experimental_bearer_token = "sk-second"
     }
     const window = { addEventListener() {}, innerWidth: 1000, innerHeight: 800 };
     const document = Object.assign(element(), { createElement: element, documentElement: element() });
-    const location = {};
+    const location = { pathname: '/local/new' };
     require('vm').runInNewContext(fs.readFileSync(path.join(RT, 'ui.js'), 'utf8'), {
       window, document, setInterval() {}, location, console,
     });
@@ -515,6 +539,7 @@ experimental_bearer_token = "sk-second"
       assert.ok(!quick.innerHTML.includes(' disabled'));
       click(quick, { 'data-cp-quick-provider': 'cc:local' });
     }
+    assert.strictEqual(window.__codexPluginDrain().pending, false);
     window.__codexPluginApply(state);
     selectLocal();
     assert.ok(modal.innerHTML.includes('设置新对话默认供应商'));
@@ -529,6 +554,29 @@ experimental_bearer_token = "sk-second"
     selectLocal();
     click(modal, { 'data-cp-confirm': 'ok' });
     assert.deepStrictEqual(drain(), [{ type: 'bindThread', threadId, providerId: 'cc:local' }]);
+
+    const panel = nodes['cp-panel'];
+    click(quick, { 'data-cp-action': 'open-panel' });
+    assert.match(panel.innerHTML, /cc-toggle" aria-expanded="false"/);
+    assert.doesNotMatch(panel.innerHTML, /cp-check-list|刷新列表/);
+    assert.strictEqual(window.__codexPluginDrain().ccOpen, false);
+    click(panel, { 'data-cp-action': 'cc-toggle' });
+    assert.strictEqual(window.__codexPluginDrain().ccOpen, true);
+    const opened = { ...state, threadId, ccRevision: 1, speed: { running: true, sampled: true, rate: 10 } };
+    window.__codexPluginApply({ ...opened, ccSwitch: { available: true, items: [
+      { id: 'a', name: 'Importable', selectable: true, importable: true },
+    ] } });
+    assert.match(panel.innerHTML, /Importable/);
+    assert.strictEqual(window.__codexPluginDrain().ccRevision, 1);
+    const stats = element();
+    panel.querySelector = q => q === '#cp-stats' ? stats : null;
+    const rendered = panel.innerHTML;
+    window.__codexPluginApply({ ...opened, speed: { ...opened.speed, rate: 22 } });
+    assert.strictEqual(panel.innerHTML, rendered, 'speed changes must not recreate the import list');
+    assert.match(stats.innerHTML, /22\.0/);
+    click(panel, { 'data-cp-action': 'cc-toggle' });
+    assert.doesNotMatch(panel.innerHTML, /Importable/);
+    assert.strictEqual(window.__codexPluginDrain().ccOpen, false);
   });
 
   await test('gateway: concurrent conversations stream independently to different providers', async () => {
@@ -661,7 +709,7 @@ experimental_bearer_token = "sk-second"
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  await test('ui: per-window current speed, historical prefixed IDs, collapsed sidebar and ambiguous selection', () => {
+  await test('ui: total sidebar speed, per-window HUD speed, drafts and ambiguous selection', () => {
     function renderer() {
       const nodes = {};
       const state = { rows: [], composer: [], existing: false };
@@ -685,7 +733,10 @@ experimental_bearer_token = "sk-second"
       const plugins = element();
       const document = Object.assign(element(), {
         createElement: element, documentElement: element(), createTextNode() {}, createTreeWalker: () => ({ nextNode: () => null }),
-        querySelector(q) { return q.includes('data-local-conversation-user-anchor') && state.existing ? {} : null; },
+        querySelector(q) {
+          if (q.includes('data-composer-placement="home"') && state.home) return element();
+          return q.includes('data-local-conversation-user-anchor') && state.existing ? {} : null;
+        },
         querySelectorAll(q) {
           if (q.includes('a[href')) return [plugins];
           if (q.includes('data-above-composer')) return state.composer;
@@ -720,7 +771,7 @@ experimental_bearer_token = "sk-second"
         'data-app-action-sidebar-thread-active': 'true',
       })];
       assert.strictEqual(render(left).threadId, a);
-      assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '32.6 tok/s');
+      assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
       const hud = left.nodes['cp-hud'];
       assert.match(hud.innerHTML, /32\.6.*总平均 28\.4.*Local.*1,826.*其他 1 个生成中/);
     }
@@ -731,16 +782,23 @@ experimental_bearer_token = "sk-second"
     assert.doesNotMatch(left.nodes['cp-quick'].innerHTML, /选择新对话供应商/);
     right.location.pathname = '/local/' + b;
     assert.strictEqual(render(right).threadId, b);
-    assert.strictEqual(right.nodes['cp-entry-badge'].textContent, '17.5 tok/s');
-    assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '32.6 tok/s');
+    assert.strictEqual(right.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
+    assert.match(right.nodes['cp-hud'].innerHTML, /17\.5/);
+    left.state.home = true;
+    left.state.composer = [Object.assign(left.element(), { 'data-above-composer-conversation-id': 'draft' })];
+    assert.strictEqual(render(left).threadId, '');
+    assert.strictEqual(render(left).pending, false);
+    assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
+    left.state.home = false;
     left.state.rows = [];
     left.state.composer = [Object.assign(left.element(), { 'data-above-composer-conversation-id': b })];
     assert.strictEqual(render(left).threadId, b);
     assert.strictEqual(left.nodes['cp-quick'].hidden, true);
-    assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '17.5 tok/s');
+    assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
     left.location.pathname = '/local/' + a;
     assert.strictEqual(render(left).pending, true);
     assert.match(left.nodes['cp-hud'].innerHTML, /正在识别对话/);
+    assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
     left.location.pathname = '/';
     left.state.composer = [];
     left.state.existing = true;
@@ -756,6 +814,17 @@ experimental_bearer_token = "sk-second"
     left.state.rows = [];
     assert.strictEqual(render(left).pending, false);
     assert.strictEqual(render(left).threadId, '');
+    activeThreads[1].sampled = false;
+    render(left);
+    assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '32.6 tok/s');
+    activeThreads.shift();
+    render(left);
+    assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '… tok/s');
+    activeThreads.length = 0;
+    render(left);
+    assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '— tok/s');
+    left.window.__codexPluginApply({ prefs: { entrySpeedVisible: false } });
+    assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '');
   });
 
   await test('speed: retained history and oversized rollout lines do not hide later samples', () => {
@@ -883,6 +952,119 @@ experimental_bearer_token = "sk-second"
       await new Promise(resolve => setImmediate(resolve));
       assert.ok(fs.readFileSync(config).equals(bytes));
       assert.deepStrictEqual(fs.readdirSync(home), ['config.toml']);
+    } finally {
+      app.emit('will-quit');
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  await test('runtime: preserve settings, pin legacy chats and load CC Switch only on demand', async () => {
+    const home = tmpDir('watch');
+    const config = path.join(home, 'config.toml');
+    const original = '# user\nmodel_provider = "openai" # saved\nnotify = ["old"]\n' +
+      '[model_providers.demo]\nbase_url = "https://example.test"\nexperimental_bearer_token = "demo"\n';
+    const old = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const visible = 'aaaaaaaa-bbbb-cccc-dddd-111111111111';
+    const fresh = 'aaaaaaaa-bbbb-cccc-dddd-222222222222';
+    const archive = 'aaaaaaaa-bbbb-cccc-dddd-333333333333';
+    const app = new (require('events').EventEmitter)();
+    app.whenReady = async () => {};
+    const realRequire = require('module').createRequire(path.join(RT, 'plugin.js'));
+    let hooks, notify, debounce, route, previews = 0;
+    const proc = Object.assign(new (require('events').EventEmitter)(), { env: {}, pid: process.pid, versions: {} });
+    const context = {
+      __dirname: RT, module: { exports: {} }, process: proc, clearTimeout() {},
+      setTimeout(fn) { debounce = fn; return {}; },
+      require(name) {
+        if (name === 'electron') return { app };
+        if (name === 'fs') return { ...fs, watch(dir, cb) {
+          notify = cb;
+          return { on() { return this; }, close() {} };
+        } };
+        if (name === './gateway') return { createGateway(opts) {
+          route = opts.resolveRoute;
+          return { start: async () => ({ ok: true, port: 49552 }), stop() {}, activeThreads: () => [] };
+        } };
+        if (name === './util') return { ...realRequire(name), DATA_DIR: home, codexHome: () => home, log() {} };
+        if (name === './ui-inject') return { installUiHooks(options) {
+          hooks = options;
+          return { install() {}, stop() {} };
+        } };
+        if (name === './ccswitch') return { ...ccswitch, preview() {
+          previews++;
+          return { available: true, items: [{ name: 'test' }] };
+        } };
+        return realRequire(name);
+      },
+    };
+    const tick = (threadId, actions = [], cc = {}) => {
+      const entry = { threadId };
+      hooks.onDrain({ actions, ...cc }, entry);
+      return hooks.buildState(entry);
+    };
+    const changed = text => {
+      fs.writeFileSync(config, text);
+      notify('change', 'config.toml');
+      debounce();
+      return tick('').status;
+    };
+    try {
+      require('vm').runInNewContext(fs.readFileSync(path.join(RT, 'plugin.js'), 'utf8'), context);
+      const plugin = context.module.exports;
+      const data = plugin.profileDataDir(home);
+      for (const [folder, id] of [['sessions/2025/01/03', old], ['archived_sessions', archive]]) {
+        fs.mkdirSync(path.join(home, folder), { recursive: true });
+        fs.writeFileSync(path.join(home, folder, 'rollout-test-' + id + '.jsonl'), '');
+      }
+      const prior = overlay.applyOverlay(original, { port: 1234, token: 'old', mode: 'openai_auth' });
+      fs.mkdirSync(data, { recursive: true });
+      const backup = path.join(data, 'original-config.toml');
+      const snapshot = path.join(data, 'overlay-state.json');
+      fs.writeFileSync(backup, original);
+      fs.writeFileSync(snapshot, JSON.stringify({
+        existed: true, originalHash: sha256Hex(original), appliedHash: sha256Hex(prior),
+      }));
+      fs.writeFileSync(config, prior.replace('["old"]', '["start"]'));
+      plugin.start();
+      await new Promise(resolve => setImmediate(resolve));
+      const status = tick('').status;
+      assert.ok(status.overlayOk, status.overlayError);
+      const initial = fs.readFileSync(config, 'utf8');
+      assert.match(initial, /:49552\//);
+      const edited = initial.replace('["start"]', '["new"]');
+      assert.strictEqual(changed(edited).overlayError, '');
+      assert.strictEqual(fs.readFileSync(backup, 'utf8'), original.replace('old', 'new'));
+      assert.strictEqual(JSON.parse(fs.readFileSync(snapshot)).appliedHash, sha256Hex(edited));
+      const conflict = edited.replace(':49552/', ':7777/');
+      assert.strictEqual(changed(conflict).overlayOk, false);
+      assert.strictEqual(fs.readFileSync(config, 'utf8'), conflict);
+      assert.strictEqual(JSON.parse(fs.readFileSync(snapshot)).appliedHash, sha256Hex(edited));
+      assert.strictEqual(changed(edited).overlayError, '');
+
+      tick(visible);
+      tick('', [{ type: 'setDefaultProvider', providerId: 'cfg:demo' }]);
+      for (const id of [old, visible, archive]) {
+        assert.strictEqual(tick(id).bindingProviderId, '__original__');
+        assert.strictEqual(route({ session_id: id }).providerId, '__original__');
+      }
+      assert.strictEqual(route({ session_id: fresh }).providerId, 'cfg:demo');
+      assert.strictEqual(tick(fresh, [{ type: 'bindThread', threadId: fresh, providerId: '__original__' }]).defaultProviderId, 'cfg:demo');
+      assert.strictEqual(route({ session_id: fresh }).providerId, '__original__');
+      assert.strictEqual(previews, 0);
+      const first = tick('', [], { ccOpen: true });
+      assert.strictEqual(first.ccSwitch.items[0].name, 'test');
+      assert.strictEqual(tick('', [], { ccOpen: true, ccRevision: first.ccRevision }).ccSwitch, undefined);
+      assert.strictEqual(tick('').ccSwitch, undefined);
+      assert.strictEqual(previews, 1);
+      assert.strictEqual(changed(edited.replace('["new"]', '["updated"]')).overlayOk, true);
+      assert.strictEqual(tick('', [], { ccOpen: true, ccRevision: first.ccRevision }).ccSwitch, undefined);
+      assert.strictEqual(previews, 1, 'unrelated config edits must not query CC Switch');
+      tick('', [{ type: 'ccSwitchPreview' }], { ccOpen: true });
+      assert.strictEqual(previews, 2);
+
+      fs.writeFileSync(config, edited.replace('["new"]', '["final"]'));
+      app.emit('will-quit');
+      assert.strictEqual(fs.readFileSync(config, 'utf8'), original.replace('old', 'final'));
     } finally {
       app.emit('will-quit');
       fs.rmSync(home, { recursive: true, force: true });

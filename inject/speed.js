@@ -140,31 +140,34 @@ class SpeedMeter {
     return out;
   }
 
+  // Index filenames only. Default changes also need IDs of unopened chats.
+  indexThreads(now = Date.now()) {
+    const visit = (dir, depth) => {
+      let entries;
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      for (const e of entries) {
+        if (depth < 3 && e.isDirectory() && /^\d{2,4}$/.test(e.name)) {
+          visit(path.join(dir, e.name), depth + 1);
+        } else if (depth === 3 && e.isFile()) {
+          const m = /^rollout-.*-([0-9a-f-]{36})\.jsonl$/i.exec(e.name);
+          if (m) this.index.set(m[1].toLowerCase(), path.join(dir, e.name));
+        }
+      }
+    };
+    this.index.clear();
+    visit(path.join(this.codexHome, 'archived_sessions'), 3);
+    visit(path.join(this.codexHome, 'sessions'), 0);
+    this.lastIndex = now;
+    return this.index.keys();
+  }
+
   // Rollouts stay in the creation date folder when an old thread is resumed.
-  // Index names on demand, and read only requested/active historical files.
   watch(id, now = Date.now()) {
     if (!id || this.watched.has(id)) return;
     for (const [file, session] of this.sessions) {
       if (session.id === id) { this.watched.set(id, file); return; }
     }
-    if (now - this.lastIndex >= 30000) {
-      this.lastIndex = now;
-      const root = path.join(this.codexHome, 'sessions');
-      const visit = (dir, depth) => {
-        let entries;
-        try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-        for (const e of entries) {
-          if (depth < 3 && e.isDirectory() && /^\d{2,4}$/.test(e.name)) {
-            visit(path.join(dir, e.name), depth + 1);
-          } else if (depth === 3 && e.isFile()) {
-            const m = /^rollout-.*-([0-9a-f-]{36})\.jsonl$/i.exec(e.name);
-            if (m) this.index.set(m[1].toLowerCase(), path.join(dir, e.name));
-          }
-        }
-      };
-      this.index.clear();
-      visit(root, 0);
-    }
+    if (now - this.lastIndex >= 30000) this.indexThreads(now);
     const file = this.index.get(id);
     if (!file) return;
     this._readFile(file, now);

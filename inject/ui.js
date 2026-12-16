@@ -9,6 +9,7 @@
   var ui = {
     panelOpen: false,
     quickOpen: false,
+    ccOpen: false,
     editing: null, // provider id | 'new' | null
     draft: { name: '', baseUrl: '', apiKey: '' },
     importChecked: Object.create(null),
@@ -205,13 +206,21 @@
     if (!entryBadge) return;
     var st = state;
     var text = '';
+    var title = '';
     if (st && (!st.prefs || st.prefs.entrySpeedVisible !== false)) {
-      var sp = st.speed;
-      entryBadge.title = sp && sp.avg > 0 ? '总平均 ' + fmtRate(sp.avg) + ' tok/s' : '';
-      if (st.threadId) text = currentRate(sp) + ' tok/s';
-      else if (st.pending) text = '识别中';
-      else if (st.activeThreads && st.activeThreads.length) text = st.activeThreads.length + ' 个生成中';
+      var tasks = st.activeThreads || [];
+      var total = 0, sampled = 0;
+      for (var i = 0; i < tasks.length; i++) {
+        var task = tasks[i];
+        if (task.sampled === false || !Number.isFinite(task.rate) || task.rate < 0) continue;
+        total += task.rate;
+        sampled++;
+      }
+      text = (sampled ? fmtRate(total) : tasks.length ? '…' : '—') + ' tok/s';
+      title = tasks.length ? tasks.length + ' 个任务的合计输出速度' : '当前没有运行中的任务';
+      if (sampled < tasks.length) title += '，其中 ' + (tasks.length - sampled) + ' 个等待首批数据';
     }
+    if (entryBadge.title !== title) entryBadge.title = title;
     if (entryBadge.textContent !== text) entryBadge.textContent = text;
   }
 
@@ -234,16 +243,27 @@
       var route = String(location.pathname || '') + String(location.hash || '');
       var match = /(?:^|[/#])local\/([^/?#]+)/i.exec(route);
       var current = match && normalizeThreadId(decodeURIComponent(match[1]));
-      if (match && !current) return pending;
+      var draftRoute = /(?:^|[/#])(?:local\/)?(?:new|home|draft)\/?(?:[?#]|$)/i.test(route);
+      if (match && !current && !draftRoute) return pending;
+      if (document.querySelector('[data-thread-opening-pending]')) return pending;
+      // A visible home editor can have a temporary composer ID while the
+      // sidebar still selects the last thread. Never bind that thread.
+      var homeComposer = document.querySelector('[data-codex-composer-root][data-composer-placement="home"]');
+      var draft = draftRoute || (homeComposer && (!homeComposer.getClientRects || homeComposer.getClientRects().length));
       var unresolved = false;
       var elements = document.querySelectorAll('[data-above-composer-conversation-id]');
       for (var el of elements) {
         if (el.getClientRects && !el.getClientRects().length) continue;
         var composerKey = el.getAttribute('data-above-composer-conversation-id');
         var id = normalizeThreadId(composerKey);
-        if (composerKey && !id) unresolved = true;
+        if (/^(?:local:)?(?:new|draft)$/i.test(composerKey)) draft = true;
+        else if (composerKey && !id) unresolved = true;
         if (id && current && id !== current) return pending;
         if (id) current = id;
+      }
+      if (draft && !current) {
+        if (document.querySelector('[data-local-conversation-user-anchor], [data-thread-user-message-navigation-content]')) return pending;
+        return { id: '', title: '' };
       }
       var active = new Map(), selected = new Map();
       var rows = document.querySelectorAll('[data-app-action-sidebar-thread-id]');
@@ -270,7 +290,7 @@
         var entry = candidates.entries().next().value;
         return { id: entry[0], title: entry[1] };
       }
-      if (document.querySelector('[data-local-conversation-item-target-ids], [data-local-conversation-user-anchor], [data-thread-user-message-navigation-content], [data-thread-title-trigger], [data-thread-opening-pending]')) return pending;
+      if (document.querySelector('[data-local-conversation-item-target-ids], [data-local-conversation-user-anchor], [data-thread-user-message-navigation-content], [data-thread-title-trigger]')) return pending;
     } catch (_) { return pending; }
     return { id: '', title: '' };
   }
@@ -386,12 +406,13 @@
   }
   function ccSwitchHtml(st) {
     var cc = st.ccSwitch;
-    var html = '<div class="cp-section-head"><div class="cp-section-title">从 CC Switch 导入</div>' +
-      (cc && cc.available ? '<button class="cp-link" data-cp-action="cc-preview">' + icon('refresh', 15) + '刷新列表</button>' : '') + '</div>';
+    var html = '<div class="cp-section-head"><button class="cp-disclosure" data-cp-action="cc-toggle" aria-expanded="' +
+      ui.ccOpen + '">' + icon('chevron', 15) + '从 CC Switch 导入</button>';
+    if (!ui.ccOpen) return html + '</div>';
+    if (cc && cc.available) html += '<button class="cp-link" data-cp-action="cc-preview">' + icon('refresh', 15) + '刷新列表</button>';
+    html += '</div>';
     if (!cc) {
-      html += '<div class="cp-card"><div class="cp-sub">读取 ~/.cc-switch/cc-switch.db 中 Codex 的 API Key 供应商（只读，不修改 CC Switch）。</div>' +
-        '<div class="cp-actions"><button class="cp-btn primary" data-cp-action="cc-preview">读取 CC Switch 供应商</button></div></div>';
-      return html;
+      return html + '<div class="cp-sub" role="status">正在读取 CC Switch 供应商…</div>';
     }
     if (!cc.available) {
       html += '<div class="cp-card"><div class="cp-sub cp-error">' + esc(cc.error || '无法读取 CC Switch 数据库') + '</div>' +
@@ -456,15 +477,18 @@
       '<span class="state">输出 ' + fmtInt(sp ? sp.output : 0) + '</span></div>';
     h += '<div class="cp-between" style="margin-top:6px;"><span class="cp-sub cp-muted">总平均速度（本次会话）</span><span class="cp-sub" style="font-weight:600;font-variant-numeric:tabular-nums;">' + (sp && sp.avg > 0 ? fmtRate(sp.avg) + ' tok/s' : '—') + '</span></div>';
     h += '<div class="cp-hint">当前 = 60 秒滚动速度；总平均 = 本次会话累计输出 / 累计耗时（含工具等待）。</div>';
-    h += '<div class="cp-sub" style="margin-top:8px;">当前供应商：<b>' + esc(effName || '—') + '</b>' + (st.bindingProviderId ? ' <span class="cp-muted">（已绑定）</span>' : ' <span class="cp-muted">（跟随新对话默认）</span>') + '</div>';
+    h += '<div class="cp-sub" style="margin-top:8px;">当前供应商：<b>' + esc(effName || '—') + '</b>' + (st.bindingProviderId ? ' <span class="cp-muted">（已绑定）</span>' : '') + '</div>';
     h += '<div class="cp-sub cp-muted" style="margin-top:2px;">新对话默认：' + esc(providerNameOf(st, st.defaultProviderId || '__original__') || '—') + '</div>';
     return h + '</div></div>';
   }
 
-  function panelHtml(st) {
-    if (st.pending) return '<div class="cp-hint">正在识别当前对话，暂时无法切换供应商。</div>' + activeThreadsHtml(st);
-    var h = st.threadId ? conversationHtml(st) : '';
-    h += activeThreadsHtml(st);
+  function statsHtml(st) {
+    return (st.threadId ? conversationHtml(st) : '') + activeThreadsHtml(st);
+  }
+
+  function panelHtml(st, stats) {
+    var h = '<div id="cp-stats">' + stats + '</div>';
+    if (st.pending) return h + '<div class="cp-hint">正在识别当前对话，暂时无法切换供应商。</div>';
     h += '<div class="cp-section"><div class="cp-section-head"><div class="cp-section-title">' +
       (st.threadId ? '供应商' : '新对话供应商') + '</div>';
     if (!ui.editing) {
@@ -474,7 +498,7 @@
     if (st.status && st.status.storeError) {
       h += '<div class="cp-card"><div class="cp-sub cp-error">数据初始化失败：' + esc(st.status.storeError) + '</div><div class="cp-hint">供应商切换与导入暂不可用，请重启 Codex或查看日志。</div></div>';
     }
-    if (!st.threadId) h += '<div class="cp-section-note">新对话从第一条消息开始使用默认供应商。</div>';
+    if (!st.threadId) h += '<div class="cp-section-note">发送前可更改默认供应商，首条消息发送后绑定。</div>';
     if (st.speed && st.speed.running) {
       h += '<div class="cp-hint" style="margin:0 0 8px;">当前对话正在生成中，停止后才能切换供应商。</div>';
     }
@@ -483,7 +507,7 @@
     }
     var providers = st.providers || [];
     for (var i = 0; i < providers.length; i++) h += providerCardHtml(st, providers[i]);
-    if (st.threadId) h += '<div class="cp-hint">切换后，新对话也会使用所选供应商。已单独绑定的其他对话不受影响。</div>';
+    if (st.threadId) h += '<div class="cp-hint">切换只影响当前对话。新对话默认供应商可单独设置。</div>';
     h += '</div>';
 
     // CC Switch import
@@ -492,7 +516,7 @@
     // Preferences
     h += '<div class="cp-section"><div class="cp-section-title">显示</div><div class="cp-card">' +
       '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-hud"' + (st.prefs && st.prefs.hudVisible ? ' checked' : '') + '> 显示悬浮速度条</label></div>' +
-      '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-entry"' + (!st.prefs || st.prefs.entrySpeedVisible !== false ? ' checked' : '') + '> 侧栏入口显示速度</label></div>' +
+      '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-entry"' + (!st.prefs || st.prefs.entrySpeedVisible !== false ? ' checked' : '') + '> 侧栏显示运行中任务的总速度</label></div>' +
       '</div></div>';
 
     // Status footer
@@ -516,21 +540,25 @@
       def: state.defaultProviderId,
       providers: state.providers,
       prefs: state.prefs,
-      cc: state.ccSwitch,
+      cc: ui.ccOpen && state.ccSwitch && state.ccRevision,
       status: state.status && {
         g: state.status.gatewayOk, ge: state.status.gatewayError, oe: state.status.overlayError,
         se: state.status.storeError, ready: state.status.ready, av: state.status.appVersion,
       },
       editing: ui.editing,
-      draft: ui.editing ? ui.draft : null,
-      checked: ui.importChecked,
-      active: state.activeThreads,
-      speed: state.speed,
       running: !!(state.speed && state.speed.running),
-      title: ui.threadTitle,
     });
-    if (!force && sig === ui.lastSig) return;
+    var stats = statsHtml(state);
+    if (!force && sig === ui.lastSig) {
+      if (stats !== ui.lastStats) {
+        var targetStats = panel.querySelector('#cp-stats');
+        if (targetStats) targetStats.innerHTML = stats;
+        ui.lastStats = stats;
+      }
+      return;
+    }
     ui.lastSig = sig;
+    ui.lastStats = stats;
 
     var body = panel.querySelector('.cp-body');
     var scrollTop = body ? body.scrollTop : 0;
@@ -548,7 +576,7 @@
     panel.innerHTML =
       '<div class="cp-header"><span class="cp-title">Codex 插件</span>' +
       '<button class="cp-close" data-cp-action="close-panel" title="关闭" aria-label="关闭面板">' + icon('close', 18) + '</button></div>' +
-      '<div class="cp-body">' + panelHtml(state) + '</div>';
+      '<div class="cp-body">' + panelHtml(state, stats) + '</div>';
     var newBody = panel.querySelector('.cp-body');
     if (newBody) newBody.scrollTop = scrollTop;
     if (focusField) {
@@ -569,6 +597,8 @@
       toggleQuick(false);
       ui.lastSig = '';
       renderPanel(true);
+    } else {
+      ui.ccOpen = false;
     }
   }
   window.addEventListener('keydown', function (ev) {
@@ -756,6 +786,13 @@
       if (ui.editing === id) { ui.editing = null; renderPanel(true); }
       return;
     }
+    if (action === 'cc-toggle') {
+      ui.ccOpen = !ui.ccOpen;
+      renderPanel(true);
+      var toggle = panel.querySelector('[data-cp-action="cc-toggle"]');
+      if (toggle) toggle.focus({ preventScroll: true });
+      return;
+    }
     if (action === 'cc-preview') { send({ type: 'ccSwitchPreview' }); return; }
     if (action === 'cc-import') {
       var importableIds = selectedCcIds(st);
@@ -812,12 +849,12 @@
       ? '将当前对话 <b>' + esc(shortId(c.threadId)) + '</b> 恢复为默认供应商：'
       : '将当前对话 <b>' + esc(shortId(c.threadId)) + '</b> 切换到以下供应商：';
     var warnText = c.isReset
-      ? '确认后，该对话后续请求将使用默认供应商的 URL 与 API Key，已发出的请求不受影响。'
-      : '确认后，该对话后续请求将使用以上 URL 与 API Key；新对话也会默认使用这个供应商（即上次切换的 URL + Key）。已发出的请求不受影响。';
+      ? '此对话将绑定到当前默认供应商。以后更改默认值不会影响它。'
+      : '仅切换此对话后续请求使用的供应商。其他对话和新对话默认值保持不变。';
     if (!c.threadId) {
       title = '设置新对话默认供应商';
       desc = '新对话将从第一条消息开始使用以下供应商';
-      warnText = '未单独绑定供应商的对话也会跟随新的默认设置。已绑定的对话和已发出的请求不受影响。';
+      warnText = '此设置适用于尚未发送首条消息的新对话。已有对话保留当前供应商。';
     }
     modal.innerHTML = '<div class="cp-modal-card" role="dialog" aria-modal="true">' +
       '<div class="cp-modal-title">' + title + '</div>' +
@@ -980,7 +1017,9 @@
       });
     }
     ui.threadTitle = info.title;
-    return { threadId: info.id, pending: !!info.pending, actions: actions };
+    return { threadId: info.id, pending: !!info.pending, actions: actions,
+      ccOpen: ui.panelOpen && ui.ccOpen && !info.pending,
+      ccRevision: state && state.ccSwitch ? state.ccRevision : null };
   };
 
   window.__codexPluginApply = function (next) {
@@ -989,6 +1028,8 @@
       closeConfirm();
       toggleQuick(false);
     }
+    if (!ui.ccOpen) next.ccSwitch = null;
+    else if (!next.ccSwitch && state && next.ccRevision === state.ccRevision) next.ccSwitch = state.ccSwitch;
     state = next;
     try {
       mountLayer();

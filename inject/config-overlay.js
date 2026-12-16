@@ -1,6 +1,7 @@
 'use strict';
 
-const { isPlainObject } = require('./util');
+const { isPlainObject, sha256Hex } = require('./util');
+const { parseTomlSafe } = require('./toml');
 const { stringMap, normalizeWireApi, resolveProviderKey, analyzeConfig } = require('./provider-parse');
 
 const PROVIDER_ID = 'codex_plugin';
@@ -45,7 +46,7 @@ function removeManagedSectionRaw(text) {
 
 function hasManagedSection(text) {
   return typeof text === 'string' && (
-    text.includes(SECTION_HEADER) || text.includes(START_MARK) || /^\s*model_provider\s*=\s*["']codex_plugin["']/m.test(text)
+    text.includes(SECTION_HEADER) || text.includes(START_MARK) || text.includes(END_MARK) || /^\s*model_provider\s*=\s*["']codex_plugin["']/m.test(text)
   );
 }
 
@@ -78,8 +79,6 @@ function applyOverlay(text, opts) {
   const token = opts.token;
   const localToken = opts.localToken;
   const mode = opts.mode;
-  let next = removeManagedSectionRaw(text);
-  next = setTopLevelKey(next, 'model_provider', tomlString(PROVIDER_ID));
   const block = [
     START_MARK,
     SECTION_HEADER,
@@ -95,10 +94,59 @@ function applyOverlay(text, opts) {
     block.push(`experimental_bearer_token = ${tomlString(localToken)}`);
   }
   block.push(END_MARK);
-  let result = next.replace(/\n+$/, '');
-  if (result.length > 0) result += '\n\n';
-  result += block.join('\n') + '\n';
-  return result;
+  return composeOverlay(text, block.join('\n'));
+}
+
+function composeOverlay(text, block) {
+  const next = setTopLevelKey(removeManagedSectionRaw(text), 'model_provider', tomlString(PROVIDER_ID));
+  return next.replace(/\n+$/, '') + '\n\n' + block + '\n';
+}
+
+// The saved hash covers the old user settings AND the gateway block. Rebuild
+// that exact file to authenticate the block without persisting another token.
+function recoverOverlay(text, original, appliedHash) {
+  if (hasManagedSection(original)) throw new Error('原始配置备份仍含接管内容');
+  if (sha256Hex(text) === appliedHash) return original;
+  const conflict = () => { throw new Error('供应商或接管段已被外部修改，已保留配置'); };
+  const lines = splitLines(text);
+  const start = lines.indexOf(START_MARK), end = lines.indexOf(END_MARK);
+  if (start < 0 || end <= start || lines[start + 1] !== SECTION_HEADER ||
+      start !== lines.lastIndexOf(START_MARK) || end !== lines.lastIndexOf(END_MARK)) conflict();
+  const block = lines.slice(start, end + 1).join('\n');
+  if (sha256Hex(composeOverlay(original, block)) !== appliedHash) conflict();
+
+  // After the end comment a bare key would still belong to our TOML table.
+  const tail = lines.slice(end + 1);
+  const first = tail.find(line => line.trim() && !line.trimStart().startsWith('#'));
+  if (first && !first.trimStart().startsWith('[')) conflict();
+  const parsed = parseTomlSafe(text);
+  if (!parsed.ok || parsed.value.model_provider !== PROVIDER_ID ||
+      !parsed.value.model_providers?.[PROVIDER_ID]) conflict();
+  const providerLine = source => {
+    const matches = [];
+    for (let i = 0; i < source.length && !/^\s*\[/.test(source[i]); i++) {
+      if (/^\s*(?:model_provider|"model_provider"|'model_provider')\s*=/.test(source[i])) matches.push(i);
+    }
+    if (matches.length > 1) conflict();
+    return matches[0];
+  };
+  const before = splitLines(original);
+  const oldKey = providerLine(before), key = providerLine(lines);
+  if (lines[key] !== 'model_provider = "codex_plugin"') conflict();
+  const prefix = lines.slice(0, start);
+  if (prefix.at(-1) === '') prefix.pop(); // separator added by composeOverlay
+  if (oldKey === undefined) prefix.splice(key, 1);
+  else prefix[key] = before[oldKey];
+  if (!original && prefix[0] === '') prefix.shift(); // empty preamble before the inserted key
+  const eol = text.includes('\r\n') || original.includes('\r\n') ? '\r\n' : '\n';
+  let base = prefix.concat(tail).join(eol);
+  if (tail.every(line => !line) && prefix.length) {
+    base = prefix.join(eol) + (original.match(/(?:\r?\n)+$/)?.[0] || (original ? '' : eol));
+  }
+  const clean = parseTomlSafe(base), saved = parseTomlSafe(original);
+  if (!clean.ok || !saved.ok || hasManagedSection(base) || clean.value.model_providers?.[PROVIDER_ID] ||
+      clean.value.model_provider !== saved.value.model_provider) conflict();
+  return base;
 }
 
 // Export for cc-switch import: reads one provider's settings_config.
@@ -108,7 +156,6 @@ function parseCcSwitchProvider(settingsConfig, envMap) {
   if (!isPlainObject(parsedJson)) return { importable: false, reason: '配置格式不支持' };
   const configText = typeof parsedJson.config === 'string' ? parsedJson.config : '';
   const auth = isPlainObject(parsedJson.auth) ? parsedJson.auth : {};
-  const { parseTomlSafe } = require('./toml');
   const parsed = configText.trim() ? parseTomlSafe(configText) : { ok: true, value: {} };
   if (!parsed.ok) return { importable: false, reason: 'config.toml 无法解析' };
   const config = isPlainObject(parsed.value) ? parsed.value : {};
@@ -151,6 +198,7 @@ module.exports = {
   hasManagedSection,
   setTopLevelKey,
   applyOverlay,
+  recoverOverlay,
   analyzeConfig,
   parseCcSwitchProvider,
 };

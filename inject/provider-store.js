@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const util = require('./util');
 
 const ORIGINAL_ID = '__original__';
+const THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function validateProviderInput(input, options) {
   const requireKey = !options || options.requireKey !== false;
@@ -147,8 +148,9 @@ class ProviderStore {
     this.defaultProviderId = defaultProviderId;
   }
 
-  saveBindings() {
-    util.writeJsonAtomic(this.bindingsFile, { version: 1, threads: this.bindings });
+  saveBindings(threads = this.bindings) {
+    util.writeJsonAtomic(this.bindingsFile, { version: 1, threads });
+    this.bindings = threads;
   }
 
   saveSettings() {
@@ -228,8 +230,17 @@ class ProviderStore {
     this.saveBindings();
   }
 
-  setDefaultProvider(id) {
+  setDefaultProvider(id, existingThreads = []) {
     if (id !== ORIGINAL_ID && !this.getProvider(id)) throw new Error('供应商不存在');
+    if (id === this.defaultProviderId) return;
+    // Pin legacy chats in a single write before publishing the new default.
+    let next;
+    for (const thread of existingThreads) {
+      if (!THREAD_ID.test(thread) || this.getBinding(thread)) continue;
+      if (!next) next = { ...this.bindings };
+      next[thread] = this.defaultProviderId;
+    }
+    if (next) this.saveBindings(next);
     this.saveProviders(this.providers, id);
   }
 
@@ -240,16 +251,10 @@ class ProviderStore {
 
   bindThread(threadId, providerId) {
     const thread = String(threadId || '').trim().toLowerCase();
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(thread)) throw new Error('当前对话 ID 无效');
-    if (!providerId) {
-      delete this.bindings[thread];
-      this.saveBindings();
-      return;
-    }
+    if (!THREAD_ID.test(thread)) throw new Error('当前对话 ID 无效');
+    if (!providerId) providerId = this.defaultProviderId;
     if (!this.getProvider(providerId)) throw new Error('供应商不存在');
-    const next = { ...this.bindings, [thread]: providerId };
-    util.writeJsonAtomic(this.bindingsFile, { version: 1, threads: next });
-    this.bindings = next;
+    if (this.getBinding(thread) !== providerId) this.saveBindings({ ...this.bindings, [thread]: providerId });
   }
 
   setPrefs(patch) {

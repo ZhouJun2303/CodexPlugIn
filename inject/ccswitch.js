@@ -92,9 +92,11 @@ function previewRows(store, rows) {
 }
 
 function publicPreview(result) {
+  const original = result.items.find(item => item.matchesOriginal);
   return {
     available: result.available,
     error: result.error,
+    originalName: original && original.name,
     items: result.items.map((it) => ({
       id: it.id,
       persistentId: it.persistentId,
@@ -117,8 +119,7 @@ function publicPreview(result) {
 function providerView(store, ccPreview, threadId) {
   const original = store.getProvider(ORIGINAL_ID);
   const copies = store.providers.filter((p) => p.id.startsWith('cc:') && sameProvider(original, p));
-  const match = ccPreview && ccPreview.items.find((item) => item.matchesOriginal);
-  const alias = match || copies[0];
+  const alias = ccPreview?.originalName || copies[0]?.name;
   const hidden = new Set(copies.map((p) => p.id));
   const displayId = (id) => hidden.has(id) ? ORIGINAL_ID : id;
   const defaultProviderId = displayId(store.defaultProviderId);
@@ -126,7 +127,7 @@ function providerView(store, ccPreview, threadId) {
   for (const p of providers) {
     p.isDefault = p.id === defaultProviderId;
     if (p.isOriginal && alias) {
-      p.name = alias.name;
+      p.name = alias;
       p.mergedCcSwitch = true;
     }
   }
