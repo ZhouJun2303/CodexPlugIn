@@ -1,0 +1,359 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using CodexPlugIn.Core;
+
+namespace CodexPlugIn;
+
+public partial class MainWindow : Window
+{
+    private bool _busy;
+    private bool _loaded;
+    private List<CodexInstallation> _installs = new();
+    private PatchState? _state;
+    private UpdateNotice? _bannerNotice;
+    private readonly Dictionary<string, CheckBox> _checks = new();
+    private readonly List<string> _logLines = new();
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        SupportText.Text = "支持的 Codex 版本：" + PatchManifest.SupportedVersionsText + "（仅此版本，其它版本会被拒绝并说明原因）";
+        ModifierLog.Message += OnLogMessage;
+        Loaded += OnLoaded;
+        Closed += (_, _) => ModifierLog.Message -= OnLogMessage;
+        InjectButton.IsEnabled = false;
+        RestoreButton.IsEnabled = false;
+    }
+
+    private void OnLogMessage(string line)
+    {
+        Dispatcher.BeginInvoke(new Action(() => AppendLog(line)));
+    }
+
+    private void AppendLog(string line)
+    {
+        _logLines.Add(line);
+        if (_logLines.Count > 600) _logLines.RemoveRange(0, _logLines.Count - 600);
+        LogBox.Text = string.Join(Environment.NewLine, _logLines);
+        LogBox.ScrollToEnd();
+    }
+
+    private async void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        _loaded = true;
+        HeaderVersionText.Text = "v" + ToolInfo.Version;
+        AppendLog($"{ToolInfo.Name} {ToolInfo.Version} 已启动（管理员权限）。");
+        AppendLog("支持版本：" + PatchManifest.SupportedVersionsText);
+        await RefreshAsync();
+        _ = AutoCheckUpdateAsync();
+    }
+
+    private async Task AutoCheckUpdateAsync()
+    {
+        try
+        {
+            var source = UpdateSource.FromEnvironment();
+            var result = await Task.Run(() => UpdateService.CheckForUpdateAsync(source, auto: true));
+            if (!result.Ok || result.Notice == null) return;
+            _bannerNotice = result.Notice;
+            UpdateBannerText.Text = $"发现新版本 CodexPlugIn {result.Notice.AppVersion}";
+            UpdateBanner.Visibility = Visibility.Visible;
+            AppendLog($"发现新版本 CodexPlugIn {result.Notice.AppVersion}。");
+        }
+        catch { /* 自动检查失败不打扰用户 */ }
+    }
+
+    private void OpenUpdateWindow()
+    {
+        var win = new UpdateWindow { Owner = this };
+        win.ShowDialog();
+        if (_bannerNotice != null)
+        {
+            var state = UpdateState.Load();
+            if (string.Equals(state.SkippedVersion, _bannerNotice.AppVersion, StringComparison.OrdinalIgnoreCase))
+                UpdateBanner.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void CheckUpdateButton_Click(object sender, RoutedEventArgs e)
+    {
+        OpenUpdateWindow();
+    }
+
+    private void UpdateBannerButton_Click(object sender, RoutedEventArgs e)
+    {
+        OpenUpdateWindow();
+    }
+
+    private void UpdateBannerDismiss_Click(object sender, RoutedEventArgs e)
+    {
+        UpdateBanner.Visibility = Visibility.Collapsed;
+    }
+
+    private async Task RefreshAsync()
+    {
+        if (!_loaded) return;
+        SetBusy(true, "正在检测…");
+        try
+        {
+            var result = await Task.Run(() =>
+            {
+                var state = PatchStateStore.Load();
+                var installs = PackageLocator.Locate(state);
+                bool running = CodexProcesses.IsAppRunning(installs.Select(i => i.ExePath));
+                int? policy = PolicyHelper.ReadCurrent();
+                bool overlay = ConfigRecovery.HasOverlayMarker();
+                return (state, installs, running, policy, overlay);
+            });
+            _state = result.state;
+            _installs = result.installs;
+            RenderInstalls();
+            UpdateStatus(result.running, result.policy, result.overlay);
+        }
+        catch (Exception ex)
+        {
+            ModifierLog.Error("检测失败：" + ex);
+            AppendLog("检测失败：" + ex.Message);
+        }
+        finally
+        {
+            SetBusy(false, "");
+            UpdateButtons();
+        }
+    }
+
+    private void RenderInstalls()
+    {
+        InstallPanel.Children.Clear();
+        _checks.Clear();
+        InstallCountText.Text = _installs.Count == 0 ? "" : $"（{_installs.Count} 个）";
+        if (_installs.Count == 0)
+        {
+            InstallPanel.Children.Add(new TextBlock
+            {
+                Text = "未检测到 Codex 桌面端安装（OpenAI.Codex）。已尝试 Get-AppxPackage、WindowsApps 目录与常见独立安装目录。",
+                Foreground = (Brush)FindResource("TextSecondary"),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(2, 4, 2, 4),
+            });
+            return;
+        }
+
+        foreach (var inst in _installs)
+        {
+            var card = new Border
+            {
+                Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F9FAFB")),
+                BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#E5E7EB")),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(10, 8, 10, 8),
+                Margin = new Thickness(0, 0, 0, 6),
+            };
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var check = new CheckBox
+            {
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 2, 10, 0),
+                Visibility = inst.SelectableForInject ? Visibility.Visible : Visibility.Collapsed,
+                IsChecked = inst.SelectableForInject,
+                Tag = inst.Id,
+            };
+            check.Checked += (_, _) => UpdateButtons();
+            check.Unchecked += (_, _) => UpdateButtons();
+            if (inst.SelectableForInject) _checks[inst.Id] = check;
+            Grid.SetColumn(check, 0);
+            grid.Children.Add(check);
+
+            var panel = new StackPanel();
+            var line1 = new StackPanel { Orientation = Orientation.Horizontal };
+            line1.Children.Add(new TextBlock
+            {
+                Text = "[" + inst.StateLabel + "]",
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StateBrush(inst.State),
+                Margin = new Thickness(0, 0, 8, 0),
+            });
+            line1.Children.Add(new TextBlock
+            {
+                Text = inst.DisplayName,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = (Brush)FindResource("TextPrimary"),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+            panel.Children.Add(line1);
+            panel.Children.Add(new TextBlock
+            {
+                Text = $"版本 {(string.IsNullOrEmpty(inst.Version) ? "未知" : inst.Version)} · 来源 {inst.Source} · 当前用户注册 {(inst.CurrentUserRegistered ? "是" : "否")}",
+                Foreground = (Brush)FindResource("TextSecondary"),
+                FontSize = 12,
+                Margin = new Thickness(0, 2, 0, 0),
+            });
+            panel.Children.Add(new TextBlock
+            {
+                Text = inst.InstallLocation,
+                Foreground = (Brush)FindResource("TextSecondary"),
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+            });
+            if (!string.IsNullOrEmpty(inst.Reason))
+            {
+                panel.Children.Add(new TextBlock
+                {
+                    Text = inst.Reason,
+                    Foreground = inst.State == InstallState.Ready || inst.State == InstallState.Injected
+                        ? (Brush)FindResource("TextSecondary")
+                        : (Brush)FindResource("DangerBrush"),
+                    FontSize = 12,
+                    Margin = new Thickness(0, 2, 0, 0),
+                    TextWrapping = TextWrapping.Wrap,
+                });
+            }
+            Grid.SetColumn(panel, 1);
+            grid.Children.Add(panel);
+            card.Child = grid;
+            InstallPanel.Children.Add(card);
+        }
+    }
+
+    private Brush StateBrush(InstallState state) => state switch
+    {
+        InstallState.Ready => (Brush)FindResource("AccentBrush"),
+        InstallState.Injected => (Brush)FindResource("OkBrush"),
+        _ => (Brush)FindResource("DangerBrush"),
+    };
+
+    private void UpdateStatus(bool running, int? policy, bool overlay)
+    {
+        int ready = _installs.Count(i => i.State == InstallState.Ready);
+        int injected = _installs.Count(i => i.State == InstallState.Injected);
+        int other = _installs.Count - ready - injected;
+        var parts = new List<string>
+        {
+            $"Codex：{(running ? "正在运行" : "未运行")}",
+            $"已注入 {injected} 个 / 可注入 {ready} 个" + (other > 0 ? $" / 其它 {other} 个" : ""),
+            $"更新屏蔽策略 AutoDownload：{(policy.HasValue ? policy.Value.ToString() : "未设置")}{(policy == 2 ? "（已屏蔽）" : "")}",
+        };
+        if (overlay) parts.Add("config.toml 存在残留接管（点一键恢复清理）");
+        StatusText.Text = string.Join(" · ", parts);
+    }
+
+    private void UpdateButtons()
+    {
+        if (InjectButton == null) return;
+        bool anyChecked = _checks.Values.Any(c => c.IsChecked == true);
+        InjectButton.IsEnabled = !_busy && anyChecked;
+        bool canRestore = !_busy && (
+            (_state != null && (_state.Installs.Count > 0 || _state.Policy != null)) ||
+            _installs.Any(i => i.State == InstallState.Injected || i.State == InstallState.Modified) ||
+            ConfigRecovery.HasOverlayMarker());
+        RestoreButton.IsEnabled = canRestore;
+        RefreshButton.IsEnabled = !_busy;
+    }
+
+    private void SetBusy(bool busy, string text)
+    {
+        _busy = busy;
+        BusyText.Text = text ?? "";
+        Mouse.OverrideCursor = busy ? Cursors.Wait : null;
+        if (busy)
+        {
+            InjectButton.IsEnabled = false;
+            RestoreButton.IsEnabled = false;
+            RefreshButton.IsEnabled = false;
+        }
+        else
+        {
+            UpdateButtons();
+        }
+    }
+
+    private void RefreshButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_busy) return;
+        _ = RefreshAsync();
+    }
+
+    private async void InjectButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_busy) return;
+        var selected = _checks.Where(kv => kv.Value.IsChecked == true).Select(kv => kv.Key).ToList();
+        if (selected.Count == 0)
+        {
+            MessageBox.Show(this, "没有勾选可注入的安装。", ToolInfo.Name, MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        await ExecuteOperationAsync(true, selected);
+    }
+
+    private async void RestoreButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_busy) return;
+        await ExecuteOperationAsync(false, null);
+    }
+
+    private async Task ExecuteOperationAsync(bool inject, List<string>? selectedIds)
+    {
+        try
+        {
+            var preState = PatchStateStore.Load();
+            var preInstalls = await Task.Run(() => PackageLocator.Locate(preState));
+            bool running = await Task.Run(() => CodexProcesses.IsAppRunning(preInstalls.Select(i => i.ExePath)));
+            string? runningExe = running ? await Task.Run(() => CodexProcesses.RunningMainExePath()) : null;
+
+            if (running)
+            {
+                var answer = MessageBox.Show(this,
+                    "Codex 正在运行，需要先关闭 Codex 才能继续。\n\n是否现在关闭 Codex？（操作完成后会自动重新启动）",
+                    ToolInfo.Name, MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (answer != MessageBoxResult.Yes) return;
+                SetBusy(true, "正在关闭 Codex…");
+                AppendLog("请求 Codex 优雅退出…");
+                int remaining = await Task.Run(() => CodexProcesses.CloseAllGracefully(10000));
+                if (remaining > 0)
+                {
+                    SetBusy(false, "");
+                    AppendLog($"无法让 Codex 正常退出（仍有 {remaining} 个进程）。");
+                    MessageBox.Show(this, "无法让 Codex 正常退出。请手动退出 Codex 后重试。", ToolInfo.Name, MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                AppendLog("Codex 已退出。");
+                await Task.Delay(500);
+            }
+
+            SetBusy(true, inject ? "正在注入…" : "正在恢复…");
+            AppendLog(inject ? "开始一键注入…" : "开始一键恢复…");
+            OperationResult res = await Task.Run(() => inject
+                ? Injector.Inject(new InjectOptions { TargetIds = selectedIds })
+                : Injector.Restore());
+
+            if (res.Ok && AutoRestartCheck.IsChecked == true)
+            {
+                var afterState = PatchStateStore.Load();
+                var afterInstalls = await Task.Run(() => PackageLocator.Locate(afterState));
+                var target = AppActivator.PickForRelaunch(afterInstalls, runningExe);
+                if (target != null)
+                {
+                    AppActivator.Launch(target, out string launchMessage);
+                    AppendLog("重启 Codex：" + launchMessage);
+                }
+            }
+
+            SetBusy(false, "");
+            await RefreshAsync();
+            MessageBox.Show(this, res.Message, ToolInfo.Name, MessageBoxButton.OK, res.Ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        }
+        catch (Exception ex)
+        {
+            ModifierLog.Error("操作异常：" + ex);
+            AppendLog("操作异常：" + ex.Message);
+            SetBusy(false, "");
+            MessageBox.Show(this, "操作异常：" + ex.Message, ToolInfo.Name, MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+}

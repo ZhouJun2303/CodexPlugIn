@@ -1,0 +1,120 @@
+<Window x:Class="CodexPlugIn.UpdateWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="检查更新" Icon="/Assets/app.ico" Width="500" SizeToContent="Height" MaxHeight="660"
+        ResizeMode="NoResize" WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Background="{StaticResource CardBrush}"
+        FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13">
+    <StackPanel Margin="22,18,22,20">
+        <!-- identity header -->
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Image Grid.Column="0" Source="/Assets/app.ico" Width="40" Height="40" Margin="0,0,12,0"
+                   RenderOptions.BitmapScalingMode="HighQuality" />
+            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                <TextBlock x:Name="VersionText" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" />
+                <TextBlock x:Name="HeaderMeta" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0"
+                           TextWrapping="Wrap" Text="检查 CodexPlugIn 的新版本，下载校验后自动替换并重启。" />
+            </StackPanel>
+            <Button Grid.Column="2" x:Name="CheckButton" Content="检查更新" Style="{StaticResource LinkButton}"
+                    VerticalAlignment="Center" Click="CheckButton_Click" />
+        </Grid>
+
+        <Border Height="1" Background="{StaticResource BorderBrushLight}" Margin="0,14,0,14" />
+
+        <!-- idle -->
+        <StackPanel x:Name="PanelIdle" Visibility="Collapsed">
+            <TextBlock Text="还没有检查更新。" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,12" />
+            <Button Content="检查更新" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Right" Click="CheckButton_Click" />
+        </StackPanel>
+
+        <!-- checking -->
+        <StackPanel x:Name="PanelChecking" Visibility="Collapsed">
+            <TextBlock Text="正在检查更新…" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,10" />
+            <ProgressBar IsIndeterminate="True" Height="4" BorderThickness="0" Foreground="{StaticResource AccentBrush}" Background="#E5E7EB" />
+        </StackPanel>
+
+        <!-- up to date -->
+        <StackPanel x:Name="PanelCurrent" Visibility="Collapsed">
+            <StackPanel Orientation="Horizontal">
+                <Ellipse Width="8" Height="8" Fill="{StaticResource OkBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                <TextBlock x:Name="CurrentText" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center" />
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+                <Button x:Name="CurrentReleaseButton" Content="打开发布页面" Style="{StaticResource LinkButton}" Click="OpenReleaseButton_Click" />
+            </StackPanel>
+        </StackPanel>
+
+        <!-- error -->
+        <StackPanel x:Name="PanelError" Visibility="Collapsed">
+            <TextBlock x:Name="ErrorMessageText" Foreground="{StaticResource DangerBrush}" TextWrapping="Wrap" />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+                <Button Content="重试" Style="{StaticResource PrimaryButton}" Click="CheckButton_Click" />
+            </StackPanel>
+        </StackPanel>
+
+        <!-- update available -->
+        <StackPanel x:Name="PanelAvailable" Visibility="Collapsed">
+            <StackPanel Orientation="Horizontal">
+                <Border Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="999" Padding="8,2" Margin="0,0,8,0">
+                    <TextBlock x:Name="VersionChip" Foreground="#1D4ED8" FontSize="12" FontWeight="SemiBold" />
+                </Border>
+                <TextBlock x:Name="AvailableTitle" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center" Foreground="{StaticResource TextPrimary}" />
+            </StackPanel>
+
+            <TextBlock x:Name="NotesLabel" Text="更新说明" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,12,0,4" />
+            <Border x:Name="NotesBox" Background="#F9FAFB" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="8" Padding="10,8">
+                <ScrollViewer MaxHeight="170" VerticalScrollBarVisibility="Auto">
+                    <TextBlock x:Name="NotesText" TextWrapping="Wrap" Foreground="#374151" FontSize="12.5" LineHeight="19" />
+                </ScrollViewer>
+            </Border>
+
+            <Border x:Name="FileRow" Background="#F9FAFB" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="0,10,0,0">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="更新包" FontSize="11.5" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <TextBlock Grid.Column="1" x:Name="FileNameText" FontFamily="Consolas, Microsoft YaHei UI" FontSize="12"
+                               Foreground="{StaticResource TextPrimary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="2" x:Name="FileSizeText" FontSize="11.5" Foreground="{StaticResource TextSecondary}"
+                               VerticalAlignment="Center" Margin="8,0,0,0" />
+                </Grid>
+            </Border>
+
+            <StackPanel x:Name="ProgressPanel" Margin="0,12,0,0" Visibility="Collapsed">
+                <Grid>
+                    <TextBlock x:Name="ProgressLabel" Text="正在下载…" Foreground="{StaticResource TextSecondary}" FontSize="12" />
+                    <TextBlock x:Name="ProgressPercent" HorizontalAlignment="Right" Foreground="{StaticResource TextPrimary}" FontSize="12" FontWeight="SemiBold" />
+                </Grid>
+                <ProgressBar x:Name="ProgressBar" Height="6" Margin="0,6,0,0" Minimum="0" Maximum="100"
+                             BorderThickness="0" Foreground="{StaticResource AccentBrush}" Background="#E5E7EB" />
+                <TextBlock x:Name="ProgressMeta" Foreground="{StaticResource TextSecondary}" FontSize="11.5" Margin="0,5,0,0" />
+            </StackPanel>
+
+            <TextBlock x:Name="AvailableStatusText" Margin="0,12,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
+
+            <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                <Button x:Name="OpenReleaseButton" Content="打开发布页面" Style="{StaticResource LinkButton}" Click="OpenReleaseButton_Click" />
+                <Button x:Name="CopyLinkButton" Content="复制下载链接" Style="{StaticResource LinkButton}" Click="CopyLinkButton_Click" />
+                <Button x:Name="NoInstallerReleaseButton" Content="打开发布页面" Style="{StaticResource PrimaryButton}" Visibility="Collapsed" Click="OpenReleaseButton_Click" />
+            </StackPanel>
+            <Grid Margin="0,10,0,0">
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+                    <Button x:Name="CancelButton" Content="取消下载" Style="{StaticResource SecondaryButton}" Visibility="Collapsed" Click="CancelButton_Click" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button x:Name="SkipButton" Content="跳过这个版本" Style="{StaticResource SecondaryButton}" Click="SkipButton_Click" />
+                    <Button x:Name="LaterButton" Content="稍后" Style="{StaticResource SecondaryButton}" Margin="8,0,0,0" Click="LaterButton_Click" />
+                    <Button x:Name="InstallButton" Content="下载并安装" Style="{StaticResource PrimaryButton}" Margin="8,0,0,0" Click="InstallButton_Click" />
+                </StackPanel>
+            </Grid>
+        </StackPanel>
+    </StackPanel>
+</Window>

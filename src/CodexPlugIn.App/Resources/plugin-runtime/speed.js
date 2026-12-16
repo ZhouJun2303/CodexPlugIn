@@ -1,0 +1,212 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { log } = require('./util');
+
+function readTokens(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const v = usage.output_tokens;
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+class TurnMeter {
+  constructor(threadId) {
+    this.threadId = threadId;
+    this.intervals = [];
+    this.started = 0;
+    this.previous = 0;
+    this.cumulative = null;
+    this.turnId = null;
+    this.running = false;
+    this.output = 0;
+    this.sampled = false;
+    this.lastEvent = 0;
+  }
+
+  accept(entry) {
+    if (!entry || entry.type !== 'event_msg' || !entry.payload || typeof entry.payload.type !== 'string') return;
+    const at = Date.parse(entry.timestamp);
+    if (!Number.isFinite(at)) return;
+    const p = entry.payload;
+    const id = typeof p.turn_id === 'string' ? p.turn_id : null;
+    switch (p.type) {
+      case 'task_started':
+      case 'turn_started':
+        if (this.running && id != null && this.turnId === id) break;
+        this.intervals = [];
+        this.started = at;
+        this.previous = at;
+        this.running = true;
+        this.sampled = false;
+        this.output = 0;
+        this.turnId = id;
+        break;
+      case 'task_complete':
+      case 'turn_complete':
+      case 'turn_aborted':
+      case 'task_aborted':
+      case 'turn_failed':
+        if (id == null || this.turnId == null || id === this.turnId) this.running = false;
+        break;
+      case 'token_count': {
+        const info = p.info;
+        if (!info || typeof info !== 'object') break;
+        const total = readTokens(info.total_token_usage);
+        const last = readTokens(info.last_token_usage);
+        let delta;
+        if (this.cumulative != null && total != null && total >= this.cumulative) delta = total - this.cumulative;
+        else if (last != null) delta = last;
+        if (total != null) this.cumulative = total;
+        if (!this.running || delta == null || !(delta > 0) || at < this.previous) break;
+        this.intervals.push({ from: this.previous, to: at, tokens: delta });
+        this.output += delta;
+        this.previous = at;
+        this.sampled = true;
+        break;
+      }
+      default:
+        break;
+    }
+    this.lastEvent = at;
+  }
+
+  rate(now) {
+    if (!this.running || !this.sampled) return 0;
+    const cutoff = now - 60000;
+    while (this.intervals.length && this.intervals[0].to <= cutoff) this.intervals.shift();
+    let tokens = 0;
+    for (const iv of this.intervals) {
+      const fraction = iv.from >= cutoff ? 1 : (iv.to - cutoff) / (iv.to - iv.from);
+      tokens += fraction * iv.tokens;
+    }
+    const span = Math.min(60, Math.max(1, (now - this.started) / 1000));
+    return tokens / span;
+  }
+}
+
+function pad2(v) { return String(v).padStart(2, '0'); }
+
+class SpeedMeter {
+  constructor(codexHome) {
+    this.codexHome = codexHome;
+    this.sessions = new Map();
+    this.timer = null;
+  }
+
+  _folders(now) {
+    const out = [];
+    for (const offset of [0, -86400000]) {
+      const d = new Date(now + offset);
+      out.push(path.join(this.codexHome, 'sessions', String(d.getFullYear()), pad2(d.getMonth() + 1), pad2(d.getDate())));
+    }
+    return out;
+  }
+
+  poll(now = Date.now()) {
+    const seen = new Set();
+    for (const folder of this._folders(now)) {
+      let names;
+      try { names = fs.readdirSync(folder); } catch (_) { continue; }
+      for (const name of names) {
+        if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) continue;
+        const full = path.join(folder, name);
+        seen.add(full);
+        try { this._readFile(full, now); } catch (e) { log('speed read error', name, e.message); }
+      }
+    }
+    for (const [full, session] of this.sessions) {
+      if (!seen.has(full) && now - session.lastSeen > 3600000) this.sessions.delete(full);
+    }
+  }
+
+  _readFile(full, now) {
+    let stat;
+    try { stat = fs.statSync(full); } catch (_) { return; }
+    let session = this.sessions.get(full);
+    if (!session) {
+      session = { offset: 0, id: '', meter: null, lastSeen: now };
+      this.sessions.set(full, session);
+    }
+    session.lastSeen = now;
+    if (stat.size < session.offset) {
+      session.offset = 0;
+      session.id = '';
+      session.meter = null;
+    }
+    if (stat.size === session.offset) return;
+    const fd = fs.openSync(full, 'r');
+    try {
+      let offset = session.offset;
+      while (offset < stat.size) {
+        const length = Math.min(stat.size - offset, 4 * 1024 * 1024);
+        const buf = Buffer.alloc(length);
+        const read = fs.readSync(fd, buf, 0, length, offset);
+        if (read <= 0) break;
+        const chunk = buf.subarray(0, read);
+        const lastNewline = chunk.lastIndexOf(0x0a);
+        if (lastNewline < 0) break; // wait for a complete line
+        const text = chunk.subarray(0, lastNewline + 1).toString('utf8');
+        offset += lastNewline + 1;
+        let start = 0;
+        for (;;) {
+          const pos = text.indexOf('\n', start);
+          if (pos < 0) break;
+          const line = text.slice(start, pos).replace(/\r$/, '');
+          start = pos + 1;
+          this._acceptLine(session, line);
+        }
+      }
+      session.offset = offset;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  _acceptLine(session, line) {
+    if (!line) return;
+    if (!session.meter) {
+      if (!line.includes('"session_meta"')) return;
+      try {
+        const entry = JSON.parse(line);
+        const id = entry && entry.payload && typeof entry.payload.id === 'string' ? entry.payload.id.toLowerCase() : '';
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) return;
+        session.id = id;
+        session.meter = new TurnMeter(id);
+      } catch (_) { /* ignore malformed line */ }
+      return;
+    }
+    if (!line.includes('"event_msg"')) return;
+    try { session.meter.accept(JSON.parse(line)); } catch (_) { /* ignore malformed line */ }
+  }
+
+  snapshot(now = Date.now()) {
+    const out = {};
+    for (const session of this.sessions.values()) {
+      if (!session.meter || !session.id) continue;
+      const m = session.meter;
+      const active = m.running && now - m.lastEvent <= 600000;
+      out[session.id] = {
+        rate: active ? m.rate(now) : 0,
+        running: active,
+        sampled: m.sampled,
+        output: m.output,
+        lastEvent: m.lastEvent,
+      };
+    }
+    return out;
+  }
+
+  start(intervalMs = 1000) {
+    if (this.timer) return;
+    this.poll();
+    this.timer = setInterval(() => { try { this.poll(); } catch (e) { log('speed poll error', e.message); } }, intervalMs);
+    if (this.timer.unref) this.timer.unref();
+  }
+
+  stop() {
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+  }
+}
+
+module.exports = { TurnMeter, SpeedMeter };

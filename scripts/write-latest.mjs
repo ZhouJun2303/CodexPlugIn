@@ -1,0 +1,105 @@
+// Builds the updater manifest (latest.json), SHA256SUMS.txt and release notes for a GitHub release.
+// Usage:
+//   node scripts/write-latest.mjs --version 1.0.1 --tag v1.0.1 --exe publish/CodexPlugIn.exe \
+//     --out publish/latest.json --sums publish/SHA256SUMS.txt --notes-out publish/release-notes.md \
+//     [--repo owner/name] [--notes "text"] [--root .]
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+
+function fail(message) {
+  console.error("write-latest: " + message);
+  process.exit(1);
+}
+
+const args = process.argv.slice(2);
+function option(name, fallback = "") {
+  const index = args.indexOf("--" + name);
+  return index >= 0 && index + 1 < args.length ? args[index + 1] : fallback;
+}
+
+const version = option("version");
+const tag = option("tag", "v" + version);
+const exePath = option("exe");
+const outPath = option("out");
+const sumsPath = option("sums");
+const notesOutPath = option("notes-out");
+const root = resolve(option("root", "."));
+const repo = option("repo", process.env.GITHUB_REPOSITORY || "ZhouJun2303/CodexPlugIn");
+const notesArg = option("notes");
+
+if (!/^\d+\.\d+\.\d+$/.test(version)) fail("--version must be x.y.z");
+if (tag !== "v" + version) fail(`--tag ${tag} must equal v${version}`);
+if (!exePath || !existsSync(exePath)) fail("--exe file not found: " + exePath);
+if (!outPath) fail("--out is required");
+if (!repo.includes("/")) fail("--repo must be owner/name");
+
+const exeBytes = readFileSync(exePath);
+const exeName = basename(exePath);
+if (!/^[A-Za-z0-9._-]+\.exe$/i.test(exeName)) fail("exe file name contains unsupported characters: " + exeName);
+const sha256 = createHash("sha256").update(exeBytes).digest("hex");
+
+let previous = { appVersion: "", appCode: 0 };
+const rootLatest = join(root, "latest.json");
+if (existsSync(rootLatest)) {
+  try { previous = JSON.parse(readFileSync(rootLatest, "utf8")); } catch { /* ignore broken template */ }
+}
+const prevCode = Number.isInteger(previous.appCode) ? previous.appCode : 0;
+const sameVersion = previous.appVersion === version;
+const appCode = sameVersion ? Math.max(1, prevCode) : prevCode + 1;
+
+function gitLogNotes() {
+  const ranges = [];
+  try {
+    const prevTag = execFileSync("git", ["describe", "--tags", "--abbrev=0", `${tag}^`], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    if (prevTag) ranges.push(`${prevTag}..${tag}`);
+  } catch { /* first release or shallow history */ }
+  ranges.push(tag);
+  let lines = [];
+  try {
+    const out = execFileSync("git", ["log", "--no-merges", "--pretty=format:%s", "-n", "30", ...ranges], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    lines = out ? out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) : [];
+  } catch { /* git unavailable */ }
+  if (lines.length === 0) return `· 版本 ${version}`;
+  return ["✨ 更新内容", ...lines.map((line) => (line.startsWith("· ") || line.startsWith("- ") ? line : "· " + line))].join("\n");
+}
+
+const notes = notesArg && notesArg.trim() ? notesArg.trim() : gitLogNotes();
+const releasesPage = `https://github.com/${repo}/releases/latest`;
+const downloadUrl = `https://github.com/${repo}/releases/download/${tag}/${exeName}`;
+
+const latest = {
+  appVersion: version,
+  appCode,
+  notes,
+  downloadUrl: releasesPage,
+  releaseUrl: releasesPage,
+  downloads: {
+    windows: {
+      url: downloadUrl,
+      sha256,
+      size: exeBytes.length,
+    },
+  },
+};
+
+function ensureParent(file) {
+  mkdirSync(dirname(resolve(file)), { recursive: true });
+}
+
+ensureParent(outPath);
+writeFileSync(outPath, JSON.stringify(latest, null, 2) + "\n", "utf8");
+console.log(`latest.json written: ${outPath} (version ${version}, appCode ${appCode}, ${exeBytes.length} bytes, sha256 ${sha256})`);
+
+if (sumsPath) {
+  ensureParent(sumsPath);
+  writeFileSync(sumsPath, `${sha256}  ${exeName}\n`, "utf8");
+  console.log(`SHA256SUMS written: ${sumsPath}`);
+}
+
+if (notesOutPath) {
+  ensureParent(notesOutPath);
+  writeFileSync(notesOutPath, `# CodexPlugIn ${version}\n\n${notes}\n\n**SHA-256** \`${sha256}\`\n`, "utf8");
+  console.log(`release notes written: ${notesOutPath}`);
+}

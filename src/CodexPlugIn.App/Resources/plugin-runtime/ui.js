@@ -1,0 +1,783 @@
+(function () {
+  'use strict';
+  if (window.__codexPluginInstalled) return;
+  window.__codexPluginInstalled = true;
+
+  var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  var state = null;
+  var outbox = [];
+  var ui = {
+    panelOpen: false,
+    editing: null, // provider id | 'new' | null
+    draft: { name: '', baseUrl: '', apiKey: '' },
+    importChecked: {},
+    lastNoticeAt: 0,
+    lastSig: '',
+  };
+  var toastTimer = null;
+  var pendingConfirm = null;
+
+  // ---------- helpers ----------
+  function el(tag, attrs, children) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      for (var k in attrs) {
+        if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+        if (k === 'text') node.textContent = attrs[k];
+        else if (k === 'html') node.innerHTML = attrs[k];
+        else if (attrs[k] !== null && attrs[k] !== undefined && attrs[k] !== false) node.setAttribute(k, attrs[k] === true ? '' : String(attrs[k]));
+      }
+    }
+    if (children) for (var i = 0; i < children.length; i++) if (children[i]) node.appendChild(children[i]);
+    return node;
+  }
+  function esc(v) {
+    return String(v === null || v === undefined ? '' : v)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function fmtRate(v) {
+    var n = Number(v);
+    if (!isFinite(n) || n < 0) return '0.0';
+    return n >= 100 ? n.toFixed(0) : n.toFixed(1);
+  }
+  function fmtInt(v) {
+    var n = Number(v) || 0;
+    try { return n.toLocaleString('en-US'); } catch (_) { return String(n); }
+  }
+  function shortId(id) {
+    var s = String(id || '');
+    return s.length > 8 ? s.slice(0, 8) : s;
+  }
+  function send(action) {
+    outbox.push(action);
+  }
+  function isDarkTheme() {
+    var root = document.documentElement;
+    var t = root.getAttribute('data-theme') || '';
+    if (t === 'dark') return true;
+    if (t === 'light') return false;
+    if (root.classList.contains('dark')) return true;
+    try { return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches; } catch (_) { return false; }
+  }
+
+  // ---------- shadow layer ----------
+  var host = el('div', { id: 'codex-plugin-host' });
+  host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483000;';
+  var shadow = host.attachShadow ? host.attachShadow({ mode: 'open' }) : host;
+  var styleEl = document.createElement('style');
+  styleEl.textContent = typeof __CODEX_PLUGIN_CSS === 'string' ? __CODEX_PLUGIN_CSS : '';
+  var layer = el('div', { id: 'cp-layer', 'data-theme': 'light' });
+  var panel = el('aside', { id: 'cp-panel', hidden: true });
+  var modal = el('div', { id: 'cp-modal', hidden: true });
+  var hud = el('div', { id: 'cp-hud', hidden: true, title: 'Codex 插件：点击打开面板，拖动可移动' });
+  var toast = el('div', { id: 'cp-toast' });
+  layer.appendChild(panel);
+  layer.appendChild(modal);
+  layer.appendChild(hud);
+  layer.appendChild(toast);
+  shadow.appendChild(styleEl);
+  shadow.appendChild(layer);
+
+  function mountLayer() {
+    if (!host.isConnected) {
+      (document.body || document.documentElement).appendChild(host);
+    }
+  }
+
+  // ---------- light-dom styles for the sidebar entry ----------
+  var lightStyle = el('style', { 'data-codex-plugin-style': '1' });
+  lightStyle.textContent = [
+    '[data-codex-plugin-entry]{cursor:pointer;}',
+    '[data-codex-plugin-entry] .cp-entry-badge{margin-left:auto;flex:0 0 auto;font-size:10.5px;line-height:16px;padding:0 6px;border-radius:999px;white-space:nowrap;font-variant-numeric:tabular-nums;background:rgba(127,127,127,0.16);color:inherit;opacity:0.78;font-weight:500;}',
+    '[data-codex-plugin-entry] .cp-entry-badge:empty{display:none;}',
+    '[data-sidebar-collapsed] [data-codex-plugin-entry] .cp-entry-badge{display:none;}',
+    '[data-codex-plugin-entry] .cp-entry-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+  ].join('\n');
+
+  // ---------- sidebar entry ----------
+  var entryEl = null;
+  var entryBadge = null;
+  var entryLabel = null;
+
+  function findPluginsItem() {
+    var root = document.querySelector('[data-sidebar-navigation-root]') || document;
+    var links = root.querySelectorAll('a[href="/plugins"], a[href$="/plugins"]');
+    for (var i = 0; i < links.length; i++) {
+      var dest = links[i].closest('[data-sidebar-destination]') || links[i];
+      if (dest && dest.getClientRects && dest.getClientRects().length > 0) return dest;
+    }
+    var items = root.querySelectorAll('[data-sidebar-destination]');
+    for (var j = 0; j < items.length; j++) {
+      var txt = (items[j].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (txt === 'plugins' || txt === '插件') return items[j];
+      var link = items[j].querySelector('a[href="/plugins"]');
+      if (link) return items[j];
+    }
+    return null;
+  }
+
+  function buildEntry(template) {
+    var node = template.cloneNode(true);
+    var attrs = node.attributes;
+    for (var i = attrs.length - 1; i >= 0; i--) {
+      var name = attrs[i].name;
+      if (name === 'class') continue;
+      if (name === 'href') { node.removeAttribute(name); continue; }
+      if (name === 'type' || name === 'disabled') continue;
+      node.removeAttribute(name);
+    }
+    if (node.tagName === 'A') {
+      // Keep an <a>-like element but prevent navigation via click handler below.
+      node.setAttribute('role', 'button');
+      node.setAttribute('tabindex', '0');
+    }
+    node.setAttribute('data-codex-plugin-entry', '1');
+    node.setAttribute('title', 'Codex 插件 — 每对话供应商 / 速度 / CC Switch 导入');
+    // Replace label text with our own label and append the speed badge.
+    var walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, null);
+    var replaced = false;
+    var textNodes = [];
+    while (walker.nextNode()) {
+      var tn = walker.currentNode;
+      if (tn.parentElement && tn.parentElement.closest && tn.parentElement.closest('svg')) continue;
+      var txt = (tn.nodeValue || '').trim().toLowerCase();
+      if (!txt) continue;
+      textNodes.push(tn);
+      if (txt === 'plugins' || txt === '插件' || txt === 'skills' || txt === '技能' || txt === 'skills & apps' || txt === '插件与应用') {
+        tn.nodeValue = 'Codex 插件';
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      var best = null;
+      var bestLen = 0;
+      for (var t = 0; t < textNodes.length; t++) {
+        var len = (textNodes[t].nodeValue || '').trim().length;
+        if (len > bestLen) { best = textNodes[t]; bestLen = len; }
+      }
+      if (best) { best.nodeValue = 'Codex 插件'; replaced = true; }
+      if (!replaced) node.appendChild(document.createTextNode('Codex 插件'));
+    }
+    var badge = el('span', { class: 'cp-entry-badge' });
+    var row = node.querySelector('.gap-nav-row-content') || node.querySelector('div');
+    if (row) row.appendChild(badge); else node.appendChild(badge);
+    node.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      togglePanel();
+    }, true);
+    node.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); togglePanel(); }
+    }, true);
+    return { node: node, badge: badge };
+  }
+
+  function ensureEntry() {
+    try {
+      mountLayer();
+      if (!lightStyle.isConnected) (document.head || document.documentElement).appendChild(lightStyle);
+      var plugins = findPluginsItem();
+      if (!plugins) return;
+      if (!entryEl) {
+        var built = buildEntry(plugins);
+        entryEl = built.node;
+        entryBadge = built.badge;
+      }
+      if (plugins.nextElementSibling !== entryEl) {
+        plugins.insertAdjacentElement('afterend', entryEl);
+      }
+      if (!entryEl.isConnected) {
+        plugins.insertAdjacentElement('afterend', entryEl);
+      }
+      // Cloned visual state: keep our entry styled like an ordinary destination item.
+      entryEl.classList.toggle('cp-entry-self', true);
+      updateEntryBadge();
+    } catch (_) { /* never break the host UI */ }
+  }
+
+  function updateEntryBadge() {
+    if (!entryBadge) return;
+    var st = state;
+    var text = '';
+    if (st && (!st.prefs || st.prefs.entrySpeedVisible !== false)) {
+      var sp = st.speed;
+      if (sp && sp.running) {
+        text = sp.sampled ? fmtRate(sp.rate) + ' tok/s' : '…';
+      } else if (st.activeThreads && st.activeThreads.length > 0) {
+        text = st.activeThreads.length + ' 个生成中';
+      }
+    }
+    if (entryBadge.textContent !== text) entryBadge.textContent = text;
+  }
+
+  // ---------- current thread detection ----------
+  function normalizeThreadId(v) {
+    var s = String(v || '').replace(/\s+/g, '');
+    var m = /^[a-z0-9_.-]+:(.+)$/i.exec(s);
+    if (m) s = m[1];
+    return s.toLowerCase();
+  }
+  function detectThreadId() {
+    try {
+      var rows = document.querySelectorAll('[data-app-action-sidebar-thread-id]');
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i];
+        if (row.getAttribute('data-app-action-sidebar-thread-active') === 'true' ||
+            row.getAttribute('aria-current') === 'page' ||
+            row.getAttribute('aria-selected') === 'true' ||
+            row.getAttribute('data-active') === 'true' ||
+            row.getAttribute('data-selected') === 'true') {
+          var id = normalizeThreadId(row.getAttribute('data-app-action-sidebar-thread-id'));
+          if (UUID_RE.test(id)) return id;
+        }
+      }
+      var source = String(location.pathname || '') + String(location.search || '') + String(location.hash || '');
+      var m = source.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+      if (m) return m[0].toLowerCase();
+    } catch (_) { /* ignore */ }
+    return '';
+  }
+
+  // ---------- panel rendering ----------
+  function providerNameOf(st, id) {
+    if (!st || !st.providers) return '';
+    for (var i = 0; i < st.providers.length; i++) if (st.providers[i].id === id) return st.providers[i].name;
+    return id || '';
+  }
+  function effectiveProviderId(st) {
+    if (!st) return '';
+    return st.bindingProviderId || st.defaultProviderId || '__original__';
+  }
+  function findProvider(st, id) {
+    if (!st || !st.providers) return null;
+    for (var i = 0; i < st.providers.length; i++) if (st.providers[i].id === id) return st.providers[i];
+    return null;
+  }
+  function tag(text, cls) {
+    return '<span class="cp-tag ' + (cls || '') + '">' + esc(text) + '</span>';
+  }
+  function sourceLabel(src) {
+    if (src === 'original') return '原配置';
+    if (src === 'manual') return '手动';
+    if (src && src.indexOf('ccswitch') === 0) return 'CC Switch';
+    if (src === 'config') return 'config.toml';
+    return src || '';
+  }
+
+  function providerCardHtml(st, p) {
+    var isBound = st.threadId && st.bindingProviderId === p.id;
+    var effectiveId = effectiveProviderId(st);
+    var isEffective = st.threadId && effectiveId === p.id;
+    var isDefault = st.defaultProviderId === p.id;
+    var running = !!(st.speed && st.speed.running);
+    var defaultId = st.defaultProviderId || '__original__';
+    var tags = [];
+    tags.push(tag(sourceLabel(p.source), p.isOriginal ? 'accent' : ''));
+    if (isDefault) tags.push(tag('新对话默认（上次使用）', 'ok'));
+    if (isBound) tags.push(tag('当前对话 · 已绑定', 'accent'));
+    else if (isEffective) tags.push(tag('当前对话 · 默认生效', 'accent'));
+    var keyLine = p.kind === 'forward'
+      ? '使用 Codex 当前登录凭据原样透传'
+      : ('Key: ' + esc(p.maskedKey || '（未设置）'));
+    var actions = [];
+    if (st.threadId) {
+      if (isBound) {
+        if (defaultId !== p.id) {
+          var defName = providerNameOf(st, defaultId) || '默认';
+          actions.push('<button class="cp-btn" data-cp-action="bind-thread" data-id=""' + (running ? ' disabled title="对话生成中，停止后可切换"' : '') + '>恢复默认（' + esc(defName) + '）</button>');
+        }
+      } else if (!isEffective) {
+        actions.push('<button class="cp-btn" data-cp-action="bind-thread" data-id="' + esc(p.id) + '"' + (running ? ' disabled title="对话生成中，停止后可切换"' : '') + '>设为当前对话</button>');
+      }
+    }
+    if (!p.isOriginal) {
+      actions.push('<button class="cp-btn" data-cp-action="edit-provider" data-id="' + esc(p.id) + '">编辑</button>');
+      actions.push('<button class="cp-btn danger" data-cp-action="delete-provider" data-id="' + esc(p.id) + '">删除</button>');
+    }
+    return '<div class="cp-card' + (isBound || (isEffective && !st.bindingProviderId) ? ' cp-active' : '') + '" data-provider-card="' + esc(p.id) + '">' +
+      '<div class="cp-between"><span class="cp-name">' + esc(p.name) + '</span><span class="cp-tags">' + tags.join('') + '</span></div>' +
+      '<div class="cp-sub" style="margin-top:3px;">' + esc(p.host || p.baseUrl) + '</div>' +
+      '<div class="cp-sub cp-muted">' + keyLine + '</div>' +
+      (actions.length ? '<div class="cp-actions">' + actions.join('') + '</div>' : '') +
+      '</div>';
+  }
+
+  function editorHtml(st) {
+    if (!ui.editing) return '';
+    var isNew = ui.editing === 'new';
+    var d = ui.draft;
+    return '<div class="cp-card cp-active" data-cp-editor="1">' +
+      '<div class="cp-name" style="margin-bottom:8px;">' + (isNew ? '添加供应商' : '编辑供应商') + '</div>' +
+      '<div class="cp-input-row"><label>名称</label><input type="text" data-cp-field="name" placeholder="例如：公司中转" value="' + esc(d.name) + '"></div>' +
+      '<div class="cp-input-row"><label>Base URL</label><input type="text" data-cp-field="baseUrl" placeholder="https://example.com 或 https://example.com/v1" value="' + esc(d.baseUrl) + '"></div>' +
+      '<div class="cp-input-row"><label>API Key</label><input type="password" data-cp-field="apiKey" placeholder="' + (isNew ? 'sk-…' : '留空则保持不变') + '" value="' + esc(d.apiKey) + '"></div>' +
+      '<div class="cp-hint">Codex 会在 Base URL 后追加 /responses 并发送 Responses 协议请求。</div>' +
+      '<div class="cp-actions">' +
+      '<button class="cp-btn primary" data-cp-action="save-provider">保存</button>' +
+      '<button class="cp-btn" data-cp-action="cancel-edit">取消</button>' +
+      '</div></div>';
+  }
+
+  function ccSwitchHtml(st) {
+    var cc = st.ccSwitch;
+    var html = '<div class="cp-section-title">从 CC Switch 导入</div>';
+    if (!cc) {
+      html += '<div class="cp-card"><div class="cp-sub">读取 ~/.cc-switch/cc-switch.db 中 Codex 的 API Key 供应商（只读，不修改 CC Switch）。</div>' +
+        '<div class="cp-actions"><button class="cp-btn primary" data-cp-action="cc-preview">读取 CC Switch 供应商</button></div></div>';
+      return html;
+    }
+    if (!cc.available) {
+      html += '<div class="cp-card"><div class="cp-sub cp-error">' + esc(cc.error || '无法读取 CC Switch 数据库') + '</div>' +
+        '<div class="cp-actions"><button class="cp-btn" data-cp-action="cc-preview">重试</button></div></div>';
+      return html;
+    }
+    var importable = 0;
+    var items = cc.items || [];
+    if (items.length === 0) {
+      html += '<div class="cp-card"><div class="cp-sub">CC Switch 中没有 Codex 供应商。</div></div>';
+      return html;
+    }
+    html += '<div class="cp-check-list">';
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      var checked = !!ui.importChecked[it.id] && it.importable;
+      if (it.importable) importable++;
+      var tags = [];
+      if (!it.importable) tags.push(tag('不可导入', 'warn'));
+      else if (it.alreadyImported && it.changed) tags.push(tag('有更新', 'accent'));
+      else if (it.alreadyImported) tags.push(tag('已导入', 'ok'));
+      var sub = it.importable
+        ? esc(it.baseUrl || '') + (it.model ? ' · ' + esc(it.model) : '')
+        : esc(it.reason || '');
+      html += '<label class="cp-check-item' + (it.importable ? '' : ' disabled') + '">' +
+        '<input type="checkbox" data-cp-field="cc-item" data-id="' + esc(it.id) + '"' + (checked ? ' checked' : '') + (it.importable ? '' : ' disabled') + '>' +
+        '<span class="cp-check-main"><span class="cp-between"><span class="cp-name">' + esc(it.name) + '</span><span class="cp-tags">' + tags.join('') + '</span></span>' +
+        '<span class="cp-sub cp-muted" style="display:block;">' + sub + '</span></span></label>';
+    }
+    html += '</div>';
+    html += '<div class="cp-actions"><button class="cp-btn primary" data-cp-action="cc-import" id="cp-cc-import-btn"' + (importable ? '' : ' disabled') + '>导入所选</button>' +
+      '<button class="cp-btn" data-cp-action="cc-preview">刷新列表</button></div>';
+    return html;
+  }
+
+  function activeThreadsHtml(st) {
+    var list = st.activeThreads || [];
+    if (!list.length) return '';
+    var rows = '';
+    for (var i = 0; i < list.length; i++) {
+      var t = list[i];
+      var isCur = t.id === st.threadId;
+      rows += '<div class="cp-between" style="padding:3px 0;">' +
+        '<span class="cp-sub">' + (isCur ? '<span class="cp-dot on"></span>' : '') + esc(shortId(t.id)) + (isCur ? '（当前）' : '') + '</span>' +
+        '<span class="cp-sub" style="font-variant-numeric:tabular-nums;">' + (t.sampled ? fmtRate(t.rate) + ' tok/s' : '…') + '</span></div>';
+    }
+    return '<div class="cp-card"><div class="cp-section-title" style="margin-bottom:4px;">正在生成的对话（' + list.length + '）</div>' + rows + '</div>';
+  }
+
+  function panelHtml(st) {
+    var h = '';
+    var sp = st.speed;
+    var effId = effectiveProviderId(st);
+    var effName = providerNameOf(st, effId);
+    var threadText = st.threadId ? ('对话 ' + shortId(st.threadId)) : '未检测到打开的对话';
+
+    // Current conversation
+    h += '<div class="cp-section"><div class="cp-section-title">当前对话</div>';
+    h += '<div class="cp-card">';
+    h += '<div class="cp-between"><span class="cp-sub">' + esc(threadText) + '</span>' +
+      (sp && sp.running ? '<span class="cp-tag accent"><span class="cp-dot on"></span>生成中</span>' : '<span class="cp-tag">空闲</span>') + '</div>';
+    h += '<div class="cp-speed-hero" style="margin-top:6px;"><span class="value">' + (sp && sp.running && sp.sampled ? fmtRate(sp.rate) : (sp && sp.running ? '…' : '—')) + '</span><span class="unit">tok/s</span>' +
+      '<span class="state">输出 ' + fmtInt(sp ? sp.output : 0) + ' tokens</span></div>';
+    h += '<div class="cp-hint">60 秒滚动平均，包含工具等待时间。</div>';
+    h += '<div class="cp-sub" style="margin-top:6px;">当前供应商：<b>' + esc(effName || '—') + '</b>' + (st.bindingProviderId ? ' <span class="cp-muted">（已绑定）</span>' : ' <span class="cp-muted">（跟随新对话默认）</span>') + '</div>';
+    h += '<div class="cp-sub cp-muted" style="margin-top:2px;">新对话默认：' + esc(providerNameOf(st, st.defaultProviderId || '__original__') || '—') + '</div>';
+    h += '</div>';
+    h += activeThreadsHtml(st);
+    h += '</div>';
+
+    // Providers
+    h += '<div class="cp-section"><div class="cp-section-title">供应商</div>';
+    if (!ui.editing) {
+      h += '<div class="cp-actions" style="margin-top:0;margin-bottom:8px;"><button class="cp-btn primary" data-cp-action="new-provider">添加供应商</button></div>';
+    }
+    if (st.speed && st.speed.running) {
+      h += '<div class="cp-hint" style="margin:0 0 8px;">当前对话正在生成中，停止后才能切换供应商。</div>';
+    }
+    if (ui.editing) {
+      h += editorHtml(st);
+    }
+    var providers = st.providers || [];
+    for (var i = 0; i < providers.length; i++) h += providerCardHtml(st, providers[i]);
+    h += '<div class="cp-hint">切换仅在对话停止时可用，并会弹出二次确认。切换后该对话后续请求使用所选 URL 与 Key，新对话默认沿用上次切换的供应商；多个对话可同时使用不同供应商。config.toml 仅在 Codex 运行期间改写，退出后自动还原。</div>';
+    h += '</div>';
+
+    // CC Switch import
+    h += '<div class="cp-section">' + ccSwitchHtml(st) + '</div>';
+
+    // Preferences
+    h += '<div class="cp-section"><div class="cp-section-title">显示</div><div class="cp-card">' +
+      '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-hud"' + (st.prefs && st.prefs.hudVisible ? ' checked' : '') + '> 显示悬浮速度条</label></div>' +
+      '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-entry"' + (!st.prefs || st.prefs.entrySpeedVisible !== false ? ' checked' : '') + '> 侧栏入口显示速度</label></div>' +
+      '</div></div>';
+
+    // Status footer
+    var status = st.status || {};
+    var lines = [];
+    if (status.gatewayOk) lines.push('本地网关 127.0.0.1:' + esc(status.gatewayPort) + ' 运行中');
+    else if (status.gatewayError) lines.push('<span class="cp-error">网关异常：' + esc(status.gatewayError) + '</span>');
+    if (status.overlayError) lines.push('<span class="cp-error">配置接管失败：' + esc(status.overlayError) + '</span>');
+    if (status.storeError) lines.push('<span class="cp-error">数据初始化失败：' + esc(status.storeError) + '</span>');
+    if (status.appVersion) lines.push('Codex ' + esc(status.appVersion) + ' · CodexPlugIn');
+    return h + '<div class="cp-footer">' + lines.map(function (x) { return '<div>' + x + '</div>'; }).join('') + '</div>';
+  }
+
+  function renderPanel(force) {
+    if (!panel || panel.hidden) return;
+    if (!state) return;
+    var sig = JSON.stringify({
+      threadId: state.threadId,
+      binding: state.bindingProviderId,
+      def: state.defaultProviderId,
+      providers: state.providers,
+      prefs: state.prefs,
+      cc: state.ccSwitch,
+      status: state.status && {
+        g: state.status.gatewayOk, ge: state.status.gatewayError, oe: state.status.overlayError,
+        se: state.status.storeError, ready: state.status.ready, av: state.status.appVersion,
+      },
+      editing: ui.editing,
+      draft: ui.editing ? ui.draft : null,
+      checked: ui.importChecked,
+      active: state.activeThreads,
+      running: !!(state.speed && state.speed.running),
+    });
+    if (!force && sig === ui.lastSig) return;
+    ui.lastSig = sig;
+
+    var body = panel.querySelector('.cp-body');
+    var scrollTop = body ? body.scrollTop : 0;
+    var focusField = null;
+    var selStart = null;
+    var selEnd = null;
+    try {
+      if (document.activeElement && panel.contains(document.activeElement)) {
+        focusField = document.activeElement.getAttribute('data-cp-field');
+        selStart = document.activeElement.selectionStart;
+        selEnd = document.activeElement.selectionEnd;
+      }
+    } catch (_) { /* ignore */ }
+
+    panel.innerHTML =
+      '<div class="cp-header"><div><span class="cp-title">Codex 插件</span><span class="cp-title-sub">每对话供应商 · 速度 · CC Switch</span></div>' +
+      '<button class="cp-close" data-cp-action="close-panel" title="关闭">×</button></div>' +
+      '<div class="cp-body">' + panelHtml(state) + '</div>';
+    var newBody = panel.querySelector('.cp-body');
+    if (newBody) newBody.scrollTop = scrollTop;
+    if (focusField) {
+      try {
+        var target = panel.querySelector('[data-cp-field="' + focusField + '"]');
+        if (target && target.focus) {
+          target.focus();
+          if (selStart !== null && target.setSelectionRange) target.setSelectionRange(selStart, selEnd);
+        }
+      } catch (_) { /* ignore */ }
+    }
+  }
+
+  function togglePanel(open) {
+    ui.panelOpen = open === undefined ? !ui.panelOpen : !!open;
+    panel.hidden = !ui.panelOpen;
+    if (ui.panelOpen) {
+      ui.lastSig = '';
+      renderPanel(true);
+    }
+  }
+  window.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Escape') return;
+    if (pendingConfirm) { ev.stopPropagation(); closeConfirm(); return; }
+    if (ui.panelOpen) { ev.stopPropagation(); togglePanel(false); }
+  }, true);
+
+  // ---------- panel events ----------
+  function showToast(msg) {
+    if (!msg) return;
+    toast.textContent = msg;
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toast.classList.remove('show'); }, 3600);
+  }
+
+  panel.addEventListener('click', function (ev) {
+    var target = ev.target && ev.target.closest ? ev.target.closest('[data-cp-action]') : null;
+    if (!target) return;
+    var action = target.getAttribute('data-cp-action');
+    var id = target.getAttribute('data-id') || '';
+    var st = state || {};
+    if (action === 'close-panel') { togglePanel(false); return; }
+    if (action === 'bind-thread') {
+      if (!st.threadId) { showToast('请先打开一个对话'); return; }
+      if (st.speed && st.speed.running) { showToast('当前对话正在生成中，停止后才能切换供应商'); return; }
+      var isReset = !id;
+      if (isReset && !st.bindingProviderId) { showToast('当前对话已在默认供应商上'); return; }
+      if (!isReset && st.bindingProviderId === id) return;
+      var targetProvider = findProvider(st, isReset ? (st.defaultProviderId || '__original__') : id);
+      if (!targetProvider) { showToast('目标供应商不存在'); return; }
+      openBindConfirm(st.threadId, isReset ? '' : id, targetProvider, isReset);
+      return;
+    }
+    if (action === 'new-provider') {
+      ui.editing = 'new';
+      ui.draft = { name: '', baseUrl: '', apiKey: '' };
+      renderPanel(true);
+      return;
+    }
+    if (action === 'edit-provider') {
+      var p = null;
+      for (var i = 0; i < (st.providers || []).length; i++) if (st.providers[i].id === id) p = st.providers[i];
+      if (!p) return;
+      ui.editing = id;
+      ui.draft = { name: p.name || '', baseUrl: p.baseUrl || '', apiKey: '' };
+      renderPanel(true);
+      return;
+    }
+    if (action === 'cancel-edit') { ui.editing = null; ui.draft = { name: '', baseUrl: '', apiKey: '' }; renderPanel(true); return; }
+    if (action === 'save-provider') {
+      var d = ui.draft;
+      if (!d.name.trim()) { showToast('请填写供应商名称'); return; }
+      if (!d.baseUrl.trim()) { showToast('请填写 Base URL'); return; }
+      if (ui.editing === 'new') {
+        if (!d.apiKey.trim()) { showToast('请填写 API Key'); return; }
+        send({ type: 'addProvider', name: d.name.trim(), baseUrl: d.baseUrl.trim(), apiKey: d.apiKey.trim() });
+      } else {
+        var patch = { name: d.name.trim(), baseUrl: d.baseUrl.trim() };
+        if (d.apiKey.trim()) patch.apiKey = d.apiKey.trim();
+        send({ type: 'updateProvider', id: ui.editing, patch: patch });
+      }
+      ui.editing = null;
+      ui.draft = { name: '', baseUrl: '', apiKey: '' };
+      renderPanel(true);
+      return;
+    }
+    if (action === 'delete-provider') {
+      send({ type: 'deleteProvider', id: id });
+      if (ui.editing === id) { ui.editing = null; renderPanel(true); }
+      return;
+    }
+    if (action === 'cc-preview') { send({ type: 'ccSwitchPreview' }); return; }
+    if (action === 'cc-import') {
+      var ids = [];
+      for (var key in ui.importChecked) if (ui.importChecked[key]) ids.push(key);
+      var importableIds = [];
+      var items = (st.ccSwitch && st.ccSwitch.items) || [];
+      for (var k = 0; k < items.length; k++) if (items[k].importable && ui.importChecked[items[k].id]) importableIds.push(items[k].id);
+      if (!importableIds.length) { showToast('请先勾选可导入的供应商'); return; }
+      send({ type: 'importCcSwitch', ids: importableIds });
+      return;
+    }
+  });
+
+  panel.addEventListener('input', function (ev) {
+    var field = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-cp-field');
+    if (field === 'name' || field === 'baseUrl' || field === 'apiKey') {
+      ui.draft[field] = ev.target.value;
+    }
+  });
+
+  panel.addEventListener('change', function (ev) {
+    var t = ev.target;
+    if (!t || !t.getAttribute) return;
+    var field = t.getAttribute('data-cp-field');
+    if (field === 'cc-item') {
+      var id = t.getAttribute('data-id');
+      if (t.checked) ui.importChecked[id] = true; else delete ui.importChecked[id];
+      var btn = panel.querySelector('#cp-cc-import-btn');
+      var n = 0;
+      for (var key in ui.importChecked) if (ui.importChecked[key]) n++;
+      if (btn) { btn.disabled = n === 0; btn.textContent = n ? '导入所选（' + n + '）' : '导入所选'; }
+      return;
+    }
+    if (field === 'pref-hud') { send({ type: 'setPrefs', prefs: { hudVisible: !!t.checked } }); syncHudVisibility(); return; }
+    if (field === 'pref-entry') { send({ type: 'setPrefs', prefs: { entrySpeedVisible: !!t.checked } }); updateEntryBadge(); return; }
+  });
+
+  // ---------- confirmation modal (secondary confirm before switching URL/key) ----------
+  function openBindConfirm(threadId, providerId, provider, isReset) {
+    pendingConfirm = { threadId: threadId, providerId: providerId, provider: provider, isReset: !!isReset };
+    renderConfirm();
+  }
+  function closeConfirm() {
+    pendingConfirm = null;
+    modal.hidden = true;
+    modal.innerHTML = '';
+  }
+  function renderConfirm() {
+    if (!pendingConfirm) { modal.hidden = true; modal.innerHTML = ''; return; }
+    var c = pendingConfirm;
+    var p = c.provider;
+    var keyLine = p.kind === 'forward'
+      ? '使用 Codex 当前登录凭据原样透传（原配置）'
+      : ('API Key: ' + (p.maskedKey || '（未设置）'));
+    var title = c.isReset ? '确认恢复默认供应商' : '确认切换供应商';
+    var desc = c.isReset
+      ? '将当前对话 <b>' + esc(shortId(c.threadId)) + '</b> 恢复为默认供应商：'
+      : '将当前对话 <b>' + esc(shortId(c.threadId)) + '</b> 切换到以下供应商：';
+    var warnText = c.isReset
+      ? '确认后，该对话后续请求将使用默认供应商的 URL 与 API Key，已发出的请求不受影响。'
+      : '确认后，该对话后续请求将使用以上 URL 与 API Key；新对话也会默认使用这个供应商（即上次切换的 URL + Key）。已发出的请求不受影响。';
+    modal.innerHTML = '<div class="cp-modal-card" role="dialog" aria-modal="true">' +
+      '<div class="cp-modal-title">' + title + '</div>' +
+      '<div class="cp-modal-desc">' + desc + '</div>' +
+      '<div class="cp-mini-card">' +
+      '<div class="cp-name">' + esc(p.name) + '</div>' +
+      '<div class="cp-sub">' + esc(p.host || p.baseUrl) + '</div>' +
+      '<div class="cp-sub cp-muted">' + esc(keyLine) + '</div>' +
+      '</div>' +
+      '<div class="cp-modal-warn">' + esc(warnText) + '</div>' +
+      '<div class="cp-modal-actions">' +
+      '<button class="cp-btn" data-cp-confirm="cancel">取消</button>' +
+      '<button class="cp-btn primary" data-cp-confirm="ok">' + (c.isReset ? '确认恢复' : '确认切换') + '</button>' +
+      '</div></div>';
+    modal.hidden = false;
+  }
+  modal.addEventListener('click', function (ev) {
+    if (ev.target === modal) { closeConfirm(); return; }
+    var btn = ev.target && ev.target.closest ? ev.target.closest('[data-cp-confirm]') : null;
+    if (!btn) return;
+    var decision = btn.getAttribute('data-cp-confirm');
+    if (decision === 'ok' && pendingConfirm) {
+      send({ type: 'bindThread', threadId: pendingConfirm.threadId, providerId: pendingConfirm.providerId });
+    }
+    closeConfirm();
+  });
+
+  // ---------- HUD ----------
+  var hudPos = null;
+  try {
+    var savedPos = localStorage.getItem('codexPlugin.hudPos');
+    if (savedPos) hudPos = JSON.parse(savedPos);
+  } catch (_) { hudPos = null; }
+
+  function applyHudPosition() {
+    if (hudPos && typeof hudPos.left === 'number' && typeof hudPos.top === 'number') {
+      var maxLeft = Math.max(8, window.innerWidth - 180);
+      var maxTop = Math.max(8, window.innerHeight - 64);
+      var left = Math.min(Math.max(8, hudPos.left), maxLeft);
+      var top = Math.min(Math.max(8, hudPos.top), maxTop);
+      hud.style.left = left + 'px';
+      hud.style.top = top + 'px';
+      hud.style.right = 'auto';
+      hud.style.bottom = 'auto';
+    } else {
+      hud.style.left = 'auto';
+      hud.style.top = 'auto';
+      hud.style.right = '20px';
+      hud.style.bottom = '108px';
+    }
+  }
+
+  function syncHudVisibility() {
+    var visible = state ? (!state.prefs || state.prefs.hudVisible !== false) : true;
+    hud.hidden = !visible;
+    if (visible) applyHudPosition();
+  }
+
+  var drag = null;
+  hud.addEventListener('pointerdown', function (ev) {
+    if (ev.button !== 0) return;
+    var rect = hud.getBoundingClientRect();
+    drag = { startX: ev.clientX, startY: ev.clientY, left: rect.left, top: rect.top, moved: false };
+    try { hud.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
+    hud.classList.add('dragging');
+    ev.preventDefault();
+  });
+  hud.addEventListener('pointermove', function (ev) {
+    if (!drag) return;
+    var dx = ev.clientX - drag.startX;
+    var dy = ev.clientY - drag.startY;
+    if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+    if (!drag.moved) return;
+    var left = Math.min(Math.max(4, drag.left + dx), window.innerWidth - 80);
+    var top = Math.min(Math.max(4, drag.top + dy), window.innerHeight - 40);
+    hudPos = { left: left, top: top };
+    applyHudPosition();
+  });
+  function endDrag(ev) {
+    if (!drag) return;
+    var moved = drag.moved;
+    drag = null;
+    hud.classList.remove('dragging');
+    try { hud.releasePointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
+    if (moved) {
+      try { localStorage.setItem('codexPlugin.hudPos', JSON.stringify(hudPos)); } catch (_) { /* ignore */ }
+    } else {
+      togglePanel();
+    }
+  }
+  hud.addEventListener('pointerup', endDrag);
+  hud.addEventListener('pointercancel', endDrag);
+  window.addEventListener('resize', function () { if (hudPos) applyHudPosition(); });
+
+  function renderHud() {
+    var st = state;
+    if (!st) return;
+    syncHudVisibility();
+    var sp = st.speed;
+    var running = !!(sp && sp.running);
+    var main = running ? (sp.sampled ? fmtRate(sp.rate) : '…') : '—';
+    var effId = effectiveProviderId(st);
+    var effName = providerNameOf(st, effId) || '—';
+    var subParts = ['输出 ' + fmtInt(sp ? sp.output : 0), effName];
+    var others = 0;
+    var list = st.activeThreads || [];
+    for (var i = 0; i < list.length; i++) if (list[i].id !== st.threadId) others++;
+    if (others > 0) subParts.push('其他 ' + others + ' 个生成中');
+    var sub = subParts.join(' · ');
+    var html = '<span class="cp-dot' + (running ? ' on' : '') + '"></span>' +
+      '<span class="hud-text"><span class="hud-top"><span class="hud-speed">' + esc(main) + '</span><span class="hud-unit">tok/s</span></span>' +
+      '<span class="hud-sub">' + esc(sub) + '</span></span>';
+    if (hud.__html !== html) {
+      hud.innerHTML = html;
+      hud.__html = html;
+    }
+  }
+
+  // ---------- state in / out ----------
+  window.__codexPluginDrain = function () {
+    var actions = outbox.splice(0, outbox.length);
+    return { threadId: detectThreadId(), actions: actions };
+  };
+
+  window.__codexPluginApply = function (next) {
+    if (!next || typeof next !== 'object') return;
+    state = next;
+    try {
+      mountLayer();
+      layer.setAttribute('data-theme', isDarkTheme() ? 'dark' : 'light');
+      ensureEntry();
+      renderHud();
+      if (ui.panelOpen) renderPanel(false);
+      var notice = next.status && next.status.notice;
+      if (notice && notice.at && notice.at !== ui.lastNoticeAt) {
+        ui.lastNoticeAt = notice.at;
+        showToast(notice.msg);
+      }
+    } catch (e) {
+      try { console.error('[codex-plugin] apply', e); } catch (_) { /* ignore */ }
+    }
+  };
+
+  // ---------- observers ----------
+  var ensureScheduled = false;
+  function scheduleEnsure() {
+    if (ensureScheduled) return;
+    ensureScheduled = true;
+    setTimeout(function () { ensureScheduled = false; ensureEntry(); }, 60);
+  }
+  try {
+    new MutationObserver(scheduleEnsure).observe(document.documentElement, { childList: true, subtree: true });
+  } catch (_) { /* ignore */ }
+  setInterval(function () { ensureEntry(); }, 1500);
+  ensureEntry();
+  mountLayer();
+})();

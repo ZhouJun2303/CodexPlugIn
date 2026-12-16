@@ -1,0 +1,500 @@
+'use strict';
+
+// Plain Node test suite for the pure-JS plugin runtime modules.
+// Run: node tests/runtime.test.js
+
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+
+const ROOT = path.join(__dirname, '..');
+const RT = path.join(ROOT, 'src', 'CodexPlugIn.App', 'Resources', 'plugin-runtime');
+
+const { parseToml, parseTomlSafe } = require(path.join(RT, 'toml'));
+const { analyzeConfig } = require(path.join(RT, 'provider-parse'));
+const overlay = require(path.join(RT, 'config-overlay'));
+const { ProviderStore } = require(path.join(RT, 'provider-store'));
+const router = require(path.join(RT, 'router'));
+const { createGateway } = require(path.join(RT, 'gateway'));
+const { TurnMeter, SpeedMeter } = require(path.join(RT, 'speed'));
+
+let passed = 0;
+const failures = [];
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log('ok   ' + name);
+  } catch (e) {
+    failures.push({ name, error: e });
+    console.log('FAIL ' + name + '\n     ' + (e && e.stack || e));
+  }
+}
+
+function tmpDir(name) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'codex-plugin-test-' + name + '-'));
+}
+
+(async () => {
+  await test('toml: basic config structure', () => {
+    const t = parseToml(`
+model_provider = "custom"
+model = "gpt-6.3"
+[model_providers.custom]
+name = "custom"
+base_url = "https://example.com/v1"
+wire_api = "responses"
+requires_openai_auth = false
+experimental_bearer_token = "sk-abc"
+[model_providers.custom.http_headers]
+X-Test = "1"
+[projects."d:\\\\mygit"]
+trust_level = "trusted"
+`);
+    assert.strictEqual(t.model_provider, 'custom');
+    assert.strictEqual(t.model_providers.custom.base_url, 'https://example.com/v1');
+    assert.strictEqual(t.model_providers.custom.http_headers['X-Test'], '1');
+    assert.strictEqual(t.projects['d:\\mygit'].trust_level, 'trusted');
+  });
+
+  await test('toml: multiline strings, arrays, inline tables', () => {
+    const t = parseToml(`
+notify = [ "a.exe", "turn-ended" ]
+instructions = """
+line1
+"line2" \\n
+"""
+literal = '''
+raw \\ text
+'''
+query_params = { api-version = "2025-04-01", x = "y" }
+[model_providers.x]
+http_headers = { Authorization = "Bearer abc" }
+`);
+    assert.deepStrictEqual(t.notify, ['a.exe', 'turn-ended']);
+    assert.strictEqual(t.instructions, 'line1\n"line2" \n\n');
+    assert.strictEqual(t.literal, 'raw \\ text\n');
+    assert.strictEqual(t.query_params['api-version'], '2025-04-01');
+    assert.strictEqual(t.model_providers.x.http_headers.Authorization, 'Bearer abc');
+  });
+
+  await test('toml: parses the real ~/.codex/config.toml when present', () => {
+    const real = path.join(os.homedir(), '.codex', 'config.toml');
+    if (!fs.existsSync(real)) return;
+    const res = parseTomlSafe(fs.readFileSync(real, 'utf8'));
+    assert.strictEqual(res.ok, true, res.error && res.error.message);
+    assert.ok(typeof res.value === 'object');
+  });
+
+  await test('toml: rejects malformed config', () => {
+    const res = parseTomlSafe('model_provider = "x"\n[unterminated\n');
+    assert.strictEqual(res.ok, false);
+  });
+
+  await test('provider-parse: explicit bearer token config', () => {
+    const parsed = parseToml(`
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://relay.example"
+experimental_bearer_token = "sk-test-123456"
+`);
+    const a = analyzeConfig(parsed, null, {});
+    assert.strictEqual(a.modelProvider, 'custom');
+    assert.strictEqual(a.original.kind, 'api_key');
+    assert.strictEqual(a.original.baseUrl, 'https://relay.example');
+    assert.strictEqual(a.original.key, 'sk-test-123456');
+    assert.strictEqual(a.overlayMode, 'local_token');
+  });
+
+  await test('provider-parse: official chatgpt auth', () => {
+    const parsed = parseToml('model = "gpt-5"\n');
+    const a = analyzeConfig(parsed, { tokens: { access_token: 'oauth', refresh_token: 'r' } }, {});
+    assert.strictEqual(a.original.kind, 'forward');
+    assert.strictEqual(a.original.baseUrl, 'https://chatgpt.com/backend-api/codex');
+    assert.strictEqual(a.overlayMode, 'openai_auth');
+  });
+
+  await test('provider-parse: api key in auth.json with requires_openai_auth', () => {
+    const parsed = parseToml(`
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://relay.example"
+requires_openai_auth = true
+`);
+    const a = analyzeConfig(parsed, { OPENAI_API_KEY: 'sk-auth' }, {});
+    assert.strictEqual(a.original.kind, 'api_key');
+    assert.strictEqual(a.original.key, 'sk-auth');
+    assert.strictEqual(a.overlayMode, 'local_token');
+  });
+
+  await test('provider-parse: env_key resolved and config candidates listed', () => {
+    const parsed = parseToml(`
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://relay.example"
+env_key = "RELAY_KEY"
+[model_providers.second]
+base_url = "https://second.example/v1"
+experimental_bearer_token = "sk-second"
+`);
+    const a = analyzeConfig(parsed, null, { RELAY_KEY: 'sk-env' });
+    assert.strictEqual(a.original.kind, 'api_key');
+    assert.strictEqual(a.original.key, 'sk-env');
+    assert.strictEqual(a.candidates.length, 1);
+    assert.strictEqual(a.candidates[0].id, 'cfg:second');
+    assert.strictEqual(a.candidates[0].baseUrl, 'https://second.example/v1');
+  });
+
+  await test('overlay: apply, detect and remove', () => {
+    const original = `model_provider = "custom" # active\nmodel = "gpt-6.3"\n\n[model_providers.custom]\nbase_url = "https://relay.example"\nwire_api = "responses"\n`;
+    const patched = overlay.applyOverlay(original, { port: 57325, token: 'abc123', localToken: 'local', mode: 'local_token' });
+    assert.ok(overlay.hasManagedSection(patched));
+    assert.ok(/^model_provider = "codex_plugin"$/m.test(patched));
+    assert.ok(patched.includes('base_url = "http://127.0.0.1:57325/abc123"'));
+    assert.ok(patched.includes('requires_openai_auth = false'));
+    assert.ok(patched.includes('experimental_bearer_token = "local"'));
+    const parsed = parseToml(patched);
+    assert.strictEqual(parsed.model_provider, 'codex_plugin');
+    assert.strictEqual(parsed.model_providers.codex_plugin.wire_api, 'responses');
+    assert.strictEqual(parsed.model_providers.custom.base_url, 'https://relay.example');
+    const again = overlay.applyOverlay(patched, { port: 57325, token: 'abc123', localToken: 'local', mode: 'local_token' });
+    assert.strictEqual((again.match(/model_provider = /g) || []).length, 1);
+    assert.strictEqual((again.match(/\[model_providers\.codex_plugin\]/g) || []).length, 1);
+    const stripped = overlay.removeManagedSection(patched, 'custom');
+    assert.ok(!stripped.includes('codex_plugin'));
+    assert.ok(/^model_provider = "custom"$/m.test(stripped));
+    assert.ok(stripped.includes('[model_providers.custom]'));
+    assert.ok(stripped.includes('model = "gpt-6.3"'));
+  });
+
+  await test('overlay: openai_auth mode and insertion when model_provider missing', () => {
+    const text = `[model_providers.custom]\nbase_url = "https://x"\n`;
+    const patched = overlay.applyOverlay(text, { port: 57325, token: 't', localToken: '', mode: 'openai_auth' });
+    const parsed = parseToml(patched);
+    assert.strictEqual(parsed.model_provider, 'codex_plugin');
+    assert.strictEqual(parsed.model_providers.codex_plugin.requires_openai_auth, true);
+    assert.strictEqual(parsed.model_providers.codex_plugin.experimental_bearer_token, undefined);
+    assert.strictEqual(parsed.model_providers.custom.base_url, 'https://x');
+  });
+
+  await test('overlay: parseCcSwitchProvider variants', () => {
+    const ok = overlay.parseCcSwitchProvider(JSON.stringify({
+      config: 'model_provider = "custom"\nmodel = "gpt-6.3"\n[model_providers.custom]\nbase_url = "https://code.example"\nwire_api = "responses"\n',
+      auth: { OPENAI_API_KEY: 'sk-cc' },
+    }), {});
+    assert.strictEqual(ok.importable, true);
+    assert.strictEqual(ok.baseUrl, 'https://code.example');
+    assert.strictEqual(ok.key, 'sk-cc');
+    assert.strictEqual(ok.model, 'gpt-6.3');
+
+    const official = overlay.parseCcSwitchProvider(JSON.stringify({ config: '', auth: { auth_mode: 'chatgpt', tokens: {} } }), {});
+    assert.strictEqual(official.importable, false);
+
+    const chat = overlay.parseCcSwitchProvider(JSON.stringify({
+      config: 'model_provider = "x"\n[model_providers.x]\nbase_url = "https://a"\nwire_api = "chat"\n',
+      auth: { OPENAI_API_KEY: 'k' },
+    }), {});
+    assert.strictEqual(chat.importable, false);
+    assert.ok(/responses/.test(chat.reason));
+  });
+
+  await test('store: CRUD, DPAPI fallback, bindings and sanitization', () => {
+    const dir = tmpDir('store');
+    const store = new ProviderStore({ dataDir: dir });
+    store.addProvider({ name: 'Relay A', baseUrl: 'https://a.example/', apiKey: 'sk-secret-a' });
+    const id = store.providers[0].id;
+    assert.strictEqual(store.providers[0].baseUrl, 'https://a.example');
+    assert.throws(() => store.addProvider({ name: '', baseUrl: 'https://a', apiKey: 'k' }));
+    assert.throws(() => store.addProvider({ name: 'x', baseUrl: 'ftp://a', apiKey: 'k' }));
+    const thread = '11111111-2222-3333-4444-555555555555';
+    store.bindThread(thread, id);
+    store.setDefaultProvider(id);
+    const reloaded = new ProviderStore({ dataDir: dir });
+    assert.strictEqual(reloaded.getProvider(id).key, 'sk-secret-a');
+    assert.strictEqual(reloaded.getBinding(thread), id);
+    assert.strictEqual(reloaded.defaultProviderId, id);
+    const raw = fs.readFileSync(path.join(dir, 'providers.json'), 'utf8');
+    assert.ok(!raw.includes('sk-secret-a'), 'key must be encrypted at rest');
+    const ui = reloaded.sanitizeForUi();
+    assert.ok(!JSON.stringify(ui).includes('sk-secret-a'));
+    assert.strictEqual(ui[0].maskedKey, 'sk-s…et-a');
+    reloaded.deleteProvider(id);
+    assert.strictEqual(reloaded.getBinding(thread), '');
+    assert.strictEqual(reloaded.defaultProviderId, '__original__');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('router: thread id extraction and route resolution', () => {
+    assert.strictEqual(router.extractThreadId({ 'x-codex-turn-metadata': JSON.stringify({ thread_id: 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE' }) }), 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+    assert.strictEqual(router.extractThreadId({ 'x-codex-turn-metadata': Buffer.from(JSON.stringify({ thread_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' })).toString('base64') }), 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+    assert.strictEqual(router.extractThreadId({ session_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }), 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+    assert.strictEqual(router.extractThreadId({
+      'x-codex-turn-metadata': JSON.stringify({ thread_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }),
+      session_id: '11111111-2222-3333-4444-555555555555',
+    }), 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+    assert.strictEqual(router.extractThreadId({ 'x-codex-thread-id': 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE' }), 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+    assert.strictEqual(router.extractThreadId({}), '');
+    const dir = tmpDir('router');
+    const store = new ProviderStore({ dataDir: dir });
+    const orig = { id: '__original__', name: 'orig', kind: 'api_key', baseUrl: 'https://orig', key: 'k0' };
+    const other = store.addProvider({ name: 'Other', baseUrl: 'https://other', apiKey: 'k1' });
+    store.setRuntimeProviders(orig, []);
+    const thread = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    let r = router.resolveRoute(store, { session_id: thread });
+    assert.strictEqual(r.providerId, '__original__');
+    store.bindThread(thread, other.id);
+    r = router.resolveRoute(store, { session_id: thread });
+    assert.strictEqual(r.providerId, other.id);
+    assert.strictEqual(r.provider.baseUrl, 'https://other');
+    r = router.resolveRoute(store, { session_id: '99999999-2222-3333-4444-555555555555' });
+    assert.strictEqual(r.providerId, '__original__');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('gateway: per-conversation routing, key rewrite, query, SSE streaming', async () => {
+    const seen = [];
+    const upstreamA = http.createServer((req, res) => {
+      seen.push({ server: 'A', url: req.url, auth: req.headers.authorization, account: req.headers['chatgpt-account-id'], extra: req.headers['x-extra'] });
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      res.write('data: one\n\n');
+      setTimeout(() => { res.write('data: two\n\n'); res.end('data: [DONE]\n\n'); }, 50);
+    });
+    const upstreamB = http.createServer((req, res) => {
+      seen.push({ server: 'B', url: req.url, auth: req.headers.authorization, account: req.headers['chatgpt-account-id'] });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":"B"}');
+    });
+    await new Promise((r) => upstreamA.listen(0, '127.0.0.1', r));
+    await new Promise((r) => upstreamB.listen(0, '127.0.0.1', r));
+    const portA = upstreamA.address().port;
+    const portB = upstreamB.address().port;
+    const dir = tmpDir('gw');
+    const store = new ProviderStore({ dataDir: dir });
+    const orig = { id: '__original__', name: 'orig', kind: 'api_key', baseUrl: `http://127.0.0.1:${portA}/base`, key: 'k-orig', query: { apiVersion: 'v1' }, headers: { 'x-extra': 'orig' } };
+    const b = store.addProvider({ name: 'B', baseUrl: `http://127.0.0.1:${portB}`, apiKey: 'k-b' });
+    store.setRuntimeProviders(orig, []);
+    const threadA = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const threadB = '11111111-2222-3333-4444-555555555555';
+    store.bindThread(threadB, b.id);
+    const gateway = createGateway({
+      port: 0,
+      token: 'tok',
+      resolveRoute: (headers) => router.resolveRoute(store, headers),
+    });
+    // gateway uses fixed port; find a free one first.
+    const free = http.createServer(); await new Promise((r) => free.listen(0, '127.0.0.1', r)); const gwPort = free.address().port; await new Promise((r) => free.close(r));
+    const gw = createGateway({ port: gwPort, token: 'tok', resolveRoute: (headers) => router.resolveRoute(store, headers) });
+    const startRes = await gw.start();
+    assert.strictEqual(startRes.ok, true, startRes.error);
+
+    const call = (thread, extraHeaders) => new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1', port: gwPort, path: '/tok/responses?stream=true', method: 'POST',
+        headers: Object.assign({ 'content-type': 'application/json', 'x-codex-turn-metadata': JSON.stringify({ thread_id: thread }), authorization: 'Bearer incoming' }, extraHeaders || {}),
+      }, (res) => { let body = ''; res.on('data', (c) => body += c); res.on('end', () => resolve({ status: res.statusCode, body })); });
+      req.on('error', reject);
+      req.end('{"input":"hi"}');
+    });
+
+    const ra = await call(threadA);
+    assert.strictEqual(ra.status, 200);
+    assert.ok(ra.body.includes('data: one') && ra.body.includes('data: two'));
+    assert.strictEqual(seen[0].server, 'A');
+    assert.strictEqual(seen[0].url, '/base/responses?apiVersion=v1&stream=true');
+    assert.strictEqual(seen[0].auth, 'Bearer k-orig');
+    assert.strictEqual(seen[0].extra, 'orig');
+
+    const rb = await call(threadB, { 'chatgpt-account-id': 'acc-1' });
+    assert.strictEqual(rb.status, 200);
+    assert.strictEqual(rb.body, '{"ok":"B"}');
+    assert.strictEqual(seen[1].server, 'B');
+    assert.strictEqual(seen[1].auth, 'Bearer k-b');
+    assert.strictEqual(seen[1].account, undefined);
+
+    const bad = await new Promise((resolve) => {
+      const req = http.request({ host: '127.0.0.1', port: gwPort, path: '/wrong/responses', method: 'POST' }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+      req.end('x');
+    });
+    assert.strictEqual(bad, 404);
+
+    await gw.stop();
+    await new Promise((r) => upstreamA.close(r));
+    await new Promise((r) => upstreamB.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('router: last switched provider becomes default for new conversations', () => {
+    const dir = tmpDir('router-default');
+    const store = new ProviderStore({ dataDir: dir });
+    const orig = { id: '__original__', name: 'orig', kind: 'api_key', baseUrl: 'https://orig', key: 'k0' };
+    const extra = { id: 'cfg:extra', name: 'extra', kind: 'api_key', baseUrl: 'https://extra', key: 'kx', source: 'config' };
+    const a = store.addProvider({ name: 'A', baseUrl: 'https://a', apiKey: 'k-a' });
+    const b = store.addProvider({ name: 'B', baseUrl: 'https://b', apiKey: 'k-b' });
+    store.setRuntimeProviders(orig, [extra]);
+    const t1 = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const t2 = '11111111-2222-3333-4444-555555555555';
+    const t3 = '99999999-2222-3333-4444-555555555555';
+
+    // Mimics plugin.js bindThread: switching a conversation also makes it the new-conversation default.
+    store.bindThread(t1, a.id);
+    store.setDefaultProvider(a.id);
+    assert.strictEqual(router.resolveRoute(store, { session_id: t2 }).providerId, a.id);
+
+    store.bindThread(t2, b.id);
+    store.setDefaultProvider(b.id);
+    assert.strictEqual(router.resolveRoute(store, { session_id: t1 }).providerId, a.id, 'bound conversation keeps its own provider');
+    assert.strictEqual(router.resolveRoute(store, { session_id: t2 }).providerId, b.id);
+    assert.strictEqual(router.resolveRoute(store, { session_id: t3 }).providerId, b.id, 'new conversation follows last switched provider');
+
+    // Runtime config.toml candidates can also be selected as the default.
+    store.bindThread(t2, 'cfg:extra');
+    store.setDefaultProvider('cfg:extra');
+    assert.strictEqual(router.resolveRoute(store, { session_id: t3 }).providerId, 'cfg:extra');
+    assert.strictEqual(router.resolveRoute(store, { session_id: t1 }).providerId, a.id);
+
+    // Reset a binding -> falls back to the current default (last used).
+    store.bindThread(t1, '');
+    assert.strictEqual(router.resolveRoute(store, { session_id: t1 }).providerId, 'cfg:extra');
+
+    const reloaded = new ProviderStore({ dataDir: dir });
+    assert.strictEqual(reloaded.defaultProviderId, 'cfg:extra');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('ui/runtime: bind requires stopped conversation, confirm modal, default tracking', () => {
+    const ui = fs.readFileSync(path.join(RT, 'ui.js'), 'utf8');
+    const plugin = fs.readFileSync(path.join(RT, 'plugin.js'), 'utf8');
+    const css = fs.readFileSync(path.join(RT, 'ui.css'), 'utf8');
+    assert.ok(ui.includes('cp-modal') && css.includes('#cp-modal'), 'confirm modal must exist');
+    assert.ok(ui.includes('openBindConfirm') && ui.includes('data-cp-confirm="ok"'), 'modal confirm wiring');
+    assert.ok(ui.includes('当前对话正在生成中，停止后才能切换供应商'), 'ui running guard');
+    assert.ok(ui.includes('新对话默认（上次使用）'), 'default label');
+    assert.ok(plugin.includes('当前对话正在生成中，请等待对话停止后再切换供应商'), 'backend running guard');
+    assert.ok(plugin.includes('s.setDefaultProvider(providerId)'), 'switching also updates new-conversation default');
+  });
+
+  await test('gateway: concurrent conversations stream independently to different providers', async () => {
+    let active = 0;
+    let maxActive = 0;
+    const hits = [];
+    const makeServer = (tag, firstDelay, secondDelay) => http.createServer((req, res) => {
+      active++; maxActive = Math.max(maxActive, active);
+      hits.push({ tag, auth: req.headers.authorization });
+      res.on('close', () => { active--; });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${tag}:first\n\n`);
+      setTimeout(() => res.write(`data: ${tag}:second\n\n`), firstDelay);
+      setTimeout(() => res.end('data: [DONE]\n\n'), secondDelay);
+    });
+    const upA = makeServer('A', 120, 220);
+    const upB = makeServer('B', 60, 140);
+    await new Promise((r) => upA.listen(0, '127.0.0.1', r));
+    await new Promise((r) => upB.listen(0, '127.0.0.1', r));
+    const dir = tmpDir('gw-concurrent');
+    const store = new ProviderStore({ dataDir: dir });
+    const a = store.addProvider({ name: 'A', baseUrl: `http://127.0.0.1:${upA.address().port}`, apiKey: 'key-a' });
+    const b = store.addProvider({ name: 'B', baseUrl: `http://127.0.0.1:${upB.address().port}`, apiKey: 'key-b' });
+    store.setRuntimeProviders({ id: '__original__', name: 'orig', kind: 'api_key', baseUrl: 'http://127.0.0.1:1', key: 'k' }, []);
+    const tA = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const tB = '11111111-2222-3333-4444-555555555555';
+    const tC = '99999999-2222-3333-4444-555555555555';
+    store.bindThread(tA, a.id);
+    store.bindThread(tB, b.id);
+    const freeSrv = http.createServer(); await new Promise((r) => freeSrv.listen(0, '127.0.0.1', r)); const port = freeSrv.address().port; await new Promise((r) => freeSrv.close(r));
+    const gw = createGateway({ port, token: 'tok', resolveRoute: (h) => router.resolveRoute(store, h) });
+    assert.strictEqual((await gw.start()).ok, true);
+
+    const call = (thread) => new Promise((resolve, reject) => {
+      const chunks = [];
+      const started = Date.now();
+      const req = http.request({
+        host: '127.0.0.1', port, path: '/tok/responses', method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-codex-turn-metadata': JSON.stringify({ thread_id: thread }) },
+      }, (res) => res.on('data', (c) => chunks.push({ at: Date.now() - started, text: c.toString() })).on('end', () => resolve({ status: res.statusCode, chunks })));
+      req.on('error', reject);
+      req.end('{}');
+    });
+    const [ra, rb] = await Promise.all([call(tA), call(tB)]);
+    assert.strictEqual(ra.status, 200);
+    assert.strictEqual(rb.status, 200);
+    const bodyA = ra.chunks.map((c) => c.text).join('');
+    const bodyB = rb.chunks.map((c) => c.text).join('');
+    assert.ok(bodyA.includes('data: A:first') && bodyA.includes('data: A:second') && bodyA.includes('[DONE]'));
+    assert.ok(bodyB.includes('data: B:first') && bodyB.includes('data: B:second') && bodyB.includes('[DONE]'));
+    assert.ok(maxActive >= 2, 'both upstream streams must be in flight at the same time');
+    assert.strictEqual(hits.find((h) => h.tag === 'A').auth, 'Bearer key-a');
+    assert.strictEqual(hits.find((h) => h.tag === 'B').auth, 'Bearer key-b');
+    // Streaming must not buffer the whole upstream response.
+    assert.ok(ra.chunks.length >= 2 && ra.chunks[0].at < ra.chunks[ra.chunks.length - 1].at, 'SSE chunks arrive incrementally');
+    // An unbound conversation uses the last switched default (B).
+    store.setDefaultProvider(b.id);
+    const rc = await call(tC);
+    assert.ok(rc.chunks.map((c) => c.text).join('').includes('data: B:first'));
+
+    await gw.stop();
+    await new Promise((r) => upA.close(r));
+    await new Promise((r) => upB.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('speed: TurnMeter rolling rate and batch proration', () => {
+    const m = new TurnMeter('t1');
+    const t0 = Date.parse('2026-12-16T10:00:00Z');
+    const ev = (type, extra, ms) => Object.assign({ timestamp: new Date(t0 + ms).toISOString(), type: 'event_msg', payload: Object.assign({ type }, extra || {}) }, {});
+    m.accept(ev('task_started', { turn_id: 'turn1' }, 0));
+    assert.strictEqual(m.running, true);
+    assert.strictEqual(m.sampled, false);
+    m.accept(ev('token_count', { info: { total_token_usage: { output_tokens: 100 }, last_token_usage: { output_tokens: 100 } } }, 10000));
+    assert.strictEqual(m.output, 100);
+    assert.strictEqual(m.sampled, true);
+    // 100 tokens over 10 seconds -> 10 tok/s within the first 60s window.
+    assert.ok(Math.abs(m.rate(t0 + 10000) - 10) < 0.001);
+    m.accept(ev('token_count', { info: { total_token_usage: { output_tokens: 250 }, last_token_usage: { output_tokens: 150 } } }, 20000));
+    assert.strictEqual(m.output, 250);
+    assert.ok(Math.abs(m.rate(t0 + 20000) - 12.5) < 0.001);
+    m.accept(ev('task_complete', { turn_id: 'turn1' }, 25000));
+    assert.strictEqual(m.running, false);
+    assert.strictEqual(m.rate(t0 + 30000), 0);
+  });
+
+  await test('speed: SpeedMeter reads rollout increments from disk', () => {
+    const dir = tmpDir('speed');
+    const now = Date.now();
+    const d = new Date(now);
+    const folder = path.join(dir, 'sessions', String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'));
+    fs.mkdirSync(folder, { recursive: true });
+    const thread = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const file = path.join(folder, `rollout-2026-12-16T10-00-00-${thread}.jsonl`);
+    const ts = (ms) => new Date(ms).toISOString();
+    const lines = [
+      JSON.stringify({ timestamp: ts(now - 12000), type: 'session_meta', payload: { id: thread } }),
+      JSON.stringify({ timestamp: ts(now - 11000), type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn1' } }),
+      JSON.stringify({ timestamp: ts(now - 8000), type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { output_tokens: 120 }, last_token_usage: { output_tokens: 120 } } } }),
+    ];
+    fs.writeFileSync(file, lines.slice(0, 2).join('\n') + '\n');
+    const meter = new SpeedMeter(dir);
+    meter.poll(now);
+    // No token_count yet -> running but not sampled.
+    let snap = meter.snapshot(now);
+    assert.strictEqual(snap[thread].running, true);
+    assert.strictEqual(snap[thread].sampled, false);
+    // Append a partial line: must not be consumed until newline arrives.
+    fs.appendFileSync(file, lines[2].slice(0, 40));
+    meter.poll(now);
+    snap = meter.snapshot(now);
+    assert.strictEqual(snap[thread].sampled, false);
+    fs.appendFileSync(file, lines[2].slice(40) + '\n');
+    meter.poll(now);
+    snap = meter.snapshot(now);
+    assert.strictEqual(snap[thread].sampled, true);
+    assert.strictEqual(snap[thread].output, 120);
+    // 120 tokens reported 3s into an 11s-old turn, rolling average over the turn span.
+    assert.ok(Math.abs(snap[thread].rate - 120 / 11) < 0.01, 'rate=' + snap[thread].rate);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  console.log(`\n${passed} passed, ${failures.length} failed`);
+  if (failures.length) process.exit(1);
+})();

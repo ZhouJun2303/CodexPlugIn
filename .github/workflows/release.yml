@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  # 手动触发：用于云端构建发布，或本地 publish.bat 发布后补充上传。
+  # 本地发布流程（publish.bat）会直接创建 GitHub Release，因此这里不再监听 tag push，避免重复发布。
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag (e.g. v1.0.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: refs/tags/${{ github.event.inputs.tag }}
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+
+      - name: Resolve tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) { throw "release tag is empty" }
+          "TAG=$tag" >> $env:GITHUB_ENV
+          "VERSION=$($tag.TrimStart('v'))" >> $env:GITHUB_ENV
+
+      - name: Check version fields
+        run: node scripts/check-versions.mjs --tag "$env:TAG"
+
+      - name: Build modifier
+        run: dotnet build CodexPlugIn.sln -c Release
+
+      - name: Runtime unit tests
+        run: node tests/runtime.test.js
+
+      - name: Update integration tests
+        run: node tests/update.test.js
+
+      - name: Publish single-file exe
+        run: dotnet publish src\CodexPlugIn.App\CodexPlugIn.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+
+      - name: Write release manifest
+        run: node scripts/write-latest.mjs --version "$env:VERSION" --tag "$env:TAG" --exe publish\CodexPlugIn.exe --out publish\latest.json --sums publish\SHA256SUMS.txt --notes-out publish\release-notes.md
+
+      - name: Update release branch manifest
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin release 2>$null
+          if ($LASTEXITCODE -eq 0) { git checkout -B release FETCH_HEAD } else { git checkout -B release }
+          Copy-Item publish\latest.json latest.json -Force
+          git add latest.json
+          if (-not (git diff --cached --quiet)) { git commit -m "chore: release $env:VERSION" }
+          git push origin release
+
+      - name: Create or update GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$env:TAG" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$env:TAG" publish\CodexPlugIn.exe publish\latest.json publish\SHA256SUMS.txt --clobber
+            gh release edit "$env:TAG" --title "CodexPlugIn $env:VERSION" --notes-file publish\release-notes.md
+          } else {
+            gh release create "$env:TAG" publish\CodexPlugIn.exe publish\latest.json publish\SHA256SUMS.txt --title "CodexPlugIn $env:VERSION" --notes-file publish\release-notes.md
+          }

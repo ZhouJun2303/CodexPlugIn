@@ -1,0 +1,271 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const util = require('./util');
+
+const ORIGINAL_ID = '__original__';
+
+function validateProviderInput(input, options) {
+  const requireKey = !options || options.requireKey !== false;
+  const name = String((input && input.name) || '').trim();
+  if (!name) throw new Error('请填写供应商名称');
+  if (name.length > 80) throw new Error('供应商名称过长');
+  const baseUrl = String((input && input.baseUrl) || '').trim().replace(/\/+$/, '');
+  let url;
+  try { url = new URL(baseUrl); } catch (_) { throw new Error('请填写有效的 http/https 服务地址'); }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('服务地址必须以 http:// 或 https:// 开头');
+  if (url.username || url.password) throw new Error('服务地址不能包含用户名或密码');
+  if (url.hash) throw new Error('服务地址不能包含 # 片段');
+  const apiKey = String((input && input.apiKey) || '').trim();
+  if (requireKey && !apiKey) throw new Error('请填写 API Key');
+  if (/[\x00-\x1f\x7f]/.test(apiKey)) throw new Error('API Key 包含无效字符');
+  const cleanMap = (obj) => {
+    const out = {};
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      for (const [k, v] of Object.entries(obj)) {
+        const key = String(k).trim();
+        if (!key) continue;
+        if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') continue;
+        out[key] = String(v);
+      }
+    }
+    return out;
+  };
+  return { name, baseUrl, apiKey, headers: cleanMap(input && input.headers), query: cleanMap(input && input.query) };
+}
+
+function maskKey(key) {
+  if (!key) return '';
+  if (key.length <= 8) return '••••';
+  return `${key.slice(0, 4)}…${key.slice(-4)}`;
+}
+
+class ProviderStore {
+  constructor(options = {}) {
+    this.dataDir = options.dataDir || util.DATA_DIR;
+    this.safeStorage = options.safeStorage || null;
+    this.providersFile = path.join(this.dataDir, 'providers.json');
+    this.bindingsFile = path.join(this.dataDir, 'bindings.json');
+    this.settingsFile = path.join(this.dataDir, 'settings.json');
+    this.providers = [];
+    this.bindings = {};
+    this.settings = { hudVisible: true, entrySpeedVisible: true };
+    this.defaultProviderId = ORIGINAL_ID;
+    this.runtimeProviders = [];
+    this.load();
+  }
+
+  load() {
+    const data = util.readJson(this.providersFile, null);
+    if (data && typeof data === 'object') {
+      this.defaultProviderId = typeof data.defaultProviderId === 'string' ? data.defaultProviderId : ORIGINAL_ID;
+      if (Array.isArray(data.providers)) {
+        for (const item of data.providers) {
+          if (!item || typeof item !== 'object' || typeof item.id !== 'string') continue;
+          this.providers.push({
+            id: item.id,
+            name: typeof item.name === 'string' && item.name ? item.name : item.id,
+            kind: 'api_key',
+            source: typeof item.source === 'string' ? item.source : 'manual',
+            baseUrl: typeof item.baseUrl === 'string' ? item.baseUrl : '',
+            key: this._decryptKey(typeof item.key === 'string' ? item.key : ''),
+            headers: util.isPlainObject(item.headers) ? item.headers : {},
+            query: util.isPlainObject(item.query) ? item.query : {},
+          });
+        }
+      }
+    }
+    const bindings = util.readJson(this.bindingsFile, null);
+    if (bindings && util.isPlainObject(bindings.threads)) {
+      for (const [thread, providerId] of Object.entries(bindings.threads)) {
+        if (typeof thread === 'string' && typeof providerId === 'string') this.bindings[thread.toLowerCase()] = providerId;
+      }
+    }
+    const settings = util.readJson(this.settingsFile, null);
+    if (settings && util.isPlainObject(settings)) {
+      if (typeof settings.hudVisible === 'boolean') this.settings.hudVisible = settings.hudVisible;
+      if (typeof settings.entrySpeedVisible === 'boolean') this.settings.entrySpeedVisible = settings.entrySpeedVisible;
+    }
+  }
+
+  _encryptKey(key) {
+    if (!key) return '';
+    try {
+      if (this.safeStorage && this.safeStorage.isEncryptionAvailable()) {
+        return 'enc:' + this.safeStorage.encryptString(key).toString('base64');
+      }
+    } catch (_) { /* fall through */ }
+    return 'b64:' + Buffer.from(key, 'utf8').toString('base64');
+  }
+
+  _decryptKey(stored) {
+    if (!stored) return '';
+    try {
+      if (stored.startsWith('enc:')) {
+        if (!this.safeStorage) return '';
+        return this.safeStorage.decryptString(Buffer.from(stored.slice(4), 'base64'));
+      }
+      if (stored.startsWith('b64:')) return Buffer.from(stored.slice(4), 'base64').toString('utf8');
+    } catch (_) { return ''; }
+    return stored;
+  }
+
+  saveProviders() {
+    const out = this.providers.map((p) => ({
+      id: p.id,
+      name: p.name,
+      source: p.source,
+      baseUrl: p.baseUrl,
+      key: this._encryptKey(p.key),
+      headers: p.headers || {},
+      query: p.query || {},
+    }));
+    util.writeJsonAtomic(this.providersFile, { version: 1, defaultProviderId: this.defaultProviderId, providers: out });
+  }
+
+  saveBindings() {
+    util.writeJsonAtomic(this.bindingsFile, { version: 1, threads: this.bindings });
+  }
+
+  saveSettings() {
+    util.writeJsonAtomic(this.settingsFile, this.settings);
+  }
+
+  setRuntimeProviders(original, candidates) {
+    const list = [];
+    if (original) list.push(original);
+    for (const c of candidates || []) list.push(c);
+    this.runtimeProviders = list;
+  }
+
+  allProviders() {
+    return [...this.runtimeProviders, ...this.providers];
+  }
+
+  getProvider(id) {
+    if (!id) return null;
+    if (id === ORIGINAL_ID) return this.runtimeProviders.find((p) => p.id === ORIGINAL_ID) || null;
+    return this.providers.find((p) => p.id === id) || this.runtimeProviders.find((p) => p.id === id) || null;
+  }
+
+  addProvider(input) {
+    const v = validateProviderInput(input, { requireKey: true });
+    const provider = {
+      id: 'p-' + crypto.randomBytes(5).toString('hex'),
+      name: v.name,
+      kind: 'api_key',
+      source: 'manual',
+      baseUrl: v.baseUrl,
+      key: v.apiKey,
+      headers: v.headers,
+      query: v.query,
+    };
+    this.providers.push(provider);
+    this.saveProviders();
+    return provider;
+  }
+
+  updateProvider(id, patch) {
+    const provider = this.providers.find((p) => p.id === id);
+    if (!provider) throw new Error('供应商不存在');
+    const merged = {
+      name: patch && patch.name !== undefined ? patch.name : provider.name,
+      baseUrl: patch && patch.baseUrl !== undefined ? patch.baseUrl : provider.baseUrl,
+      apiKey: patch && typeof patch.apiKey === 'string' && patch.apiKey.trim() ? patch.apiKey : provider.key,
+      headers: patch && patch.headers !== undefined ? patch.headers : provider.headers,
+      query: patch && patch.query !== undefined ? patch.query : provider.query,
+    };
+    const v = validateProviderInput(merged, { requireKey: true });
+    provider.name = v.name;
+    provider.baseUrl = v.baseUrl;
+    provider.key = v.apiKey;
+    provider.headers = v.headers;
+    provider.query = v.query;
+    this.saveProviders();
+    return provider;
+  }
+
+  upsertImported(input) {
+    const v = validateProviderInput(input, { requireKey: true });
+    let provider = this.providers.find((p) => p.id === input.id);
+    if (!provider) {
+      provider = { id: input.id, kind: 'api_key', source: input.source || 'ccswitch' };
+      this.providers.push(provider);
+    }
+    provider.name = v.name;
+    provider.baseUrl = v.baseUrl;
+    provider.key = v.apiKey;
+    provider.headers = v.headers;
+    provider.query = v.query;
+    if (input.source) provider.source = input.source;
+    this.saveProviders();
+    return provider;
+  }
+
+  deleteProvider(id) {
+    const before = this.providers.length;
+    this.providers = this.providers.filter((p) => p.id !== id);
+    if (this.providers.length === before) throw new Error('供应商不存在');
+    for (const [thread, providerId] of Object.entries(this.bindings)) {
+      if (providerId === id) delete this.bindings[thread];
+    }
+    if (this.defaultProviderId === id) this.defaultProviderId = ORIGINAL_ID;
+    this.saveProviders();
+    this.saveBindings();
+  }
+
+  setDefaultProvider(id) {
+    if (id !== ORIGINAL_ID && !this.getProvider(id)) throw new Error('供应商不存在');
+    this.defaultProviderId = id;
+    this.saveProviders();
+  }
+
+  getBinding(threadId) {
+    if (!threadId) return '';
+    return this.bindings[String(threadId).toLowerCase()] || '';
+  }
+
+  bindThread(threadId, providerId) {
+    const thread = String(threadId || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(thread)) throw new Error('当前对话 ID 无效');
+    if (!providerId) {
+      delete this.bindings[thread];
+      this.saveBindings();
+      return;
+    }
+    if (!this.getProvider(providerId)) throw new Error('供应商不存在');
+    this.bindings[thread] = providerId;
+    this.saveBindings();
+  }
+
+  setPrefs(patch) {
+    if (patch && typeof patch.hudVisible === 'boolean') this.settings.hudVisible = patch.hudVisible;
+    if (patch && typeof patch.entrySpeedVisible === 'boolean') this.settings.entrySpeedVisible = patch.entrySpeedVisible;
+    this.saveSettings();
+  }
+
+  sanitizeForUi() {
+    return this.allProviders().map((p) => {
+      let masked = '';
+      if (p.kind === 'api_key') masked = maskKey(p.key || '');
+      let host = '';
+      try { host = new URL(p.baseUrl).host; } catch (_) { host = p.baseUrl; }
+      return {
+        id: p.id,
+        name: p.name,
+        kind: p.kind,
+        source: p.source || 'manual',
+        baseUrl: p.baseUrl,
+        host,
+        wireApi: p.wireApi || '',
+        maskedKey: masked,
+        isOriginal: p.id === ORIGINAL_ID,
+        isDefault: p.id === this.defaultProviderId,
+      };
+    });
+  }
+}
+
+module.exports = { ProviderStore, validateProviderInput, maskKey, ORIGINAL_ID };

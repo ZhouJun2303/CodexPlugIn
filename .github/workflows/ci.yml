@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+
+      - name: Check version fields
+        run: node scripts/check-versions.mjs
+
+      - name: Build modifier
+        run: dotnet build CodexPlugIn.sln -c Release
+
+      - name: Runtime unit tests
+        run: node tests/runtime.test.js
+
+      - name: Update integration tests
+        run: node tests/update.test.js
+
+      - name: Modifier self-test
+        run: dotnet src\CodexPlugIn.App\bin\Release\net9.0-windows\win-x64\CodexPlugIn.dll --self-test

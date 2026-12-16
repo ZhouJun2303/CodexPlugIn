@@ -1,0 +1,24 @@
+(function () {
+  'use strict';
+  try {
+    const fs = require('fs');
+    const path = require('path');
+    const os = require('os');
+    const argv = process.argv.slice(1);
+    if (argv.some((a) => typeof a === 'string' && a.startsWith('--user-data-dir'))) return;
+    const home = os.homedir();
+    const envHome = (process.env.CODEX_HOME || '').trim();
+    if (envHome) {
+      const resolved = path.resolve(envHome).toLowerCase();
+      const def = path.resolve(home, '.codex').toLowerCase();
+      if (resolved !== def) return;
+    }
+    const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    const dataDir = path.join(local, 'CodexPlugIn');
+    const devEntry = path.join(dataDir, 'dev', 'plugin.js');
+    const entry = fs.existsSync(devEntry) ? devEntry : path.join(__dirname, 'plugin.js');
+    require(entry).start();
+  } catch (e) {
+    try { console.error('[codex-plugin] bootstrap failed:', (e && e.stack) || e); } catch (_) { /* ignore */ }
+  }
+})();

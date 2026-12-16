@@ -1,0 +1,457 @@
+using System.IO;
+using System.Text;
+
+namespace CodexPlugIn.Core;
+
+public sealed class OperationResult
+{
+    public bool Ok { get; set; }
+    public string Message { get; set; } = "";
+    public List<string> Lines { get; set; } = new();
+
+    public static OperationResult Success(string message, List<string>? lines = null)
+        => new() { Ok = true, Message = message, Lines = lines ?? new List<string>() };
+
+    public static OperationResult Failure(string message, List<string>? lines = null)
+        => new() { Ok = false, Message = message, Lines = lines ?? new List<string>() };
+}
+
+public sealed class InjectOptions
+{
+    public IReadOnlyList<string>? OverrideDirectories { get; set; }
+    public IReadOnlyCollection<string>? TargetIds { get; set; }
+    public bool SkipPolicy { get; set; }
+}
+
+public static class Injector
+{
+    public static OperationResult Inject(InjectOptions? options = null)
+    {
+        options ??= new InjectOptions();
+        var lines = new List<string>();
+        void L(string m) { lines.Add(m); }
+        try
+        {
+            var state = PatchStateStore.Load() ?? new PatchState();
+            var installs = PackageLocator.Locate(state, options.OverrideDirectories);
+            if (installs.Count == 0)
+            {
+                string msg = "未检测到 Codex 桌面端安装（OpenAI.Codex）。";
+                ModifierLog.Warn(msg);
+                return OperationResult.Failure(msg, lines);
+            }
+            if (CodexProcesses.IsAppRunning(installs.Select(i => i.ExePath)))
+            {
+                string msg = "Codex 正在运行，请先退出 Codex 后再注入。";
+                ModifierLog.Warn(msg);
+                return OperationResult.Failure(msg, lines);
+            }
+
+            var targets = installs.Where(i => i.State == InstallState.Ready &&
+                (options.TargetIds == null || options.TargetIds.Contains(i.Id))).ToList();
+            var already = installs.Where(i => i.State == InstallState.Injected).ToList();
+
+            foreach (var inst in installs.Where(i => i.State != InstallState.Ready && i.State != InstallState.Injected))
+                L($"跳过 {inst.DisplayName}：{inst.StateLabel} — {inst.Reason}");
+            foreach (var inst in already)
+                L($"已注入，无需重复操作：{inst.DisplayName}");
+
+            if (targets.Count == 0)
+            {
+                string msg = already.Count > 0
+                    ? "检测到的受支持 Codex 安装均已注入；如需重新注入请先执行一键恢复。"
+                    : "没有可注入的受支持安装：" + string.Join("；", installs.Select(i => $"{i.DisplayName}: {i.Reason}"));
+                ModifierLog.Warn(msg);
+                return OperationResult.Failure(msg, lines);
+            }
+
+            ModifierLog.Info($"开始注入，目标 {targets.Count} 个安装");
+            foreach (var inst in targets) ModifierLog.Info("目标：" + inst.DisplayName + " -> " + inst.InstallLocation);
+
+            int okCount = 0;
+            var errors = new List<string>();
+            foreach (var target in targets)
+            {
+                try
+                {
+                    var rec = InjectOne(target, state, L);
+                    state.Installs.RemoveAll(r => SameInstall(r, rec));
+                    state.Installs.Add(rec);
+                    PatchStateStore.Save(state);
+                    okCount++;
+                    L($"已注入：{target.DisplayName}（app.asar {Short(rec.PatchedAsarSha256)} / ChatGPT.exe {Short(rec.PatchedExeSha256)}）");
+                }
+                catch (Exception ex)
+                {
+                    ModifierLog.Error($"注入失败 {target.DisplayName}：{ex}");
+                    L($"注入失败：{target.DisplayName} — {ex.Message}");
+                    errors.Add($"{target.DisplayName}: {ex.Message}");
+                }
+            }
+
+            var policyErrors = new List<string>();
+            if (okCount > 0 && !options.SkipPolicy)
+            {
+                try
+                {
+                    if (state.Policy == null)
+                    {
+                        state.Policy = PolicyHelper.CaptureAndApply();
+                        PatchStateStore.Save(state);
+                        L($"已设置更新屏蔽策略：HKLM\\{PolicyHelper.SubKeyPath}\\{PolicyHelper.ValueName} = {PolicyHelper.BlockedValue}（{PolicyHelper.Describe(state.Policy)}）");
+                    }
+                    else
+                    {
+                        PolicyHelper.ForceBlocked();
+                        L($"已确认更新屏蔽策略生效（{PolicyHelper.Describe(state.Policy)}）");
+                    }
+                    ModifierLog.Info($"更新屏蔽策略已生效（{PolicyHelper.Describe(state.Policy)}）");
+                }
+                catch (Exception ex)
+                {
+                    string msg = "设置更新屏蔽策略失败：" + ex.Message;
+                    ModifierLog.Error(msg + " " + ex);
+                    L(msg);
+                    policyErrors.Add(msg);
+                }
+            }
+
+            if (errors.Count == 0 && policyErrors.Count == 0)
+                return OperationResult.Success($"注入成功（{okCount} 个安装）。关闭并重新启动 Codex 后生效；之后每次启动都会自动生效。", lines);
+            var allErrors = errors.Concat(policyErrors).ToList();
+            return OperationResult.Failure($"注入未完全成功：成功 {okCount} 个，失败 {errors.Count + policyErrors.Count} 项。{string.Join("；", allErrors)}", lines);
+        }
+        catch (Exception ex)
+        {
+            ModifierLog.Error("注入异常：" + ex);
+            return OperationResult.Failure("注入异常：" + ex.Message, lines);
+        }
+    }
+
+    private static InstalledPatchRecord InjectOne(CodexInstallation inst, PatchState state, Action<string> L)
+    {
+        var manifest = inst.Manifest ?? throw new InvalidOperationException("没有匹配的版本清单");
+        L($"读取并校验原始文件：{inst.DisplayName}");
+        byte[] origAsar = File.ReadAllBytes(inst.AsarPath);
+        byte[] origExe = File.ReadAllBytes(inst.ExePath);
+        string asarSha = AsarUtil.Sha256Hex(origAsar);
+        string exeSha = AsarUtil.Sha256Hex(origExe);
+        if (asarSha != manifest.OriginalAsarSha256 || exeSha != manifest.OriginalExeSha256)
+            throw new InvalidOperationException("源文件哈希已变化，拒绝注入");
+
+        var runtimeFiles = RuntimeResources.LoadAll();
+        foreach (var req in RuntimeResources.RequiredFiles)
+        {
+            if (!runtimeFiles.ContainsKey(req) || runtimeFiles[req].Length == 0)
+                throw new InvalidOperationException("工具内嵌运行时资源缺失：" + req);
+        }
+
+        L("正在构建补丁（app.asar + Electron 完整性资源）…");
+        var built = PatchBuilder.Build(origAsar, origExe, manifest, runtimeFiles);
+
+        string safeId = SafeDirName(inst.Id);
+        string backupDir = Path.Combine(ModifierLog.DataDir, "backup", safeId);
+        string backupAsar = Path.Combine(backupDir, "app.asar");
+        string backupExe = Path.Combine(backupDir, "ChatGPT.exe");
+        Directory.CreateDirectory(backupDir);
+        WriteFileAtomic(backupAsar, origAsar);
+        WriteFileAtomic(backupExe, origExe);
+        L("已备份原始 app.asar 与 ChatGPT.exe 到 " + backupDir);
+
+        string asarSddl = AclHelper.CaptureSddl(inst.AsarPath);
+        string exeSddl = AclHelper.CaptureSddl(inst.ExePath);
+
+        var rec = new InstalledPatchRecord
+        {
+            Id = inst.Id,
+            Source = inst.Source,
+            PackageFullName = inst.PackageFullName,
+            PackageFamilyName = inst.PackageFamilyName,
+            Version = inst.Version,
+            InstallLocation = inst.InstallLocation,
+            AppDir = inst.AppDir,
+            ExePath = inst.ExePath,
+            AsarPath = inst.AsarPath,
+            BackupDir = backupDir,
+            BackupAsar = backupAsar,
+            BackupExe = backupExe,
+            ManifestId = manifest.Id,
+            OriginalAsarSha256 = asarSha,
+            OriginalExeSha256 = exeSha,
+            PatchedAsarSha256 = built.PatchedAsarSha256,
+            PatchedExeSha256 = built.PatchedExeSha256,
+            PatchedHeaderSha256 = built.NewHeaderSha256,
+            OriginalAsarSize = origAsar.LongLength,
+            OriginalExeSize = origExe.LongLength,
+            PatchedAsarSize = built.PatchedAsarSize,
+            PatchedExeSize = built.PatchedExeSize,
+            AsarSddl = asarSddl,
+            ExeSddl = exeSddl,
+            Status = "pending",
+        };
+
+        // Persist the pending record (with backups + ACL snapshot) before touching the installation.
+        state.Installs.RemoveAll(r => SameInstall(r, rec));
+        state.Installs.Add(rec);
+        PatchStateStore.Save(state);
+
+        bool asarTouched = false;
+        bool exeTouched = false;
+        try
+        {
+            L("写入 app.asar（修补后的体积 " + built.PatchedAsarSize + " 字节）…");
+            AclHelper.WithWriteAccess(inst.AsarPath, asarSddl, () => AclHelper.WriteInPlace(inst.AsarPath, built.PatchedAsar));
+            asarTouched = true;
+            VerifyOnDisk(inst.AsarPath, built.PatchedAsarSha256, "app.asar");
+
+            L("写入 ChatGPT.exe 完整性资源…");
+            AclHelper.WithWriteAccess(inst.ExePath, exeSddl, () => AclHelper.WriteInPlace(inst.ExePath, built.PatchedExe));
+            exeTouched = true;
+            VerifyOnDisk(inst.ExePath, built.PatchedExeSha256, "ChatGPT.exe");
+
+            VerifyAclRestored(inst.AsarPath, asarSddl, "app.asar", L);
+            VerifyAclRestored(inst.ExePath, exeSddl, "ChatGPT.exe", L);
+
+            rec.Status = "injected";
+            rec.InjectedAt = DateTime.UtcNow.ToString("o");
+            return rec;
+        }
+        catch
+        {
+            L("写入失败，正在回滚…");
+            try
+            {
+                if (asarTouched)
+                {
+                    AclHelper.WithWriteAccess(inst.AsarPath, asarSddl, () => AclHelper.WriteInPlace(inst.AsarPath, origAsar));
+                    VerifyOnDisk(inst.AsarPath, asarSha, "app.asar");
+                }
+            }
+            catch (Exception rex) { L("回滚 app.asar 失败：" + rex.Message); ModifierLog.Error("回滚 app.asar 失败：" + rex); }
+            try
+            {
+                if (exeTouched)
+                {
+                    AclHelper.WithWriteAccess(inst.ExePath, exeSddl, () => AclHelper.WriteInPlace(inst.ExePath, origExe));
+                    VerifyOnDisk(inst.ExePath, exeSha, "ChatGPT.exe");
+                }
+            }
+            catch (Exception rex) { L("回滚 ChatGPT.exe 失败：" + rex.Message); ModifierLog.Error("回滚 ChatGPT.exe 失败：" + rex); }
+
+            bool rolledBack = SafeHash(inst.AsarPath) == asarSha && SafeHash(inst.ExePath) == exeSha;
+            if (rolledBack)
+            {
+                state.Installs.RemoveAll(r => SameInstall(r, rec));
+                try { PatchStateStore.Save(state); } catch { /* ignore */ }
+            }
+            throw;
+        }
+    }
+
+    private static void VerifyAclRestored(string path, string originalSddl, string label, Action<string> L)
+    {
+        try
+        {
+            string cur = AclHelper.CaptureSddl(path);
+            if (!string.Equals(cur, originalSddl, StringComparison.OrdinalIgnoreCase))
+                L($"提示：{label} 写入后 ACL 与注入前记录存在规范形式差异（如后续恢复异常请检查日志）");
+        }
+        catch (Exception ex)
+        {
+            L($"提示：{label} ACL 复核失败：{ex.Message}");
+        }
+    }
+
+    private static void VerifyOnDisk(string path, string expectedSha, string label)
+    {
+        string actual = AsarUtil.Sha256File(path);
+        if (!string.Equals(actual, expectedSha, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"{label} 写入后哈希校验失败（期望 {Short(expectedSha)}，实际 {Short(actual)}）");
+    }
+
+    private static string SafeHash(string path)
+    {
+        try { return File.Exists(path) ? AsarUtil.Sha256File(path) : ""; }
+        catch { return ""; }
+    }
+
+    // ---------- Restore ----------
+
+    public static OperationResult Restore(InjectOptions? options = null)
+    {
+        options ??= new InjectOptions();
+        var lines = new List<string>();
+        void L(string m) { lines.Add(m); try { ModifierLog.Info(m); } catch { } }
+        try
+        {
+            var state = PatchStateStore.Load();
+            var installs = PackageLocator.Locate(state, options.OverrideDirectories);
+            if (CodexProcesses.IsAppRunning(installs.Select(i => i.ExePath)))
+            {
+                string msg = "Codex 正在运行，请先退出 Codex 后再恢复。";
+                ModifierLog.Warn(msg);
+                return OperationResult.Failure(msg, lines);
+            }
+
+            if (state == null || (state.Installs.Count == 0 && state.Policy == null))
+            {
+                bool cfg = false;
+                try { cfg = ConfigRecovery.RecoverIfNeeded(L); }
+                catch (Exception ex) { L("清理配置叠加失败：" + ex.Message); return OperationResult.Failure("清理配置叠加失败：" + ex.Message, lines); }
+                L("没有注入记录，无需恢复。");
+                return OperationResult.Success(cfg ? "没有注入记录；已清理残留的配置叠加。" : "没有注入记录，无需恢复。", lines);
+            }
+
+            var remaining = new List<InstalledPatchRecord>();
+            int restoredCount = 0;
+            foreach (var rec in state.Installs.ToList())
+            {
+                try
+                {
+                    RestoreOne(rec, L);
+                    restoredCount++;
+                }
+                catch (Exception ex)
+                {
+                    ModifierLog.Error($"恢复失败 {rec.InstallLocation}：{ex}");
+                    L($"恢复失败 {rec.InstallLocation}：{ex.Message}");
+                    remaining.Add(rec);
+                }
+            }
+
+            bool policyOk = true;
+            if (state.Policy != null)
+            {
+                try
+                {
+                    PolicyHelper.Restore(state.Policy);
+                    L("已还原更新屏蔽策略（AutoDownload：" + PolicyHelper.Describe(state.Policy) + "）");
+                }
+                catch (Exception ex)
+                {
+                    policyOk = false;
+                    ModifierLog.Error("还原更新屏蔽策略失败：" + ex);
+                    L("还原更新屏蔽策略失败：" + ex.Message);
+                }
+            }
+
+            string configError = "";
+            try
+            {
+                if (ConfigRecovery.RecoverIfNeeded(L)) L("已清理运行期间残留的 config.toml 接管内容");
+            }
+            catch (Exception ex)
+            {
+                configError = ex.Message;
+                L("清理配置叠加失败：" + ex.Message);
+            }
+
+            bool allOk = remaining.Count == 0 && policyOk && configError.Length == 0;
+            if (allOk)
+            {
+                PatchStateStore.Delete();
+                try
+                {
+                    string backupRoot = Path.Combine(ModifierLog.DataDir, "backup");
+                    if (Directory.Exists(backupRoot)) Directory.Delete(backupRoot, true);
+                }
+                catch (Exception ex) { L("清理备份目录失败（不影响功能）：" + ex.Message); }
+                return OperationResult.Success($"恢复完成：已还原 {restoredCount} 个安装，文件字节与安装前一致。", lines);
+            }
+
+            state.Installs = remaining;
+            if (policyOk) state.Policy = null;
+            try { PatchStateStore.Save(state); } catch { /* ignore */ }
+
+            var reasons = new List<string>();
+            if (remaining.Count > 0) reasons.Add($"{remaining.Count} 个安装还原失败");
+            if (!policyOk) reasons.Add("更新屏蔽策略还原失败");
+            if (configError.Length > 0) reasons.Add("config.toml 清理失败：" + configError);
+            return OperationResult.Failure($"恢复未完全成功（已还原 {restoredCount} 个安装）：{string.Join("；", reasons)}。失败项已保留，可重试一键恢复。", lines);
+        }
+        catch (Exception ex)
+        {
+            ModifierLog.Error("恢复异常：" + ex);
+            return OperationResult.Failure("恢复异常：" + ex.Message, lines);
+        }
+    }
+
+    private static void RestoreOne(InstalledPatchRecord rec, Action<string> L)
+    {
+        string label = !string.IsNullOrEmpty(rec.PackageFullName) ? rec.PackageFullName
+            : (!string.IsNullOrEmpty(rec.InstallLocation) ? rec.InstallLocation : rec.Id);
+        L($"恢复安装：{label}");
+        RestoreFile(rec.AsarPath, rec.BackupAsar, rec.OriginalAsarSha256, rec.AsarSddl, "app.asar", L);
+        RestoreFile(rec.ExePath, rec.BackupExe, rec.OriginalExeSha256, rec.ExeSddl, "ChatGPT.exe", L);
+    }
+
+    private static void RestoreFile(string targetPath, string backupPath, string originalSha, string originalSddl, string label, Action<string> L)
+    {
+        if (!File.Exists(targetPath))
+        {
+            L($"{label} 所在安装已不存在，跳过：{targetPath}");
+            return;
+        }
+        if (!File.Exists(backupPath))
+            throw new FileNotFoundException($"{label} 备份文件缺失：{backupPath}");
+        byte[] original = File.ReadAllBytes(backupPath);
+        string backupSha = AsarUtil.Sha256Hex(original);
+        if (!string.Equals(backupSha, originalSha, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"{label} 备份校验失败：{backupPath}");
+
+        string currentSha = AsarUtil.Sha256File(targetPath);
+        if (!string.Equals(currentSha, originalSha, StringComparison.OrdinalIgnoreCase))
+        {
+            L($"写入原始 {label}…");
+            AclHelper.WithWriteAccess(targetPath, originalSddl, () => AclHelper.WriteInPlace(targetPath, original));
+            VerifyOnDisk(targetPath, originalSha, label);
+            L($"已还原 {label}（哈希 {Short(originalSha)}）");
+        }
+        else
+        {
+            L($"{label} 内容已是原始版本");
+        }
+
+        if (!string.IsNullOrWhiteSpace(originalSddl))
+        {
+            string cur = AclHelper.CaptureSddl(targetPath);
+            if (!string.Equals(cur, originalSddl, StringComparison.OrdinalIgnoreCase))
+            {
+                AclHelper.RestoreSddl(targetPath, originalSddl);
+                string after = AclHelper.CaptureSddl(targetPath);
+                if (!string.Equals(after, originalSddl, StringComparison.OrdinalIgnoreCase))
+                    L($"提示：{label} ACL 已按记录还原（规范形式存在差异）");
+                else
+                    L($"已恢复 {label} 的 ACL/所有者");
+            }
+        }
+    }
+
+    private static bool SameInstall(InstalledPatchRecord rec, InstalledPatchRecord other)
+        => string.Equals(rec.Id, other.Id, StringComparison.OrdinalIgnoreCase) ||
+           string.Equals(PackageLocator.NormalizePath(rec.AsarPath), PackageLocator.NormalizePath(other.AsarPath), StringComparison.OrdinalIgnoreCase);
+
+    private static bool SameInstall(InstalledPatchRecord rec, CodexInstallation inst)
+        => string.Equals(rec.Id, inst.Id, StringComparison.OrdinalIgnoreCase) ||
+           string.Equals(PackageLocator.NormalizePath(rec.AsarPath), PackageLocator.NormalizePath(inst.AsarPath), StringComparison.OrdinalIgnoreCase);
+
+    private static string SafeDirName(string id)
+    {
+        var sb = new StringBuilder();
+        foreach (char c in id)
+            sb.Append(char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.' ? c : '_');
+        string name = sb.ToString().Trim('.', '_');
+        if (name.Length == 0) name = "install";
+        if (name.Length > 80) name = name[..80];
+        return name;
+    }
+
+    private static void WriteFileAtomic(string path, byte[] data)
+    {
+        string tmp = path + ".tmp-" + Environment.ProcessId;
+        File.WriteAllBytes(tmp, data);
+        File.Move(tmp, path, true);
+    }
+
+    private static string Short(string sha) => string.IsNullOrEmpty(sha) ? "?" : sha[..Math.Min(12, sha.Length)] + "…";
+}
