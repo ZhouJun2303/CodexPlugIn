@@ -8,6 +8,21 @@ const util = require('./util');
 const ORIGINAL_ID = '__original__';
 const THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+function cleanOptional(value, label) {
+  const text = String(value == null ? '' : value).trim();
+  if (text.length > 200) throw new Error(label + '过长');
+  if (/[\x00-\x1f\x7f]/.test(text)) throw new Error(label + '包含无效字符');
+  return text;
+}
+
+function validateOverrides(input) {
+  const patch = input && typeof input === 'object' ? input : {};
+  return {
+    model: cleanOptional(patch.model, '模型名称'),
+    reasoningEffort: cleanOptional(patch.reasoningEffort, '思考强度'),
+  };
+}
+
 function validateProviderInput(input, options) {
   const requireKey = !options || options.requireKey !== false;
   const name = String((input && input.name) || '').trim();
@@ -23,12 +38,6 @@ function validateProviderInput(input, options) {
   const apiKey = String((input && input.apiKey) || '').trim();
   if (requireKey && !apiKey) throw new Error('请填写 API Key');
   if (/[\x00-\x1f\x7f]/.test(apiKey)) throw new Error('API Key 包含无效字符');
-  const cleanOptional = (value, label) => {
-    const text = String(value == null ? '' : value).trim();
-    if (text.length > 200) throw new Error(label + '过长');
-    if (/[\x00-\x1f\x7f]/.test(text)) throw new Error(label + '包含无效字符');
-    return text;
-  };
   const cleanMap = (obj) => {
     const out = {};
     if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
@@ -41,8 +50,7 @@ function validateProviderInput(input, options) {
     }
     return out;
   };
-  return { name, baseUrl, apiKey, model: cleanOptional(input && input.model, '模型名称'),
-    reasoningEffort: cleanOptional(input && input.reasoningEffort, '思考强度'),
+  return { name, baseUrl, apiKey, ...validateOverrides(input),
     headers: cleanMap(input && input.headers), query: cleanMap(input && input.query) };
 }
 
@@ -66,6 +74,7 @@ class ProviderStore {
     this.settings = { hudVisible: true, entrySpeedVisible: true };
     this.defaultProviderId = ORIGINAL_ID;
     this.runtimeProviders = [];
+    this.originalOverrides = { model: '', reasoningEffort: '' };
     this.load();
   }
 
@@ -77,6 +86,12 @@ class ProviderStore {
     let migrateSecrets = false;
     if (data && typeof data === 'object') {
       this.defaultProviderId = typeof data.defaultProviderId === 'string' ? data.defaultProviderId : ORIGINAL_ID;
+      if (data.originalOverrides && typeof data.originalOverrides === 'object') {
+        this.originalOverrides = {
+          model: typeof data.originalOverrides.model === 'string' ? data.originalOverrides.model.trim() : '',
+          reasoningEffort: typeof data.originalOverrides.reasoningEffort === 'string' ? data.originalOverrides.reasoningEffort.trim() : '',
+        };
+      }
       if (Array.isArray(data.providers)) {
         for (const item of data.providers) {
           if (!item || typeof item !== 'object' || typeof item.id !== 'string') continue;
@@ -162,7 +177,11 @@ class ProviderStore {
       reasoningEffort: p.reasoningEffort || '',
       encryptedOptions: this._encryptKey(JSON.stringify({ headers: p.headers || {}, query: p.query || {} })),
     }));
-    util.writeJsonAtomic(this.providersFile, { version: 2, defaultProviderId, providers: out });
+    const payload = { version: 2, defaultProviderId, providers: out };
+    if (this.originalOverrides.model || this.originalOverrides.reasoningEffort) {
+      payload.originalOverrides = this.originalOverrides;
+    }
+    util.writeJsonAtomic(this.providersFile, payload);
     this.providers = providers;
     this.defaultProviderId = defaultProviderId;
   }
@@ -177,11 +196,29 @@ class ProviderStore {
     util.writeJsonAtomic(this.settingsFile, this.settings);
   }
 
+  _withOriginalOverrides(provider) {
+    if (!provider || provider.id !== ORIGINAL_ID) return provider;
+    return { ...provider, model: this.originalOverrides.model || '',
+      reasoningEffort: this.originalOverrides.reasoningEffort || '' };
+  }
+
   setRuntimeProviders(original, candidates) {
     const list = [];
-    if (original) list.push(original);
+    if (original) list.push(this._withOriginalOverrides(original));
     for (const c of candidates || []) list.push(c);
     this.runtimeProviders = list;
+  }
+
+  setOriginalOverrides(patch) {
+    const merged = {
+      model: patch && patch.model !== undefined ? patch.model : this.originalOverrides.model,
+      reasoningEffort: patch && patch.reasoningEffort !== undefined ? patch.reasoningEffort : this.originalOverrides.reasoningEffort,
+    };
+    const v = validateOverrides(merged);
+    this.originalOverrides = v;
+    this.runtimeProviders = this.runtimeProviders.map((p) => p.id === ORIGINAL_ID ? { ...p, ...v } : p);
+    this.saveProviders();
+    return this.getProvider(ORIGINAL_ID) || { id: ORIGINAL_ID, ...v };
   }
 
   allProviders() {
@@ -213,6 +250,12 @@ class ProviderStore {
   }
 
   updateProvider(id, patch) {
+    if (id === ORIGINAL_ID) {
+      return this.setOriginalOverrides({
+        model: patch && patch.model !== undefined ? patch.model : undefined,
+        reasoningEffort: patch && patch.reasoningEffort !== undefined ? patch.reasoningEffort : undefined,
+      });
+    }
     const provider = this.providers.find((p) => p.id === id);
     if (!provider) throw new Error('供应商不存在');
     const merged = {
@@ -241,11 +284,13 @@ class ProviderStore {
   }
 
   upsertImportedBatch(inputs) {
-    if (!inputs.length) return;
+    const list = inputs || [];
+    const validated = list.map((input) => validateProviderInput(input, { requireKey: true }));
+    if (!validated.length) return;
     const next = this.providers.slice();
-    for (const input of inputs) {
-      const v = validateProviderInput(input, { requireKey: true });
-      this._stageProvider(next, { id: input.id, kind: 'api_key', source: input.source || 'ccswitch' }, v);
+    for (let i = 0; i < list.length; i++) {
+      const input = list[i];
+      this._stageProvider(next, { id: input.id, kind: 'api_key', source: input.source || 'ccswitch' }, validated[i]);
     }
     this.saveProviders(next);
   }
@@ -329,4 +374,4 @@ class ProviderStore {
   }
 }
 
-module.exports = { ProviderStore, validateProviderInput, maskKey, ORIGINAL_ID };
+module.exports = { ProviderStore, validateProviderInput, validateOverrides, maskKey, ORIGINAL_ID };

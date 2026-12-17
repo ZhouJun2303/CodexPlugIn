@@ -408,7 +408,9 @@
     var keyLine = p.kind === 'forward'
       ? '使用 Codex 当前登录凭据原样透传'
       : ('Key: ' + esc(p.maskedKey || '（未设置）'));
-    var overrideLine = (p.model ? '<span>模型: ' + esc(p.model) + '</span>' : '') +
+    var overrideLine = (p.model
+      ? '<span>模型: ' + esc(p.model) + '</span>'
+      : '<span class="cp-muted">模型: 跟随 Codex 选择</span>') +
       (p.reasoningEffort ? '<span>思考强度: ' + esc(p.reasoningEffort) + '</span>' : '');
     var actions = [];
     if (st.threadId) {
@@ -426,7 +428,9 @@
     if (!isDefault) {
       actions.push('<button class="cp-btn' + (st.threadId ? '' : ' primary') + '" data-cp-action="set-default-provider" data-id="' + esc(p.id) + '" title="之后新建的对话默认使用该供应商">设为新对话默认</button>');
     }
-    if (!p.isOriginal && p.source !== 'config') {
+    if (p.isOriginal) {
+      actions.push('<button class="cp-btn" data-cp-action="edit-provider" data-id="' + esc(p.id) + '">编辑模型</button>');
+    } else if (p.source !== 'config') {
       actions.push('<button class="cp-btn" data-cp-action="edit-provider" data-id="' + esc(p.id) + '">编辑</button>');
       actions.push('<button class="cp-btn danger" data-cp-action="delete-provider" data-id="' + esc(p.id) + '">删除</button>');
     }
@@ -443,6 +447,7 @@
   function editorHtml(st) {
     if (!ui.editing) return '';
     var isNew = ui.editing === 'new';
+    var isOriginal = ui.editing === '__original__';
     var d = ui.draft;
     var efforts = [
       ['', '跟随 Codex 当前设置'],
@@ -460,11 +465,14 @@
     var effortOptions = efforts.map(function (item) {
       return '<option value="' + esc(item[0]) + '"' + (item[0] === currentEffort ? ' selected' : '') + '>' + esc(item[1]) + '</option>';
     }).join('');
+    var header = isOriginal ? '编辑原配置模型覆盖' : (isNew ? '添加供应商' : '编辑供应商');
     return '<div class="cp-card cp-active" data-cp-editor="1">' +
-      '<div class="cp-name" style="margin-bottom:8px;">' + (isNew ? '添加供应商' : '编辑供应商') + '</div>' +
-      '<div class="cp-input-row"><label>名称</label><input type="text" data-cp-field="name" placeholder="例如：公司中转" value="' + esc(d.name) + '"></div>' +
-      '<div class="cp-input-row"><label>Base URL</label><input type="text" data-cp-field="baseUrl" placeholder="https://example.com 或 https://example.com/v1" value="' + esc(d.baseUrl) + '"></div>' +
-      '<div class="cp-input-row"><label>API Key</label><input type="password" data-cp-field="apiKey" placeholder="' + (isNew ? 'sk-…' : '留空则保持不变') + '" value="' + esc(d.apiKey) + '"></div>' +
+      '<div class="cp-name" style="margin-bottom:8px;">' + header + '</div>' +
+      (isOriginal
+        ? '<div class="cp-hint" style="margin:0 0 8px;">名称、地址和密钥来自 config.toml；这里只覆盖请求中发送的模型和思考强度。</div>'
+        : '<div class="cp-input-row"><label>名称</label><input type="text" data-cp-field="name" placeholder="例如：公司中转" value="' + esc(d.name) + '"></div>' +
+          '<div class="cp-input-row"><label>Base URL</label><input type="text" data-cp-field="baseUrl" placeholder="https://example.com 或 https://example.com/v1" value="' + esc(d.baseUrl) + '"></div>' +
+          '<div class="cp-input-row"><label>API Key</label><input type="password" data-cp-field="apiKey" placeholder="' + (isNew ? 'sk-…' : '留空则保持不变') + '" value="' + esc(d.apiKey) + '"></div>') +
       '<div class="cp-input-row"><label>模型</label><input type="text" data-cp-field="model" placeholder="留空跟随 Codex 当前模型" value="' + esc(d.model || '') + '"></div>' +
       '<div class="cp-input-row"><label>思考强度</label><select data-cp-field="reasoningEffort">' + effortOptions + '</select></div>' +
       '<div class="cp-hint">Codex 会在 Base URL 后追加 /responses 并发送 Responses 协议请求。填写模型或思考强度后，切换到该供应商时会覆盖请求里的 model 和 reasoning.effort；留空则沿用 Codex 当前设置。</div>' +
@@ -631,8 +639,12 @@
     return '<button class="cp-link" data-cp-action="browse">全部对话' + icon('arrow', 14) + '</button>';
   }
 
+  function settingsButton() {
+    return '<button class="cp-link" data-cp-action="settings">插件设置' + icon('arrow', 14) + '</button>';
+  }
+
   function statsHtml(st) {
-    var h = '<div class="cp-section"><div class="cp-between">' + totalHtml(st) + browseButton() + '</div>' +
+    var h = '<div class="cp-section">' + totalHtml(st) +
       liveRows(st, 'panel') + legendHtml() +
       '<div class="cp-hint">当前速度取最近 60 秒的输出。总平均速度按本对话累计输出和任务耗时计算，含工具等待。</div>';
     if (st.threadId) {
@@ -775,8 +787,9 @@
     } catch (_) { /* ignore */ }
 
     panel.innerHTML =
-      '<div class="cp-header"><span class="cp-title">Codex 插件</span>' +
-      '<button class="cp-close" data-cp-action="close-panel" title="关闭" aria-label="关闭面板">' + icon('close', 18) + '</button></div>' +
+      '<div class="cp-header"><span class="cp-title">插件设置</span>' +
+      '<div class="cp-row">' + browseButton() +
+      '<button class="cp-close" data-cp-action="close-panel" title="关闭" aria-label="关闭面板">' + icon('close', 18) + '</button></div></div>' +
       '<div class="cp-body">' + panelHtml(state, stats) + '</div>';
     var newBody = panel.querySelector('.cp-body');
     if (newBody) newBody.scrollTop = scrollTop;
@@ -1003,6 +1016,14 @@
     }
     if (action === 'save-provider') {
       var d = ui.draft;
+      if (ui.editing === '__original__') {
+        send({ type: 'updateProvider', id: '__original__', patch: {
+          model: (d.model || '').trim(), reasoningEffort: d.reasoningEffort || '' } });
+        ui.editing = null;
+        ui.draft = { name: '', baseUrl: '', apiKey: '', model: '', reasoningEffort: '' };
+        renderPanel(true);
+        return;
+      }
       if (!d.name.trim()) { showToast('请填写供应商名称'); return; }
       if (!d.baseUrl.trim()) { showToast('请填写 Base URL'); return; }
       if (ui.editing === 'new') {
@@ -1193,6 +1214,7 @@
     if (!button) return;
     var action = button.getAttribute('data-cp-action');
     if (action === 'open-thread') { openThread(button.getAttribute('data-id')); return; }
+    if (action === 'settings') { toggleQuick(false); togglePanel(true); return; }
     if (action === 'browse') { showAllThreads(); return; }
     if (action === 'fold') {
       toggleQuick(false);
@@ -1258,7 +1280,7 @@
     if (!ui.folded) {
       html += liveRows(st, 'hud') + '<div class="hud-foot"><button class="hud-provider" data-cp-action="provider" ' +
         'aria-haspopup="menu" aria-expanded="' + ui.quickOpen + '" title="' + esc(name) + '">' + icon('layers', 15) +
-        '<span>' + esc(name) + '</span>' + icon('chevron', 13) + '</button>' + browseButton() + '</div>';
+        '<span>' + esc(name) + '</span>' + icon('chevron', 13) + '</button>' + settingsButton() + '</div>';
     }
     updateSpeeds(hud, html);
     syncHudVisibility();

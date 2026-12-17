@@ -81,8 +81,10 @@ function previewRows(store, rows) {
     const existing = store.getProvider(persistentId);
     const match = parsed.importable && providers.find((p) => sameProvider(p, parsed));
     const matchesOriginal = !!match && match.id === ORIGINAL_ID;
-    const changed = !!existing && !!parsed.importable &&
-      (!sameProvider(existing, parsed) || !sameOverrides(existing, parsed) || (!matchesOriginal && existing.name !== name));
+    const keepFollow = !!existing && !existing.model && !existing.reasoningEffort;
+    const targetOverrides = keepFollow ? { model: '', reasoningEffort: '' } : parsed;
+    const changed = !!parsed.importable && !!existing &&
+      (!sameProvider(existing, parsed) || !sameOverrides(existing, targetOverrides) || existing.name !== name);
     items.push({
       id,
       persistentId,
@@ -162,13 +164,17 @@ function importItems(store, ids, items) {
       skipped++;
       continue;
     }
+    const existing = store.getProvider(item.persistentId);
+    // Providers that already follow Codex's model picker keep doing so; CC Switch
+    // updates only refresh their endpoint, key or name.
+    const keepFollow = !!existing && !existing.model && !existing.reasoningEffort;
     batch.push({
       id: item.persistentId,
       name: item.name,
       baseUrl: item.baseUrl,
       apiKey: item.key,
-      model: item.model,
-      reasoningEffort: item.reasoningEffort,
+      model: keepFollow ? '' : item.model,
+      reasoningEffort: keepFollow ? '' : item.reasoningEffort,
       headers: item.headers,
       query: item.query,
       source: 'ccswitch:' + item.id,

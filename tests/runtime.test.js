@@ -351,6 +351,69 @@ experimental_bearer_token = "sk-second"
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  await test('store/ccswitch: original overrides stay opt-in and CC Switch never auto-pins models', () => {
+    const dir = tmpDir('cc-original-overrides');
+    try {
+      const url = 'https://relay.example/v1';
+      const key = 'sk-orig';
+      const row = (id, name, model, effort, apiKey) => ({
+        id, name,
+        settings_config: JSON.stringify({
+          config: 'model_provider = "custom"\nmodel = "' + model + '"\nmodel_reasoning_effort = "' + effort + '"\n' +
+            '[model_providers.custom]\nbase_url = "' + url + '"\nwire_api = "responses"\n',
+          auth: { OPENAI_API_KEY: apiKey || key },
+        }),
+      });
+      const store = new ProviderStore({ dataDir: dir });
+      const original = { id: '__original__', name: 'orig', kind: 'api_key', baseUrl: url, key };
+      store.setRuntimeProviders(original, []);
+      store.upsertImportedBatch([{ id: 'cc:local', name: 'Local', baseUrl: url, apiKey: 'sk-local', source: 'ccswitch:local' }]);
+      const file = JSON.parse(fs.readFileSync(store.providersFile, 'utf8'));
+      delete file.providers[0].model;
+      delete file.providers[0].reasoningEffort;
+      delete file.originalOverrides;
+      fs.writeFileSync(store.providersFile, JSON.stringify(file));
+
+      const reloaded = new ProviderStore({ dataDir: dir });
+      reloaded.setRuntimeProviders(original, []);
+      assert.strictEqual(reloaded.getProvider('__original__').model, '');
+      assert.strictEqual(reloaded.getProvider('__original__').reasoningEffort, '');
+      assert.strictEqual(reloaded.getProvider('cc:local').model, '');
+      assert.strictEqual(reloaded.getProvider('cc:local').reasoningEffort, '');
+
+      const rows = [row('remote', 'Official', 'gpt-5.6-sol', 'xhigh'), row('local', 'Local', 'gpt-5.6-sol', 'xhigh', 'sk-local')];
+      const preview = ccswitch.previewRows(reloaded, rows);
+      assert.strictEqual(preview.items[0].matchesOriginal, true);
+      assert.strictEqual(preview.items[0].selectable, false, 'the merged original is never updated from CC Switch');
+      assert.strictEqual(preview.items[1].changed, false, 'a follow-Codex provider is not pinned by CC Switch model fields');
+      assert.strictEqual(reloaded.getProvider('__original__').model, '', 'previewing keeps Codex model selection untouched');
+      assert.strictEqual(reloaded.getProvider('cc:local').model, '', 'previewing never backfills overrides');
+
+      const renamed = ccswitch.previewRows(reloaded, [row('local', 'Local Renamed', 'gpt-5.6-sol', 'xhigh', 'sk-local')]);
+      assert.strictEqual(renamed.items[0].changed, true);
+      assert.deepStrictEqual(ccswitch.importItems(reloaded, ['local'], renamed.items), { imported: 1, skipped: 0 });
+      assert.strictEqual(reloaded.getProvider('cc:local').name, 'Local Renamed');
+      assert.strictEqual(reloaded.getProvider('cc:local').model, '', 'CC Switch updates keep following Codex');
+      assert.strictEqual(reloaded.getProvider('cc:local').reasoningEffort, '');
+
+      const originalOnly = ccswitch.previewRows(reloaded, [rows[0]]);
+      assert.deepStrictEqual(ccswitch.importItems(reloaded, ['remote'], originalOnly.items), { imported: 0, skipped: 1 });
+      assert.strictEqual(reloaded.providers.length, 1);
+      assert.strictEqual(reloaded.getProvider('__original__').model, '');
+
+      reloaded.updateProvider('__original__', { model: 'gpt-6.3', reasoningEffort: 'high' });
+      assert.strictEqual(reloaded.getProvider('__original__').model, 'gpt-6.3');
+      assert.strictEqual(reloaded.getProvider('__original__').reasoningEffort, 'high');
+      const again = new ProviderStore({ dataDir: dir });
+      again.setRuntimeProviders(original, []);
+      assert.strictEqual(again.getProvider('__original__').model, 'gpt-6.3');
+      assert.strictEqual(again.getProvider('__original__').reasoningEffort, 'high');
+      again.updateProvider('__original__', { model: '', reasoningEffort: '' });
+      assert.strictEqual(again.getProvider('__original__').model, '');
+      assert.strictEqual(JSON.parse(fs.readFileSync(again.providersFile, 'utf8')).originalOverrides, undefined);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
   await test('ccswitch: a batch encrypts once per field and a bad selection cannot partially commit', () => {
     const dir = tmpDir('cc-batch');
     try {
@@ -629,6 +692,252 @@ experimental_bearer_token = "sk-second"
     await gw.stop();
     await new Promise((r) => upstream.close(r));
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('gateway: repairs leaked DeepSeek DSML tool calls and preserves normal replies', async () => {
+    const received = [];
+    const dsml = '<｜｜DSML｜｜ calls>\n' +
+      '<｜｜DSML｜｜ invoke name="exec">\n' +
+      '<｜｜DSML｜｜ parameter name="input" string="true">const r = await tools.exec_command({cmd:"Get-ChildItem",workdir:"D:\\\\proj"});\ntext(r.output);</｜｜DSML｜｜ parameter>\n' +
+      '</｜｜DSML｜｜ invoke>\n' +
+      '<｜｜DSML｜｜ invoke name="wait">\n' +
+      '<｜｜DSML｜｜ parameter name="cell_id" string="true">g1:2</｜｜DSML｜｜ parameter>\n' +
+      '<｜｜DSML｜｜ parameter name="yield_time_ms">1000</｜｜DSML｜｜ parameter>\n' +
+      '</｜｜DSML｜｜ invoke>\n' +
+      '</｜｜DSML｜｜ calls>';
+    const preamble = '我会先检查项目。';
+    const fullText = preamble + '\n\n' + dsml;
+    const upstream = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => body += c);
+      req.on('end', () => {
+        const parsed = JSON.parse(body);
+        received.push(parsed);
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const marker = JSON.stringify(parsed.input);
+        const isPlain = marker.includes('plain-reply');
+        const isNativeTool = marker.includes('tool-reply');
+        const payloadText = isPlain ? '普通回答，没有工具调用。' : fullText;
+        const parts = [];
+        const ev = (type, data) => parts.push(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+        ev('response.created', { sequence_number: 0, response: { id: 'r', object: 'response', status: 'in_progress', output: [] } });
+        if (isNativeTool) {
+          ev('response.output_item.added', { sequence_number: 1, output_index: 0,
+            item: { type: 'custom_tool_call', id: 'ctc_native', call_id: 'call_native', name: 'exec', input: '', status: 'in_progress' } });
+          ev('response.custom_tool_call_input.delta', { sequence_number: 2, item_id: 'ctc_native', output_index: 0, delta: 'echo native' });
+          ev('response.custom_tool_call_input.done', { sequence_number: 3, item_id: 'ctc_native', output_index: 0,
+            call_id: 'call_native', name: 'exec', input: 'echo native' });
+          ev('response.output_item.done', { sequence_number: 4, output_index: 0,
+            item: { type: 'custom_tool_call', id: 'ctc_native', call_id: 'call_native', name: 'exec', input: 'echo native', status: 'completed' } });
+          ev('response.completed', { sequence_number: 5, response: { id: 'r', object: 'response', status: 'completed', output: [
+            { type: 'custom_tool_call', id: 'ctc_native', call_id: 'call_native', name: 'exec', input: 'echo native', status: 'completed' },
+          ] } });
+        } else {
+          ev('response.output_item.added', { sequence_number: 1, output_index: 0,
+            item: { type: 'message', id: 'm', status: 'in_progress', content: [], phase: 'final_answer', role: 'assistant' } });
+          ev('response.content_part.added', { sequence_number: 2, content_index: 0, item_id: 'm', output_index: 0,
+            part: { type: 'output_text', annotations: [], logprobs: [], text: '' } });
+          ev('response.output_text.delta', { sequence_number: 3, content_index: 0, item_id: 'm', output_index: 0, delta: payloadText });
+          ev('response.output_text.done', { sequence_number: 4, content_index: 0, item_id: 'm', output_index: 0, text: payloadText });
+          ev('response.content_part.done', { sequence_number: 5, content_index: 0, item_id: 'm', output_index: 0,
+            part: { type: 'output_text', annotations: [], logprobs: [], text: payloadText } });
+          ev('response.output_item.done', { sequence_number: 6, output_index: 0,
+            item: { type: 'message', id: 'm', status: 'completed', content: [{ type: 'output_text', annotations: [], logprobs: [], text: payloadText }], phase: 'final_answer', role: 'assistant' } });
+          ev('response.completed', { sequence_number: 7, response: { id: 'r', object: 'response', status: 'completed', output: [
+            { type: 'message', id: 'm', status: 'completed', content: [{ type: 'output_text', annotations: [], logprobs: [], text: payloadText }], phase: 'final_answer', role: 'assistant' },
+          ] } });
+        }
+        const bytes = Buffer.from(parts.join(''), 'utf8');
+        let offset = 0;
+        const pump = () => {
+          if (offset >= bytes.length) { res.end(); return; }
+          res.write(bytes.subarray(offset, offset + 137));
+          offset += 137;
+          setTimeout(pump, 1);
+        };
+        pump();
+      });
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const port = upstream.address().port;
+    const dir = tmpDir('gw-dsml');
+    const store = new ProviderStore({ dataDir: dir });
+    const ds = store.addProvider({ name: 'Sub2API DeepSeek', baseUrl: `http://127.0.0.1:${port}`, apiKey: 'key-ds',
+      model: 'deepseek-flash', reasoningEffort: 'max' });
+    store.setRuntimeProviders({ id: '__original__', name: 'orig', kind: 'api_key', baseUrl: 'http://127.0.0.1:1', key: 'k' }, []);
+    const thread = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    store.bindThread(thread, ds.id);
+    const free = http.createServer(); await new Promise((r) => free.listen(0, '127.0.0.1', r));
+    const gwPort = free.address().port; await new Promise((r) => free.close(r));
+    const gw = createGateway({ port: gwPort, token: 'tok', resolveRoute: (h) => router.resolveRoute(store, h) });
+    assert.strictEqual((await gw.start()).ok, true);
+    const call = (input) => new Promise((resolve, reject) => {
+      const payload = JSON.stringify({
+        model: 'gpt-6.3-astra', input, stream: true,
+        tools: [
+          { type: 'custom', name: 'exec', description: 'Run JS', format: { type: 'text' } },
+          { type: 'function', name: 'wait', parameters: { type: 'object', properties: {
+            cell_id: { type: 'string' }, yield_time_ms: { type: 'number' } } } },
+        ],
+      });
+      const req = http.request({ host: '127.0.0.1', port: gwPort, path: '/tok/responses', method: 'POST', headers: {
+        'content-type': 'application/json', 'content-length': Buffer.byteLength(payload),
+        'x-codex-turn-metadata': JSON.stringify({ thread_id: thread }),
+      } }, (res) => {
+        let out = ''; res.on('data', (c) => out += c);
+        res.on('end', () => resolve({ status: res.statusCode, body: out }));
+      });
+      req.on('error', reject);
+      req.end(payload);
+    });
+    const parseSse = (body) => body.split('\n\n').filter(Boolean).map((block) => {
+      const lines = block.split('\n');
+      const dataLine = lines.find((l) => l.startsWith('data: '));
+      return { event: (lines.find((l) => l.startsWith('event: ')) || '').slice(7), data: dataLine && JSON.parse(dataLine.slice(6)) };
+    });
+    try {
+      const result = await call('hi');
+      assert.strictEqual(result.status, 200);
+      assert.strictEqual(received[0].model, 'deepseek-flash');
+      assert.deepStrictEqual(received[0].reasoning, { effort: 'max' });
+      const events = parseSse(result.body);
+      assert.ok(!result.body.includes('DSML'), 'raw DSML markup must not reach Codex');
+      const custom = events.find((e) => e.data && e.data.type === 'response.output_item.done' &&
+        e.data.item && e.data.item.type === 'custom_tool_call').data.item;
+      assert.strictEqual(custom.name, 'exec');
+      assert.ok(custom.input.includes('tools.exec_command'));
+      const fn = events.find((e) => e.data && e.data.type === 'response.output_item.done' &&
+        e.data.item && e.data.item.type === 'function_call').data.item;
+      assert.strictEqual(fn.name, 'wait');
+      assert.deepStrictEqual(JSON.parse(fn.arguments), { cell_id: 'g1:2', yield_time_ms: 1000 });
+      const deltaText = events.filter((e) => e.data && e.data.type === 'response.output_text.delta')
+        .map((e) => e.data.delta).join('');
+      assert.strictEqual(deltaText, preamble);
+      const done = events.find((e) => e.data && e.data.type === 'response.completed');
+      assert.ok(done.data.response.output.some((i) => i.type === 'custom_tool_call' && i.name === 'exec' && i.input === custom.input));
+      assert.ok(done.data.response.output.some((i) => i.type === 'function_call' && i.name === 'wait'));
+      const msg = done.data.response.output.find((i) => i.type === 'message');
+      assert.strictEqual(msg.content[0].text, preamble);
+      const seqs = events.map((e) => e.data && e.data.sequence_number).filter((n) => typeof n === 'number');
+      for (let i = 1; i < seqs.length; i++) assert.ok(seqs[i] > seqs[i - 1], 'sequence numbers must increase');
+
+      const plain = await call('plain-reply');
+      assert.strictEqual(plain.status, 200);
+      const plainEvents = parseSse(plain.body);
+      assert.strictEqual(plainEvents.filter((e) => e.data && e.data.type === 'response.output_text.delta')
+        .map((e) => e.data.delta).join(''), '普通回答，没有工具调用。');
+      assert.ok(!plainEvents.some((e) => e.data && e.data.item &&
+        ['custom_tool_call', 'function_call'].includes(e.data.item.type)));
+
+      const native = await call('tool-reply');
+      assert.strictEqual(native.status, 200);
+      const nativeEvents = parseSse(native.body);
+      const nativeDone = nativeEvents.find((e) => e.data && e.data.type === 'response.custom_tool_call_input.done');
+      assert.strictEqual(nativeDone.data.input, 'echo native');
+      const nativeCompleted = nativeEvents.find((e) => e.data && e.data.type === 'response.completed');
+      assert.strictEqual(nativeCompleted.data.response.output[0].input, 'echo native');
+    } finally {
+      await gw.stop(); await new Promise((r) => upstream.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('gateway: repairs DeepSeek reasoning_text history for thinking mode with tools', async () => {
+    const received = [];
+    const upstream = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => body += c);
+      req.on('end', () => {
+        received.push(JSON.parse(body));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const port = upstream.address().port;
+    const dir = tmpDir('gw-ds-reasoning');
+    const store = new ProviderStore({ dataDir: dir });
+    const ds = store.addProvider({ name: 'Sub2API DeepSeek', baseUrl: `http://127.0.0.1:${port}`, apiKey: 'key-ds',
+      model: 'deepseek-flash', reasoningEffort: 'max' });
+    store.setRuntimeProviders({ id: '__original__', name: 'orig', kind: 'api_key', baseUrl: 'http://127.0.0.1:1', key: 'k' }, []);
+    const thread = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    store.bindThread(thread, ds.id);
+    const free = http.createServer(); await new Promise((r) => free.listen(0, '127.0.0.1', r));
+    const gwPort = free.address().port; await new Promise((r) => free.close(r));
+    const gw = createGateway({ port: gwPort, token: 'tok', resolveRoute: (h) => router.resolveRoute(store, h) });
+    assert.strictEqual((await gw.start()).ok, true);
+    const call = (body) => new Promise((resolve, reject) => {
+      const payload = JSON.stringify(body);
+      const req = http.request({
+        host: '127.0.0.1', port: gwPort, path: '/tok/responses', method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload),
+          'x-codex-turn-metadata': JSON.stringify({ thread_id: thread }) },
+      }, (res) => { let out = ''; res.on('data', (c) => out += c); res.on('end', () => resolve(res.statusCode)); });
+      req.on('error', reject);
+      req.end(payload);
+    });
+    const tools = [{ type: 'custom', name: 'exec', format: { type: 'text' } }];
+    try {
+      const missingStep = [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'review' }] },
+        { type: 'reasoning', id: 'r1', summary: [], content: [{ type: 'reasoning_text', text: 'first thought' }],
+          encrypted_content: 'opaque-1' },
+        { type: 'custom_tool_call', id: 'ctc_1', call_id: 'call_1', name: 'exec', input: 'a' },
+        { type: 'custom_tool_call_output', call_id: 'call_1', output: 'ok' },
+        { type: 'custom_tool_call', id: 'ctc_2', call_id: 'call_2', name: 'exec', input: 'b' },
+        { type: 'custom_tool_call_output', call_id: 'call_2', output: 'ok' },
+      ];
+      assert.strictEqual(await call({ model: 'gpt-6.3-astra', input: missingStep, tools, reasoning: { effort: 'medium' } }), 200);
+      const first = received[0];
+      assert.strictEqual(first.model, 'deepseek-flash');
+      assert.deepStrictEqual(first.reasoning, { effort: 'max' });
+      assert.strictEqual(first.input.length, 7, 'missing reasoning is inserted before the tool call step');
+      assert.strictEqual(first.input[1].id, 'r1');
+      assert.strictEqual(first.input[1].content[0].text, 'first thought');
+      assert.strictEqual(first.input[4].type, 'reasoning');
+      assert.strictEqual(first.input[4].id, 'rs_ph_ctc_2');
+      assert.deepStrictEqual(first.input[4].summary, []);
+      assert.deepStrictEqual(first.input[4].content, [{ type: 'reasoning_text', text: ' ' }]);
+      assert.strictEqual(first.input[5].call_id, 'call_2');
+
+      // Resending the repaired history must not add another placeholder.
+      assert.strictEqual(await call({ model: 'gpt-6.3-astra', input: first.input, tools }), 200);
+      assert.deepStrictEqual(received[1].input, first.input);
+
+      const summaryOnly = [
+        { type: 'reasoning', id: 'r0', summary: [{ type: 'summary_text', text: 'prior thought' }], encrypted_content: 'opaque' },
+        { type: 'message', id: 'm0', role: 'assistant', phase: 'final_answer',
+          content: [{ type: 'output_text', text: 'done' }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'next' }] },
+      ];
+      assert.strictEqual(await call({ model: 'gpt-6.3-astra', input: summaryOnly, tools }), 200);
+      assert.strictEqual(received[2].input.length, 3);
+      assert.deepStrictEqual(received[2].input[0].content, [{ type: 'reasoning_text', text: 'prior thought' }]);
+      assert.deepStrictEqual(received[2].input[0].summary, []);
+
+      const messageStep = [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'go' }] },
+        { type: 'function_call_output', call_id: 'c1', output: 'ok' },
+        { type: 'message', id: 'm1', role: 'assistant', phase: 'final_answer',
+          content: [{ type: 'output_text', text: 'answer' }] },
+      ];
+      assert.strictEqual(await call({ model: 'gpt-6.3-astra', input: messageStep, tools }), 200);
+      assert.strictEqual(received[3].input.length, 4);
+      assert.strictEqual(received[3].input[2].type, 'reasoning');
+      assert.strictEqual(received[3].input[2].id, 'rs_ph_m1');
+      assert.strictEqual(received[3].input[3].id, 'm1');
+
+      const noTools = [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'go' }] },
+        { type: 'custom_tool_call', id: 'ctc_9', call_id: 'call_9', name: 'exec', input: 'x' },
+        { type: 'custom_tool_call_output', call_id: 'call_9', output: 'ok' },
+      ];
+      assert.strictEqual(await call({ model: 'gpt-6.3-astra', input: noTools }), 200);
+      assert.strictEqual(received[4].input.length, 3, 'history is left untouched when tools are absent');
+    } finally {
+      await gw.stop(); await new Promise((r) => upstream.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   await test('router: switching an existing chat, resetting it and changing the new-chat default are independent', () => {
@@ -1152,7 +1461,8 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(hud.innerHTML.match(/<polyline /g).length, 2);
       assert.strictEqual(hud.innerHTML.match(/aria-current="true"/g).length, 1);
       assert.match(hud.innerHTML, /当前.*上下文剩余 55\.5%.*缓存 76\.5%.*输出 1,826.*cp-high">↑ 32\.6.*均 28\.4/);
-      assert.match(hud.innerHTML, /Other &lt;script&gt;.*cp-low">↓ 17\.5.*均 22\.0.*Local.*全部对话/);
+      assert.match(hud.innerHTML, /Other &lt;script&gt;.*cp-low">↓ 17\.5.*均 22\.0.*Local.*插件设置/);
+      assert.doesNotMatch(hud.innerHTML, /全部对话/);
     }
     const click = (id, action = 'open-thread') => left.nodes['cp-hud'].click({ target: { closest: () =>
       Object.assign(left.element(), { 'data-cp-action': action, 'data-id': id }) } });
@@ -1167,9 +1477,14 @@ experimental_bearer_token = "sk-second"
       render(left);
       assert.match(left.nodes['cp-hud'].innerHTML, /cp-near">≈ 17\.5/);
     }
-    click('', 'browse');
-    assert.strictEqual(left.window.__codexPluginDrain().browse.page, 0);
+    click('', 'settings');
     const panel = left.nodes['cp-panel'];
+    assert.strictEqual(panel.hidden, false);
+    assert.match(panel.innerHTML, /<span class="cp-title">插件设置<\/span>/);
+    assert.match(panel.innerHTML, /data-cp-action="browse">全部对话/);
+    panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'browse' }) } });
+    assert.strictEqual(left.window.__codexPluginDrain().browse.page, 0);
+    assert.match(panel.innerHTML, /data-cp-action="settings">插件设置/);
     panel.input({ target: { getAttribute: () => 'search', value: 'Other' } });
     assert.strictEqual(left.window.__codexPluginDrain().browse.query, 'Other');
     panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'close-panel' }) } });

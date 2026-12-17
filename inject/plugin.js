@@ -445,9 +445,10 @@ function start() {
         break;
       }
       case 'updateProvider': {
-        const p = s.updateProvider(String(action.id || ''), action.patch || action);
+        const id = String(action.id || '');
+        const p = s.updateProvider(id, action.patch || action);
         state.ccPreview = null;
-        setNotice(`已更新供应商「${p.name}」`);
+        setNotice(id === ORIGINAL_ID ? `已更新「${providerName(id)}」的模型覆盖` : `已更新供应商「${p.name}」`);
         break;
       }
       case 'deleteProvider': {
