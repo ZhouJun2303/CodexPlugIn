@@ -89,6 +89,13 @@ public static class SelfTest
 
         try
         {
+            TestReinjectPreflight();
+            Ok("reinject selection and rejection of stale or pending records");
+        }
+        catch (Exception ex) { Fail("reinject preflight", ex.ToString()); }
+
+        try
+        {
             if (TestSyntheticAsar(out string synDetail)) Ok("synthetic asar round-trip & patch", synDetail);
             else Fail("synthetic asar round-trip & patch", synDetail);
         }
@@ -550,6 +557,43 @@ public static class SelfTest
         if (File.ReadAllText(rec.AsarPath) != "external") throw new Exception("Preflight wrote to disk");
     }
 
+    private static void TestReinjectPreflight()
+    {
+        using var test = new TemporaryInstall();
+        var rec = test.Record;
+        rec.Id = "fixture";
+        rec.Status = "injected";
+        var state = new PatchState { Installs = [rec] };
+        var inst = new CodexInstallation { Id = rec.Id, InstallLocation = test.Root,
+            AsarPath = rec.AsarPath, ExePath = rec.ExePath, State = InstallState.Injected };
+        void Reject(params string[] ids)
+        {
+            try { Injector.CheckReinjectTargets(state, [inst], ids); }
+            catch (InvalidOperationException) { return; }
+            catch (InvalidDataException) { return; }
+            throw new Exception("Invalid reinjection selection accepted");
+        }
+        if (!inst.SelectableForReinject || inst.SelectableForInject) throw new Exception("Wrong operation enabled");
+        Reject();
+        Reject("missing");
+        Reject(rec.Id); // Stale file hashes.
+        foreach (var status in Enum.GetValues<InstallState>().Where(s => s != InstallState.Injected))
+        {
+            inst.State = status;
+            if (inst.SelectableForReinject) throw new Exception("Unexpected reinject target: " + status);
+            Reject(rec.Id);
+        }
+        inst.State = InstallState.Injected;
+        inst.LegacyCopy = true;
+        if (inst.SelectableForReinject) throw new Exception("Legacy copy selectable");
+        inst.LegacyCopy = false;
+        inst.AsarSha256 = rec.PatchedAsarSha256;
+        rec.Status = "pending";
+        Reject(rec.Id);
+        if (File.ReadAllText(rec.AsarPath) != "patched" || File.ReadAllText(rec.BackupAsar) != "asar")
+            throw new Exception("Reinject preflight changed files");
+    }
+
     private sealed class TemporaryInstall : IDisposable
     {
         readonly string root = Directory.CreateTempSubdirectory("cp-recovery-").FullName;
@@ -648,6 +692,13 @@ public static class SelfTest
         {
             if (inst.SelectableForInject && (!inst.IsKnownBuild || inst.State != InstallState.Ready))
                 throw new InvalidOperationException("Unverified installation selectable");
+            if (inst.SelectableForReinject)
+            {
+                var targets = Injector.CheckReinjectTargets(state, installs, [inst.Id]);
+                if (targets.Count != 1 || targets[0].Install != inst)
+                    throw new InvalidOperationException("Reinject preflight selected the wrong installation");
+                output("重新注入预检通过（只读） " + inst.DisplayName);
+            }
             output($"{inst.DisplayName} {inst.Compatibility} {inst.Reason}");
         }
         return $"checked {installs.Count} installation(s), {installs.Count(i => i.IsKnownBuild)} verified builds";

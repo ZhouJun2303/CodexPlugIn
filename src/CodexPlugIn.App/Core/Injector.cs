@@ -61,7 +61,7 @@ public static class Injector
             if (targets.Count == 0)
             {
                 string msg = already.Count > 0
-                    ? "检测到的受支持 Codex 安装均已注入；如需重新注入请先执行一键恢复。"
+                    ? "受支持的 Codex 安装已注入，可在主界面点击「重新注入」更新插件。"
                     : "没有可注入的受支持安装：" + string.Join("；", installs.Select(i => $"{i.DisplayName}: {i.Reason}"));
                 ModifierLog.Warn(msg);
                 return OperationResult.Failure(msg, lines);
@@ -168,7 +168,70 @@ public static class Injector
         }
     }
 
-    private static InstalledPatchRecord InjectOne(CodexInstallation inst, PatchState state, Action<string> L)
+    internal static List<(CodexInstallation Install, InstalledPatchRecord Record)> CheckReinjectTargets(
+        PatchState? state, IReadOnlyList<CodexInstallation> installs, IReadOnlyCollection<string> ids)
+    {
+        if (state == null || ids.Count == 0)
+            throw new InvalidOperationException("没有选中已注入的安装。");
+        var targets = new List<(CodexInstallation, InstalledPatchRecord)>();
+        foreach (var id in ids.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            var inst = installs.SingleOrDefault(i => i.Id == id);
+            if (inst == null || !inst.SelectableForReinject)
+                throw new InvalidOperationException("所选安装已变化或需要恢复，请重新检测。");
+            var rec = state.Installs.SingleOrDefault(r => SameInstall(r, inst));
+            if (rec == null || rec.Mode != "inplace" || rec.Status != "injected" || rec.Id != id ||
+                !LegacyCopy.Same(rec.AsarPath, inst.AsarPath) || !LegacyCopy.Same(rec.ExePath, inst.ExePath) ||
+                rec.PatchedAsarSha256 != inst.AsarSha256 || rec.PatchedExeSha256 != inst.ExeSha256)
+                throw new InvalidDataException("所选安装与注入记录不匹配，请重新检测。");
+            ValidateRestoreSource(rec);
+            ValidateRestore(rec);
+            targets.Add((inst, rec));
+        }
+        return targets;
+    }
+
+    internal static OperationResult Reinject(IReadOnlyCollection<string> ids)
+    {
+        var lines = new List<string>();
+        void L(string message) { lines.Add(message); ModifierLog.Info(message); }
+        int completed = 0;
+        try
+        {
+            var state = PatchStateStore.Load() ?? throw new InvalidOperationException("未找到注入记录。");
+            var installs = PackageLocator.Locate(state);
+            var targets = CheckReinjectTargets(state, installs, ids);
+            if (targets.Any(t => t.Install.IsUnregisteredLayout)) WritablePackage.InspectRegistrations();
+            var known = KnownExePaths(installs, state);
+            foreach (var (inst, rec) in targets)
+            {
+                if (CodexProcesses.IsAppRunning(known))
+                    throw new InvalidOperationException("Codex 正在运行，请退出后重新注入。");
+                // Only restore the selected files. Keep the original backup,
+                // shortcuts, policy and other installation records in place.
+                L("重新注入：" + inst.DisplayName);
+                rec.Status = "pending";
+                PatchStateStore.Save(state);
+                RestoreOne(rec, L);
+                PackageLocator.Evaluate(inst, null, forceCompat: false);
+                if (!inst.SelectableForInject || !inst.IsKnownBuild)
+                    throw new InvalidDataException("恢复后的安装未通过原始构建校验：" + inst.Reason);
+                InjectOne(inst, state, L, reuseBackup: true);
+                PatchStateStore.Save(state);
+                completed++;
+                L("重新注入完成：" + inst.DisplayName);
+            }
+            return OperationResult.Success($"已重新注入 {completed} 个安装。原始备份和启动入口已保留。", lines);
+        }
+        catch (Exception ex)
+        {
+            ModifierLog.Error("重新注入失败：" + ex);
+            return OperationResult.Failure($"重新注入中止，已完成 {completed} 个安装。{ex.Message}", lines);
+        }
+    }
+
+    private static InstalledPatchRecord InjectOne(CodexInstallation inst, PatchState state, Action<string> L,
+        bool reuseBackup = false)
     {
         if (inst.Protected || !inst.SelectableForInject || !inst.IsKnownBuild)
             throw new InvalidOperationException("未通过安装及更新控制验证");
@@ -198,12 +261,15 @@ public static class Injector
             backupDir = Path.Combine(ModifierLog.DataDir, "backup", safeId);
             backupAsar = Path.Combine(backupDir, "app.asar");
             backupExe = Path.Combine(backupDir, "ChatGPT.exe");
-            Directory.CreateDirectory(backupDir);
-            WriteFileAtomic(backupAsar, origAsar);
-            WriteFileAtomic(backupExe, origExe);
+            if (!reuseBackup)
+            {
+                Directory.CreateDirectory(backupDir);
+                WriteFileAtomic(backupAsar, origAsar);
+                WriteFileAtomic(backupExe, origExe);
+            }
             VerifyOnDisk(backupAsar, asarSha, "app.asar 备份");
             VerifyOnDisk(backupExe, exeSha, "ChatGPT.exe 备份");
-            L("已备份原始 app.asar 与 ChatGPT.exe 到 " + backupDir);
+            L(reuseBackup ? "已复核并保留原始备份。" : "已备份原始 app.asar 与 ChatGPT.exe 到 " + backupDir);
             asarSddl = AclHelper.CaptureSddl(inst.AsarPath);
             exeSddl = AclHelper.CaptureSddl(inst.ExePath);
         }
@@ -448,6 +514,16 @@ public static class Injector
             return;
         }
         L($"恢复安装：{label}");
+        ValidateRestoreSource(rec);
+        ValidateRestore(rec);
+        RestoreFile(rec.AsarPath, rec.BackupAsar, rec.OriginalAsarSha256, rec.PatchedAsarSha256, rec.AsarSddl, "app.asar", L);
+        RestoreFile(rec.ExePath, rec.BackupExe, rec.OriginalExeSha256, rec.PatchedExeSha256, rec.ExeSddl, "ChatGPT.exe", L);
+        RestoreMetadata(rec.AsarPath, rec.AsarAttributes, rec.AsarWrittenUtc);
+        RestoreMetadata(rec.ExePath, rec.ExeAttributes, rec.ExeWrittenUtc);
+    }
+
+    private static void ValidateRestoreSource(InstalledPatchRecord rec)
+    {
         var manifest = PatchManifest.MatchById(rec.ManifestId);
         if (manifest == null || manifest.OriginalExeSha256 != rec.OriginalExeSha256 ||
             manifest.OriginalAsarSha256 != rec.OriginalAsarSha256 ||
@@ -455,11 +531,6 @@ public static class Injector
             throw new InvalidDataException("无法验证原安装或备份来源");
         if (!LegacyCopy.Same(rec.BackupDir, Path.Combine(ModifierLog.DataDir, "backup", SafeDirName(rec.Id))))
             throw new InvalidDataException("备份目录不属于当前安装");
-        ValidateRestore(rec);
-        RestoreFile(rec.AsarPath, rec.BackupAsar, rec.OriginalAsarSha256, rec.PatchedAsarSha256, rec.AsarSddl, "app.asar", L);
-        RestoreFile(rec.ExePath, rec.BackupExe, rec.OriginalExeSha256, rec.PatchedExeSha256, rec.ExeSddl, "ChatGPT.exe", L);
-        RestoreMetadata(rec.AsarPath, rec.AsarAttributes, rec.AsarWrittenUtc);
-        RestoreMetadata(rec.ExePath, rec.ExeAttributes, rec.ExeWrittenUtc);
     }
 
     private static void RestoreMetadata(string path, FileAttributes? attributes, DateTime? written)

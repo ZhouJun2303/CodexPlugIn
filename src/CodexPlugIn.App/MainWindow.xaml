@@ -75,18 +75,19 @@
         <Border Grid.Row="3" Background="{StaticResource CardBrush}" BorderBrush="{StaticResource BorderBrushLight}"
                 BorderThickness="1" CornerRadius="10" Padding="16,14" Margin="0,0,0,12">
             <StackPanel>
-                <Grid>
-                    <StackPanel Orientation="Horizontal">
+                <WrapPanel>
                         <Button x:Name="InjectButton" Content="一键注入" Click="InjectButton_Click"
-                                Style="{StaticResource PrimaryButton}" MinWidth="132" />
+                                Style="{StaticResource PrimaryButton}" MinWidth="116" />
+                        <Button x:Name="ReinjectButton" Content="重新注入" Click="ReinjectButton_Click"
+                                ToolTip="用当前工具内嵌的插件更新勾选的已注入安装，保留原始备份和启动入口"
+                                Style="{StaticResource SecondaryButton}" Margin="10,0,0,0" MinWidth="116" />
                         <Button x:Name="RestoreButton" Content="取消注入" Click="RestoreButton_Click"
-                                Style="{StaticResource DangerButton}" Margin="10,0,0,0" MinWidth="132" />
+                                Style="{StaticResource DangerButton}" Margin="10,0,0,0" MinWidth="116" />
                         <CheckBox x:Name="AutoRestartCheck" Content="操作成功后重启 Codex" IsChecked="False"
                                   VerticalAlignment="Center" Margin="18,0,0,0" Foreground="{StaticResource TextPrimary}" />
-                    </StackPanel>
-                    <TextBlock x:Name="BusyText" HorizontalAlignment="Right" VerticalAlignment="Center"
+                    <TextBlock x:Name="BusyText" Margin="16,0,0,0" VerticalAlignment="Center"
                                Foreground="{StaticResource AccentBrush}" FontWeight="SemiBold" />
-                </Grid>
+                </WrapPanel>
                 <WrapPanel Margin="0,10,0,0">
                     <CheckBox Content="拦截应用内更新（独立目录保留商店策略）" IsChecked="True" IsEnabled="False" />
                     <CheckBox x:Name="ForceCompatCheck" Content="强制兼容未收录版本（评估）" Margin="18,0,0,0"
@@ -103,7 +104,7 @@
                 <TextBlock Margin="0,4,0,0" Foreground="#1E40AF" FontSize="12" TextWrapping="Wrap"
                            Text="商店版注入使用独立目录。桌面和 Windows 搜索中的「Codex」指向该目录，原商店入口保留。取消注入时还原快捷方式和协议注册。" />
                 <TextBlock Margin="0,2,0,0" Foreground="#1E40AF" FontSize="12" TextWrapping="Wrap"
-                           Text="「一键注入」会打开 cmd 窗口显示进度。「取消注入」会校验备份并还原 app.asar 与 ChatGPT.exe。强制兼容仅评估版本、入口和文件结构。" />
+                           Text="开发调试时，勾选已注入的安装并点击「重新注入」即可更新插件。「取消注入」会恢复全部安装。强制兼容仅用于评估。" />
             </StackPanel>
         </Border>
 

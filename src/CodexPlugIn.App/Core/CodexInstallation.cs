@@ -48,6 +48,7 @@ public sealed class CodexInstallation
         string.IsNullOrEmpty(PackageFullName) ? InstallLocation : PackageFullName;
     public bool IsAppx => Source.StartsWith("Appx", StringComparison.Ordinal);
     public bool SelectableForInject => State == InstallState.Ready;
+    public bool SelectableForReinject => State == InstallState.Injected && !Protected && !LegacyCopy;
 
     public string StateLabel => State switch
     {

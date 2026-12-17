@@ -8,6 +8,7 @@ namespace CodexPlugIn;
 
 public partial class MainWindow : Window
 {
+    private enum Operation { Inject, Reinject, Restore }
     private bool _busy;
     private bool _loaded;
     private List<CodexInstallation> _installs = new();
@@ -24,6 +25,7 @@ public partial class MainWindow : Window
         Loaded += OnLoaded;
         Closed += (_, _) => ModifierLog.Message -= OnLogMessage;
         InjectButton.IsEnabled = false;
+        ReinjectButton.IsEnabled = false;
         RestoreButton.IsEnabled = false;
     }
 
@@ -157,17 +159,18 @@ public partial class MainWindow : Window
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
+            bool selectable = inst.SelectableForInject || inst.SelectableForReinject;
             var check = new CheckBox
             {
                 VerticalAlignment = VerticalAlignment.Top,
                 Margin = new Thickness(0, 2, 10, 0),
-                Visibility = inst.SelectableForInject ? Visibility.Visible : Visibility.Collapsed,
-                IsChecked = inst.SelectableForInject,
+                Visibility = selectable ? Visibility.Visible : Visibility.Collapsed,
+                IsChecked = selectable,
                 Tag = inst.Id,
             };
             check.Checked += (_, _) => UpdateButtons();
             check.Unchecked += (_, _) => UpdateButtons();
-            if (inst.SelectableForInject) _checks[inst.Id] = check;
+            if (selectable) _checks[inst.Id] = check;
             Grid.SetColumn(check, 0);
             grid.Children.Add(check);
 
@@ -322,11 +325,16 @@ public partial class MainWindow : Window
         StatusText.Text = string.Join(" · ", parts);
     }
 
+    private List<string> SelectedIds(Operation operation) => _installs
+        .Where(i => operation == Operation.Reinject ? i.SelectableForReinject : i.SelectableForInject)
+        .Where(i => _checks.TryGetValue(i.Id, out var check) && check.IsChecked == true)
+        .Select(i => i.Id).ToList();
+
     private void UpdateButtons()
     {
         if (InjectButton == null) return;
-        bool anyChecked = _checks.Values.Any(c => c.IsChecked == true);
-        InjectButton.IsEnabled = !_busy && anyChecked;
+        InjectButton.IsEnabled = !_busy && SelectedIds(Operation.Inject).Count > 0;
+        ReinjectButton.IsEnabled = !_busy && SelectedIds(Operation.Reinject).Count > 0;
         bool canRestore = !_busy && (
             (_state != null && (_state.Installs.Count > 0 || _state.Policy != null || _state.Launch != null)) ||
             _installs.Any(i => i.State == InstallState.Injected || i.State == InstallState.Modified) ||
@@ -338,12 +346,14 @@ public partial class MainWindow : Window
     private void SetBusy(bool busy, string text)
     {
         _busy = busy;
+        InstallPanel.IsEnabled = !busy;
         ForceCompatCheck.IsEnabled = !busy;
         BusyText.Text = text ?? "";
         Mouse.OverrideCursor = busy ? Cursors.Wait : null;
         if (busy)
         {
             InjectButton.IsEnabled = false;
+            ReinjectButton.IsEnabled = false;
             RestoreButton.IsEnabled = false;
             RefreshButton.IsEnabled = false;
         }
@@ -362,28 +372,40 @@ public partial class MainWindow : Window
     private async void InjectButton_Click(object sender, RoutedEventArgs e)
     {
         if (_busy) return;
-        var selected = _checks.Where(kv => kv.Value.IsChecked == true).Select(kv => kv.Key).ToList();
+        var selected = SelectedIds(Operation.Inject);
         if (selected.Count == 0)
         {
             MessageBox.Show(this, "没有勾选可注入的安装。", ToolInfo.Name, MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
-        await ExecuteOperationAsync(true, selected);
+        await ExecuteOperationAsync(Operation.Inject, selected);
+    }
+
+    private async void ReinjectButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_busy) return;
+        var selected = SelectedIds(Operation.Reinject);
+        if (selected.Count > 0) await ExecuteOperationAsync(Operation.Reinject, selected);
     }
 
     private async void RestoreButton_Click(object sender, RoutedEventArgs e)
     {
         if (_busy) return;
-        await ExecuteOperationAsync(false, null);
+        await ExecuteOperationAsync(Operation.Restore, null);
     }
 
-    private async Task ExecuteOperationAsync(bool inject, List<string>? selectedIds)
+    private async Task ExecuteOperationAsync(Operation operation, List<string>? selectedIds)
     {
+        bool inject = operation == Operation.Inject;
+        bool reinject = operation == Operation.Reinject;
+        SetBusy(true, "正在检查安装…");
         try
         {
             bool forceCompat = ForceCompatCheck.IsChecked == true;
             var preState = PatchStateStore.Load();
             var preInstalls = await Task.Run(() => PackageLocator.Locate(preState, forceCompat: forceCompat));
+            if (reinject)
+                await Task.Run(() => Injector.CheckReinjectTargets(preState, preInstalls, selectedIds!));
             if (inject && !preInstalls.Any(i => i.SelectableForInject && selectedIds?.Contains(i.Id) == true))
             {
                 AppendLog("选中的安装无法通过安全检查，未关闭应用");
@@ -431,8 +453,8 @@ public partial class MainWindow : Window
                 await Task.Delay(500);
             }
 
-            SetBusy(true, inject ? "正在注入…" : "正在恢复…");
-            AppendLog(inject ? "开始一键注入…" : "开始一键恢复…");
+            SetBusy(true, inject ? "正在注入…" : reinject ? "正在重新注入…" : "正在恢复…");
+            AppendLog(inject ? "开始一键注入…" : reinject ? "开始重新注入…" : "开始一键恢复…");
             OperationResult res;
             if (inject)
             {
@@ -462,6 +484,10 @@ public partial class MainWindow : Window
                     ? OperationResult.Success("注入成功。详细日志已显示在 cmd 窗口中；重新启动 Codex 后生效。")
                     : OperationResult.Failure($"注入失败（退出代码 {exitCode}）。请查看 cmd 窗口中的日志，或打开 {ModifierLog.LogFile} 查看记录。");
             }
+            else if (reinject)
+            {
+                res = await Task.Run(() => Injector.Reinject(selectedIds!));
+            }
             else
             {
                 res = await Task.Run(() => Injector.Restore());
@@ -487,7 +513,7 @@ public partial class MainWindow : Window
                 res = OperationResult.Success("已注入独立目录。从桌面或 Windows 搜索「Codex」启动。\n" + directory.ExePath +
                     (needsChoice ? "\n\n点击「确定」后，" + DesktopLaunch.ChoiceHint : "\n\ncodex:// 已指向该目录。"));
             }
-            if (!inject && res.Ok && preState?.Launch != null)
+            if (operation == Operation.Restore && res.Ok && preState?.Launch != null)
                 res.Message += "\n请让外部工具重新检测。如 Windows 询问 CODEX 协议的打开方式，请选择原应用。";
             MessageBox.Show(this, res.Message, ToolInfo.Name, MessageBoxButton.OK, res.Ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
             if (needsChoice)
@@ -502,6 +528,10 @@ public partial class MainWindow : Window
             AppendLog("操作异常：" + ex.Message);
             SetBusy(false, "");
             MessageBox.Show(this, "操作异常：" + ex.Message, ToolInfo.Name, MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            if (_busy) SetBusy(false, "");
         }
     }
 }
