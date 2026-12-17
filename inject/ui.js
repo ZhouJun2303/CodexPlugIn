@@ -13,7 +13,8 @@
     quickOpen: false,
     ccOpen: false,
     editing: null, // provider id | 'new' | null
-    draft: { name: '', baseUrl: '', apiKey: '', model: '', reasoningEffort: '' },
+    draft: null,
+    picker: {},
     importChecked: Object.create(null),
     lastNoticeAt: 0,
     lastSig: '',
@@ -245,6 +246,29 @@
     return !!node && (!node.getClientRects || node.getClientRects().length > 0);
   }
 
+  // Read only the visible composer trigger. Open menus and hidden sizing
+  // layers also contain labels for models and efforts that aren't selected.
+  function readPicker() {
+    var triggers = document.querySelectorAll('[data-composer-navigation-target="reasoning"]');
+    for (var trigger of triggers) {
+      if (!visible(trigger)) continue;
+      var label = trigger.querySelector('[data-model-selection-label]');
+      var model = label && label.getAttribute('data-model-selection-label');
+      var effort = trigger.getAttribute('data-selected-reasoning-effort');
+      if (!model && !effort) continue;
+      var text = label && (label.textContent || '').trim();
+      var effortText = '';
+      for (var option of trigger.querySelectorAll('[data-reasoning-effort]')) {
+        if (option.getAttribute('data-reasoning-effort') === effort) {
+          effortText = (option.textContent || '').trim();
+          if (effortText) break;
+        }
+      }
+      return { model: text || model || '', reasoningEffort: effortText || effort || '' };
+    }
+    return {};
+  }
+
   function detectThread() {
     // A client-new-thread UUID is a UI identity, not a request/rollout ID.
     var pending = { id: '', pending: true };
@@ -366,6 +390,18 @@
     for (var i = 0; i < st.providers.length; i++) if (st.providers[i].id === id) return st.providers[i];
     return null;
   }
+  function providerProfile(st, provider) {
+    var overrides = provider && provider.followCodex === false ? provider : {};
+    var defaults = st.codexDefaults || st.speed || {};
+    var effort = ui.picker.reasoningEffort || (ui.picker.model ? '' : defaults.reasoningEffort);
+    return {
+      model: overrides.model || ui.picker.model || defaults.model || '跟随 Codex',
+      reasoningEffort: overrides.reasoningEffort || effort || '默认',
+    };
+  }
+  function currentProfile(st) {
+    return providerProfile(st, findProvider(st, effectiveProviderId(st)));
+  }
   function tag(text, cls) {
     return '<span class="cp-tag ' + (cls || '') + '">' + esc(text) + '</span>';
   }
@@ -408,10 +444,9 @@
     var keyLine = p.kind === 'forward'
       ? '使用 Codex 当前登录凭据原样透传'
       : ('Key: ' + esc(p.maskedKey || '（未设置）'));
-    var overrideLine = (p.model
-      ? '<span>模型: ' + esc(p.model) + '</span>'
-      : '<span class="cp-muted">模型: 跟随 Codex 选择</span>') +
-      (p.reasoningEffort ? '<span>思考强度: ' + esc(p.reasoningEffort) + '</span>' : '');
+    var profile = providerProfile(st, p);
+    var overrideLine = '<span>' + (p.followCodex === false ? '自定义' : '跟随 Codex') + '</span>' +
+      '<span>模型 ' + esc(profile.model) + '</span><span>思考强度 ' + esc(profile.reasoningEffort) + '</span>';
     var actions = [];
     if (st.threadId) {
       if (st.pendingProviderId && isEffective) {
@@ -428,9 +463,9 @@
     if (!isDefault) {
       actions.push('<button class="cp-btn' + (st.threadId ? '' : ' primary') + '" data-cp-action="set-default-provider" data-id="' + esc(p.id) + '" title="之后新建的对话默认使用该供应商">设为新对话默认</button>');
     }
-    if (p.isOriginal) {
+    if (p.isOriginal || p.source === 'config') {
       actions.push('<button class="cp-btn" data-cp-action="edit-provider" data-id="' + esc(p.id) + '">编辑模型</button>');
-    } else if (p.source !== 'config') {
+    } else {
       actions.push('<button class="cp-btn" data-cp-action="edit-provider" data-id="' + esc(p.id) + '">编辑</button>');
       actions.push('<button class="cp-btn danger" data-cp-action="delete-provider" data-id="' + esc(p.id) + '">删除</button>');
     }
@@ -447,7 +482,7 @@
   function editorHtml(st) {
     if (!ui.editing) return '';
     var isNew = ui.editing === 'new';
-    var isOriginal = ui.editing === '__original__';
+    var modelOnly = ui.editing === '__original__' || ui.editing.startsWith('cfg:');
     var d = ui.draft;
     var efforts = [
       ['', '跟随 Codex 当前设置'],
@@ -465,17 +500,20 @@
     var effortOptions = efforts.map(function (item) {
       return '<option value="' + esc(item[0]) + '"' + (item[0] === currentEffort ? ' selected' : '') + '>' + esc(item[1]) + '</option>';
     }).join('');
-    var header = isOriginal ? '编辑原配置模型覆盖' : (isNew ? '添加供应商' : '编辑供应商');
+    var header = modelOnly ? '编辑模型设置' : (isNew ? '添加供应商' : '编辑供应商');
     return '<div class="cp-card cp-active" data-cp-editor="1">' +
       '<div class="cp-name" style="margin-bottom:8px;">' + header + '</div>' +
-      (isOriginal
-        ? '<div class="cp-hint" style="margin:0 0 8px;">名称、地址和密钥来自 config.toml；这里只覆盖请求中发送的模型和思考强度。</div>'
+      (modelOnly
+        ? '<div class="cp-hint" style="margin:0 0 8px;">名称、地址和密钥来自 config.toml。</div>'
         : '<div class="cp-input-row"><label>名称</label><input type="text" data-cp-field="name" placeholder="例如：公司中转" value="' + esc(d.name) + '"></div>' +
           '<div class="cp-input-row"><label>Base URL</label><input type="text" data-cp-field="baseUrl" placeholder="https://example.com 或 https://example.com/v1" value="' + esc(d.baseUrl) + '"></div>' +
           '<div class="cp-input-row"><label>API Key</label><input type="password" data-cp-field="apiKey" placeholder="' + (isNew ? 'sk-…' : '留空则保持不变') + '" value="' + esc(d.apiKey) + '"></div>') +
-      '<div class="cp-input-row"><label>模型</label><input type="text" data-cp-field="model" placeholder="留空跟随 Codex 当前模型" value="' + esc(d.model || '') + '"></div>' +
-      '<div class="cp-input-row"><label>思考强度</label><select data-cp-field="reasoningEffort">' + effortOptions + '</select></div>' +
-      '<div class="cp-hint">Codex 会在 Base URL 后追加 /responses 并发送 Responses 协议请求。填写模型或思考强度后，切换到该供应商时会覆盖请求里的 model 和 reasoning.effort；留空则沿用 Codex 当前设置。</div>' +
+      '<div class="cp-pref-row cp-follow"><label><input type="checkbox" role="switch" data-cp-field="followCodex"' +
+        (d.followCodex ? ' checked' : '') + '>跟随 Codex 的模型和思考强度</label></div>' +
+      (d.followCodex ? '<div class="cp-hint">使用输入框当前选择。需要指定 DeepSeek 等模型时，请关闭此开关。</div>' :
+        '<div class="cp-input-row"><label>模型</label><input type="text" data-cp-field="model" placeholder="留空跟随 Codex 当前模型" value="' + esc(d.model || '') + '"></div>' +
+        '<div class="cp-input-row"><label>思考强度</label><select data-cp-field="reasoningEffort">' + effortOptions + '</select></div>' +
+        '<div class="cp-hint">仅覆盖已填写的选项，留空的选项沿用 Codex 当前设置。</div>') +
       '<div class="cp-actions">' +
       '<button class="cp-btn primary" data-cp-action="save-provider">保存</button>' +
       '<button class="cp-btn" data-cp-action="cancel-edit">取消</button>' +
@@ -521,8 +559,8 @@
       else if (it.changed) tags.push(tag('有更新', 'accent'));
       else if (it.alreadyImported && !it.matchesOriginal) tags.push(tag('已导入', 'ok'));
       var sub = it.importable
-        ? esc(it.baseUrl || '') + (it.model ? ' · ' + esc(it.model) : '') +
-          (it.reasoningEffort ? ' · 思考强度 ' + esc(it.reasoningEffort) : '')
+        ? esc(it.baseUrl || '') + (it.followCodex !== false ? ' · 跟随 Codex' :
+          (it.model ? ' · ' + esc(it.model) : '') + (it.reasoningEffort ? ' · 思考强度 ' + esc(it.reasoningEffort) : ''))
         : esc(it.reason || '');
       html += '<label class="cp-check-item' + (it.selectable ? '' : ' disabled') + '">' +
         '<input type="checkbox" data-cp-field="cc-item" data-id="' + esc(it.id) + '"' + (checked ? ' checked' : '') + (it.selectable ? '' : ' disabled') + '>' +
@@ -590,7 +628,7 @@
       '</svg></span>';
   }
 
-  function requestProfileHtml(sp) {
+  function requestProfileHtml(sp, current) {
     var model = String(sp.model || '').trim();
     var effort = String(sp.reasoningEffort || '').trim();
     if (!model && !effort) return '';
@@ -598,7 +636,7 @@
     if (model) parts.push('模型 ' + model);
     parts.push('思考 ' + (effort || '默认'));
     var label = parts.join(' · ');
-    return '<span class="cp-request-profile" title="当前实际请求 · ' + esc(label) + '">' + esc(label) + '</span>';
+    return '<span class="cp-request-profile" title="' + (current ? '当前选择' : '实际请求') + ' · ' + esc(label) + '">' + esc(label) + '</span>';
   }
 
   function speedRow(st, sp, scope) {
@@ -621,7 +659,7 @@
       '<span class="cp-name">' + esc(title) + '</span></span><span class="cp-thread-sub">' +
       contextRing(sp) + '<span title="' + cacheLabel + '">缓存 ' + cache + '</span>' +
       (meta ? '<span class="cp-output">· ' + esc(meta) + '</span>' : '') + '</span>' +
-      requestProfileHtml(sp) + '</span>' +
+      requestProfileHtml(current ? currentProfile(st) : sp, current) + '</span>' +
       sparkline(sp, 'cp-line-' + scope + '-' + esc(sp.id)) +
       '<span class="cp-rates cp-' + band + '">' + (!sp.running && !sp.loading ? '<span class="cp-idle">' + status :
       '<span class="hud-speed cp-' + band + '">' + bands[band].symbol + ' ' + rate) +
@@ -631,6 +669,7 @@
   function liveRows(st, scope) {
     var rows = '';
     if (st.threadId) rows += speedRow(st, Object.assign({ id: st.threadId }, st.speed), scope);
+    else if (!st.pending) rows += '<div class="cp-draft-profile">' + requestProfileHtml(currentProfile(st), true) + '</div>';
     for (var t of st.activeThreads || []) {
       if (t.id !== st.threadId) rows += speedRow(st, Object.assign({ running: true }, t), scope);
     }
@@ -765,6 +804,7 @@
       binding: state.bindingProviderId,
       def: state.defaultProviderId,
       providers: state.providers,
+      profile: providerProfile(state, null),
       prefs: state.prefs,
       cc: ui.ccOpen && state.ccSwitch && state.ccRevision,
       status: state.status && {
@@ -851,9 +891,8 @@
       var host = p.host || p.baseUrl || '';
       var source = p.mergedCcSwitch ? '原配置 + CC Switch' : sourceLabel(p.source);
       var tip = current && st.pendingProviderId ? '取消待切换' : p.name + ' · ' + source + ' · ' + (p.baseUrl || host);
-      var quickOverride = p.model || p.reasoningEffort
-        ? ' · ' + [p.model, p.reasoningEffort].filter(Boolean).join(' / ')
-        : '';
+      var profile = providerProfile(st, p);
+      var quickOverride = ' · ' + profile.model + ' / ' + profile.reasoningEffort;
       rows += '<button class="cp-quick-item' + (current ? ' current' : '') + '" role="menuitemradio" aria-checked="' + current +
         '" data-cp-quick-provider="' + esc(p.id) + '" title="' + esc(tip) + '">' +
         providerIcon(p) + '<span class="cp-quick-info"><span class="cp-quick-name">' + esc(p.name) + (st.pendingProviderId === p.id ? ' · 待切换' : '') + '</span>' +
@@ -1002,7 +1041,7 @@
     }
     if (action === 'new-provider') {
       ui.editing = 'new';
-      ui.draft = { name: '', baseUrl: '', apiKey: '', model: '', reasoningEffort: '' };
+      ui.draft = { name: '', baseUrl: '', apiKey: '', followCodex: true, model: '', reasoningEffort: '' };
       renderPanel(true);
       return;
     }
@@ -1017,40 +1056,32 @@
       if (!p) return;
       ui.editing = id;
       ui.draft = { name: p.name || '', baseUrl: p.baseUrl || '', apiKey: '',
+        followCodex: p.followCodex !== false,
         model: p.model || '', reasoningEffort: p.reasoningEffort || '' };
       renderPanel(true);
       return;
     }
     if (action === 'cancel-edit') {
       ui.editing = null;
-      ui.draft = { name: '', baseUrl: '', apiKey: '', model: '', reasoningEffort: '' };
+      ui.draft = null;
       renderPanel(true);
       return;
     }
     if (action === 'save-provider') {
       var d = ui.draft;
-      if (ui.editing === '__original__') {
-        send({ type: 'updateProvider', id: '__original__', patch: {
-          model: (d.model || '').trim(), reasoningEffort: d.reasoningEffort || '' } });
-        ui.editing = null;
-        ui.draft = { name: '', baseUrl: '', apiKey: '', model: '', reasoningEffort: '' };
-        renderPanel(true);
-        return;
-      }
-      if (!d.name.trim()) { showToast('请填写供应商名称'); return; }
-      if (!d.baseUrl.trim()) { showToast('请填写 Base URL'); return; }
-      if (ui.editing === 'new') {
-        if (!d.apiKey.trim()) { showToast('请填写 API Key'); return; }
-        send({ type: 'addProvider', name: d.name.trim(), baseUrl: d.baseUrl.trim(), apiKey: d.apiKey.trim(),
-          model: (d.model || '').trim(), reasoningEffort: d.reasoningEffort || '' });
-      } else {
-        var patch = { name: d.name.trim(), baseUrl: d.baseUrl.trim(),
-          model: (d.model || '').trim(), reasoningEffort: d.reasoningEffort || '' };
+      var patch = { followCodex: d.followCodex, model: d.model.trim(), reasoningEffort: d.reasoningEffort };
+      if (ui.editing !== '__original__' && !ui.editing.startsWith('cfg:')) {
+        if (!d.name.trim()) { showToast('请填写供应商名称'); return; }
+        if (!d.baseUrl.trim()) { showToast('请填写 Base URL'); return; }
+        if (ui.editing === 'new' && !d.apiKey.trim()) { showToast('请填写 API Key'); return; }
+        patch.name = d.name.trim();
+        patch.baseUrl = d.baseUrl.trim();
         if (d.apiKey.trim()) patch.apiKey = d.apiKey.trim();
-        send({ type: 'updateProvider', id: ui.editing, patch: patch });
       }
+      send(ui.editing === 'new' ? Object.assign({ type: 'addProvider' }, patch) :
+        { type: 'updateProvider', id: ui.editing, patch: patch });
       ui.editing = null;
-      ui.draft = { name: '', baseUrl: '', apiKey: '', model: '', reasoningEffort: '' };
+      ui.draft = null;
       renderPanel(true);
       return;
     }
@@ -1092,6 +1123,11 @@
     var t = ev.target;
     if (!t || !t.getAttribute) return;
     var field = t.getAttribute('data-cp-field');
+    if (field === 'followCodex') {
+      ui.draft.followCodex = t.checked;
+      renderPanel(true);
+      return;
+    }
     if (field === 'model' || field === 'reasoningEffort') { ui.draft[field] = t.value; return; }
     if (field === 'cc-item') {
       var id = t.getAttribute('data-id');
@@ -1143,15 +1179,14 @@
       title = '确认下一轮切换供应商';
       warnText = '本轮继续使用当前供应商，结束或停止后切换。仅影响此对话。';
     }
+    var profile = providerProfile(state, p);
     modal.innerHTML = '<div class="cp-modal-card" role="dialog" aria-modal="true">' +
       '<div class="cp-modal-title">' + title + '</div>' +
       '<div class="cp-modal-desc">' + desc + '</div>' +
       '<div class="cp-mini-card">' +
       '<div class="cp-name">' + esc(p.name) + '</div>' +
       '<div class="cp-sub">' + esc(p.host || p.baseUrl) + '</div>' +
-      ((p.model || p.reasoningEffort)
-        ? '<div class="cp-sub cp-muted">' + esc([p.model ? '模型: ' + p.model : '', p.reasoningEffort ? '思考强度: ' + p.reasoningEffort : ''].filter(Boolean).join(' · ')) + '</div>'
-        : '') +
+      '<div class="cp-sub cp-muted">模型 ' + esc(profile.model) + ' · 思考强度 ' + esc(profile.reasoningEffort) + '</div>' +
       '<div class="cp-sub cp-muted">' + esc(keyLine) + '</div>' +
       '</div>' +
       '<div class="cp-modal-warn">' + esc(warnText) + '</div>' +
@@ -1304,7 +1339,10 @@
   window.__codexPluginDrain = function () {
     var actions = outbox.splice(0, outbox.length);
     var info = detectThread();
-    var needsApply = !state || ui.refreshAfterPress || !!saving || !!actions.length || ui.threadTitle !== info.title;
+    var picker = info.pending ? {} : readPicker();
+    var needsApply = !state || ui.refreshAfterPress || !!saving || !!actions.length || ui.threadTitle !== info.title ||
+      ui.picker.model !== picker.model || ui.picker.reasoningEffort !== picker.reasoningEffort;
+    ui.picker = picker;
     if (!entryEl || !entryEl.isConnected || !entryAnchor || entryAnchor.nextElementSibling !== entryEl ||
         !host.isConnected || !lightStyle.isConnected) ensureEntry();
     var theme = isDarkTheme() ? 'dark' : 'light';

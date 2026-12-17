@@ -336,6 +336,8 @@ experimental_bearer_token = "sk-second"
     const imported = store.getProvider('cc:ds');
     assert.strictEqual(imported.model, 'deepseek-flash');
     assert.strictEqual(imported.reasoningEffort, 'xhigh');
+    assert.strictEqual(imported.followCodex, true, 'new CC Switch imports follow Codex until explicitly changed');
+    store.updateProvider(imported.id, { followCodex: false });
 
     const same = ccswitch.previewRows(store, [rowWith('deepseek-flash', 'xhigh')]);
     assert.strictEqual(same.items[0].changed, false);
@@ -347,6 +349,7 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(store.getProvider('cc:ds').model, 'deepseek-flash', 'updates wait for confirmation');
     assert.strictEqual(ccswitch.importItems(store, ['ds'], updated.items).imported, 1);
     assert.strictEqual(store.getProvider('cc:ds').model, 'deepseek-pro');
+    assert.strictEqual(store.getProvider('cc:ds').followCodex, false);
     assert.strictEqual(store.getProvider('cc:ds').reasoningEffort, 'high');
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -411,6 +414,44 @@ experimental_bearer_token = "sk-second"
       again.updateProvider('__original__', { model: '', reasoningEffort: '' });
       assert.strictEqual(again.getProvider('__original__').model, '');
       assert.strictEqual(JSON.parse(fs.readFileSync(again.providersFile, 'utf8')).originalOverrides, undefined);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await test('store: legacy GPT pins follow Codex, custom models and explicit switches survive reloads', () => {
+    const dir = tmpDir('follow-codex');
+    try {
+      const url = 'https://relay.example';
+      const original = { id: '__original__', name: 'Original', kind: 'api_key', baseUrl: url, key: 'key' };
+      const candidate = { ...original, id: 'cfg:local', name: 'local', source: 'config' };
+      const store = new ProviderStore({ dataDir: dir });
+      const gpt = { model: 'gpt-5.6-sol', reasoningEffort: 'xhigh' };
+      const ds = { model: 'deepseek-flash', reasoningEffort: 'max' };
+      store.upsertImportedBatch([
+        { id: 'cc:gpt', name: 'GPT', baseUrl: url, apiKey: 'key', ...gpt },
+        { id: 'cc:ds', name: 'DeepSeek', baseUrl: url, apiKey: 'ds', ...ds },
+      ]);
+      const legacy = JSON.parse(fs.readFileSync(store.providersFile));
+      legacy.version = 2;
+      legacy.originalOverrides = gpt;
+      for (const p of legacy.providers) delete p.followCodex;
+      fs.writeFileSync(store.providersFile, JSON.stringify(legacy));
+      const reload = () => {
+        const s = new ProviderStore({ dataDir: dir });
+        s.setRuntimeProviders(original, [candidate]);
+        return s;
+      };
+      const migrated = reload();
+      assert.deepStrictEqual(migrated.sanitizeForUi().map(p => p.followCodex), [true, true, true, false]);
+      migrated.updateProvider(original.id, { followCodex: false });
+      migrated.updateProvider(candidate.id, { followCodex: false, ...ds });
+      migrated.updateProvider('cc:ds', { followCodex: true });
+      const next = reload();
+      assert.deepStrictEqual(next.sanitizeForUi().map(p => p.followCodex), [false, false, true, true]);
+      assert.strictEqual(next.getProvider(candidate.id).model, ds.model);
+      assert.strictEqual(next.getProvider('cc:ds').reasoningEffort, 'max', 'inactive overrides remain editable');
+      assert.strictEqual(next.getProvider(original.id).model, gpt.model);
+      assert.ok(ccswitch.providerView(next, null, '').providers.some(p => p.id === 'cc:gpt'),
+        'the original and a CC copy with different switches must stay distinguishable');
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -687,8 +728,10 @@ experimental_bearer_token = "sk-second"
     const dir = tmpDir('gw-overrides');
     const store = new ProviderStore({ dataDir: dir });
     const deepseek = store.addProvider({ name: 'DeepSeek', baseUrl: `http://127.0.0.1:${port}`, apiKey: 'key-ds',
-      model: 'deepseek-flash', reasoningEffort: 'xhigh' });
-    const plain = store.addProvider({ name: 'Plain', baseUrl: `http://127.0.0.1:${port}`, apiKey: 'key-plain' });
+      followCodex: false, model: 'deepseek-flash', reasoningEffort: 'xhigh' });
+    const plain = store.addProvider({ name: 'Plain', baseUrl: `http://127.0.0.1:${port}`, apiKey: 'key-plain',
+      model: 'gpt-5.6-sol', reasoningEffort: 'xhigh' });
+    assert.strictEqual(plain.followCodex, true);
     store.setRuntimeProviders({ id: '__original__', name: 'orig', kind: 'api_key', baseUrl: 'http://127.0.0.1:1', key: 'k' }, []);
     const tDeep = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
     const tPlain = '11111111-2222-3333-4444-555555555555';
@@ -717,12 +760,14 @@ experimental_bearer_token = "sk-second"
     assert.deepStrictEqual(first.reasoning, { effort: 'xhigh', summary: 'auto' });
     assert.strictEqual(first.input, 'hi');
     assert.strictEqual(starts[0].model, 'deepseek-flash');
+    assert.strictEqual(starts[0].codexModel, reqBody.model);
+    assert.strictEqual(starts[0].codexEffort, reqBody.reasoning.effort);
     assert.strictEqual(starts[0].reasoningEffort, 'xhigh');
     assert.strictEqual(metrics[0].outputTokens, 42);
     assert.ok(metrics[0].ended >= metrics[0].started);
 
     assert.strictEqual((await call(tPlain, reqBody)).status, 200);
-    assert.deepStrictEqual(JSON.parse(received[1].body), reqBody, 'providers without overrides receive the body unchanged');
+    assert.strictEqual(received[1].body, JSON.stringify(reqBody), 'follow mode ignores both saved fields');
     assert.strictEqual(received[1].auth, 'Bearer key-plain');
     assert.strictEqual(starts[1].model, 'gpt-6.3-astra');
     assert.strictEqual(starts[1].reasoningEffort, 'medium');
@@ -735,6 +780,12 @@ experimental_bearer_token = "sk-second"
     assert.deepStrictEqual(JSON.parse(received[3].body).reasoning, { effort: 'xhigh' });
     await call(tPlain, { ...reqBody, stream: true });
     assert.strictEqual(metrics.at(-1).outputTokens, 84, 'streamed response.completed usage is measured');
+    store.updateProvider(plain.id, { followCodex: false });
+    await call(tPlain, reqBody);
+    assert.strictEqual(JSON.parse(received.at(-1).body).model, 'gpt-5.6-sol');
+    store.updateProvider(plain.id, { followCodex: true });
+    await call(tPlain, reqBody);
+    assert.strictEqual(received.at(-1).body, JSON.stringify(reqBody));
     await gw.stop();
     await new Promise((r) => upstream.close(r));
     fs.rmSync(dir, { recursive: true, force: true });
@@ -809,7 +860,7 @@ experimental_bearer_token = "sk-second"
     const dir = tmpDir('gw-dsml');
     const store = new ProviderStore({ dataDir: dir });
     const ds = store.addProvider({ name: 'Sub2API DeepSeek', baseUrl: `http://127.0.0.1:${port}`, apiKey: 'key-ds',
-      model: 'deepseek-flash', reasoningEffort: 'max' });
+      followCodex: false, model: 'deepseek-flash', reasoningEffort: 'max' });
     store.setRuntimeProviders({ id: '__original__', name: 'orig', kind: 'api_key', baseUrl: 'http://127.0.0.1:1', key: 'k' }, []);
     const thread = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
     store.bindThread(thread, ds.id);
@@ -904,7 +955,7 @@ experimental_bearer_token = "sk-second"
     const dir = tmpDir('gw-ds-reasoning');
     const store = new ProviderStore({ dataDir: dir });
     const ds = store.addProvider({ name: 'Sub2API DeepSeek', baseUrl: `http://127.0.0.1:${port}`, apiKey: 'key-ds',
-      model: 'deepseek-flash', reasoningEffort: 'max' });
+      followCodex: false, model: 'deepseek-flash', reasoningEffort: 'max' });
     store.setRuntimeProviders({ id: '__original__', name: 'orig', kind: 'api_key', baseUrl: 'http://127.0.0.1:1', key: 'k' }, []);
     const thread = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
     store.bindThread(thread, ds.id);
@@ -1039,7 +1090,15 @@ experimental_bearer_token = "sk-second"
           }, 200);
           return;
         }
-        if (parsed.input === 'repair') {
+        if (parsed.input === 'sparse' || parsed.input === 'incomplete') {
+          res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'identity' });
+          const status = parsed.input === 'sparse' ? 'completed' : 'incomplete';
+          const lines = event('response.output_text.delta', { output_index: 0, item_id: 'm', delta: dsml }) +
+            event('response.' + status, { response: { id: 'r', status } });
+          res.end(lines.replace(/\n/g, '\r\n'));
+          return;
+        }
+        if (parsed.input === 'repair' || (parsed.stream && Array.isArray(parsed.input))) {
           writeStream(res, 'preamble\n\n' + dsml, true)();
           return;
         }
@@ -1047,7 +1106,8 @@ experimental_bearer_token = "sk-second"
           writeStream(res, fenced)();
           return;
         }
-        const text = parsed.input === 'unknown' ? unknown : fenced;
+        const text = parsed.input === 'unknown' ? unknown : parsed.input === 'qualified'
+          ? dsml.replace('name="exec"', 'name="functions.exec"') : parsed.input === 'literal' ? fenced : dsml;
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ id: 'r', output: [message(text)] }));
       });
@@ -1062,9 +1122,9 @@ experimental_bearer_token = "sk-second"
     const gateway = createGateway({ port, token: 'tok',
       resolveRoute: () => ({ provider, threadId: thread, providerId: provider.id }) });
     assert.strictEqual((await gateway.start()).ok, true);
-    const call = (input, stream = true, onChunk) => new Promise((resolve, reject) => {
+    const call = (input, stream = true, onChunk, options = {}) => new Promise((resolve, reject) => {
       const payload = JSON.stringify({ model: 'deepseek-flash', input, stream,
-        tools: [{ type: 'custom', name: 'exec', format: { type: 'text' } }] });
+        tools: [{ type: 'custom', name: 'exec', format: { type: 'text' } }], ...options });
       const request = http.request({ host: '127.0.0.1', port, path: '/tok/responses', method: 'POST',
         headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } }, (response) => {
         let output = '';
@@ -1101,6 +1161,41 @@ experimental_bearer_token = "sk-second"
       assert.ok(repaired.body.includes('echo restored'));
       assert.ok(repaired.body.includes('preamble'));
       assert.ok(repaired.body.indexOf('custom_tool_call') < repaired.body.indexOf('data: [DONE]'));
+
+      const namespace = { type: 'namespace', name: 'functions',
+        tools: [{ type: 'custom', name: 'exec', format: { type: 'grammar' } }] };
+      const additional = { type: 'additional_tools', role: 'developer', tools: [namespace] };
+      const nested = await call([additional, { role: 'user', content: 'run' }], true, null, { tools: [] });
+      assert.doesNotMatch(nested.body, /DSML/);
+      const frames = nested.body.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+      const done = frames.filter(e => e.type === 'response.output_item.done').map(e => e.item);
+      assert.deepStrictEqual(done.map(item => item.type), ['message', 'custom_tool_call']);
+      assert.strictEqual(done[0].phase, 'commentary');
+      assert.strictEqual(done[1].name, 'exec');
+      assert.strictEqual(done[1].namespace, 'functions');
+      assert.strictEqual(done[1].input, 'echo restored');
+      assert.strictEqual(frames.at(-1).type, 'response.completed');
+      assert.deepStrictEqual(frames.at(-1).response.output, done);
+      const sparse = await call('sparse', true, null, { tools: [namespace] });
+      assert.match(sparse.body, /custom_tool_call[\s\S]*response\.completed/);
+      assert.doesNotMatch(sparse.body, /DSML/);
+      const incomplete = await call('incomplete', true, null, { tools: [namespace] });
+      assert.match(incomplete.body, /response\.incomplete/);
+      assert.doesNotMatch(incomplete.body, /custom_tool_call/);
+      const ambiguous = [namespace, { ...namespace, name: 'other' }];
+      for (const [prompt, tools] of [['json', [namespace]], ['qualified', ambiguous]]) {
+        const response = await call(prompt, false, null, { tools });
+        const restored = JSON.parse(response.body).output[0];
+        assert.strictEqual(restored.type, 'custom_tool_call');
+        assert.strictEqual(restored.name, 'exec');
+        assert.strictEqual(restored.namespace, 'functions');
+      }
+      for (const [input, options] of [['ambiguous', { tools: ambiguous }], ['none', { tool_choice: 'none' }],
+        [[{ ...additional, role: 'user' }], { tools: [] }]]) {
+        const literal = await call(input, false, null, options);
+        assert.match(literal.body, /DSML/);
+        assert.doesNotMatch(literal.body, /custom_tool_call/);
+      }
 
       for (const input of ['literal', 'unknown']) {
         const result = await call(input, false);
@@ -1205,7 +1300,17 @@ experimental_bearer_token = "sk-second"
     modal.querySelector = element;
     const click = (node, attrs) => node.click({ target: { closest: () => Object.assign(element(), attrs) } });
     const drain = () => JSON.parse(JSON.stringify(window.__codexPluginDrain().actions));
-    const state = { threadId: '', providers: [{ id: '__original__', name: 'Original' }, { id: 'cc:local', name: 'Local' }] };
+    const state = { threadId: '', providers: [{ id: '__original__', name: 'Original', isOriginal: true,
+      followCodex: true, model: 'gpt-5.6-sol', reasoningEffort: 'low' },
+      { id: 'cc:local', name: 'Local', followCodex: true, model: 'gpt-5.6-sol', reasoningEffort: 'low' },
+      { id: 'cc:ds', name: 'DeepSeek', followCodex: false, model: 'deepseek-flash', reasoningEffort: 'max' }] };
+    const label = Object.assign(element(), { 'data-model-selection-label': 'gpt-6.3-astra', textContent: '6.3 Astra' });
+    const trigger = Object.assign(element(), { 'data-selected-reasoning-effort': 'xhigh',
+      querySelectorAll: () => [{ getAttribute: () => 'low', textContent: 'Low' },
+        { getAttribute: () => 'xhigh', textContent: 'Extra High' }],
+      querySelector: q => q === '[data-model-selection-label]' ? label : null });
+    document.querySelectorAll = q => q.includes('data-composer-navigation-target="reasoning"') ?
+      [{ getClientRects: () => [] }, trigger] : [];
     function selectLocal() {
       hud.pointerdown({ button: 0, preventDefault() {} });
       hud.pointerup({});
@@ -1215,8 +1320,21 @@ experimental_bearer_token = "sk-second"
     }
     assert.strictEqual(window.__codexPluginDrain().pending, false);
     window.__codexPluginApply(state);
+    assert.match(hud.innerHTML, /cp-draft-profile.*模型 6\.3 Astra · 思考 Extra High/);
+    assert.doesNotMatch(hud.innerHTML, /5\.6/);
+    assert.strictEqual(window.__codexPluginDrain().needsApply, false);
+    trigger['data-selected-reasoning-effort'] = 'medium';
+    label.textContent = '6.3';
+    assert.strictEqual(window.__codexPluginDrain().needsApply, true, 'picker changes refresh the HUD even while idle');
+    window.__codexPluginApply(state);
+    assert.match(hud.innerHTML, /模型 6\.3 · 思考 medium/);
+    window.__codexPluginApply({ ...state, defaultProviderId: 'cc:ds' });
+    assert.match(hud.innerHTML, /模型 deepseek-flash · 思考 max/);
+    window.__codexPluginApply(state);
     selectLocal();
     assert.ok(modal.innerHTML.includes('设置新对话默认供应商'));
+    assert.doesNotMatch(quick.innerHTML + modal.innerHTML, /5\.6/);
+    assert.match(modal.innerHTML, /模型 6\.3 · 思考强度 medium/);
     click(modal, { 'data-cp-confirm': 'cancel' });
     assert.deepStrictEqual(drain(), []);
     selectLocal();
@@ -1224,7 +1342,9 @@ experimental_bearer_token = "sk-second"
     assert.deepStrictEqual(drain(), [{ type: 'setDefaultProvider', providerId: 'cc:local' }]);
     const threadId = '11111111-2222-3333-4444-555555555555';
     location.pathname = '/local/' + threadId;
-    window.__codexPluginApply({ ...state, threadId });
+    window.__codexPluginApply({ ...state, threadId, speed: { model: 'gpt-5.6-sol', reasoningEffort: 'low' } });
+    assert.match(hud.innerHTML, /模型 6\.3 · 思考 medium/);
+    assert.doesNotMatch(hud.innerHTML, /5\.6/);
     selectLocal();
     click(modal, { 'data-cp-confirm': 'ok' });
     assert.deepStrictEqual(drain(), [{ type: 'bindThread', threadId, providerId: 'cc:local' }]);
@@ -1260,6 +1380,21 @@ experimental_bearer_token = "sk-second"
 
     const panel = nodes['cp-panel'];
     click(quick, { 'data-cp-action': 'open-panel' });
+    assert.doesNotMatch(panel.innerHTML, /5\.6/);
+    assert.match(panel.innerHTML, /跟随 Codex.*模型 6\.3.*思考强度 medium/);
+    assert.match(panel.innerHTML, /自定义.*模型 deepseek-flash.*思考强度 max/);
+    click(panel, { 'data-cp-action': 'new-provider' });
+    assert.match(panel.innerHTML, /data-cp-field="followCodex" checked/);
+    click(panel, { 'data-cp-action': 'cancel-edit' });
+    click(panel, { 'data-cp-action': 'edit-provider', 'data-id': '__original__' });
+    assert.doesNotMatch(panel.innerHTML, /data-cp-field="model"/);
+    panel.change({ target: { getAttribute: () => 'followCodex', checked: false } });
+    assert.match(panel.innerHTML, /data-cp-field="model"/);
+    panel.input({ target: { getAttribute: () => 'model', value: 'deepseek-flash' } });
+    panel.change({ target: { getAttribute: () => 'reasoningEffort', value: 'max' } });
+    click(panel, { 'data-cp-action': 'save-provider' });
+    assert.deepStrictEqual(drain(), [{ type: 'updateProvider', id: '__original__',
+      patch: { followCodex: false, model: 'deepseek-flash', reasoningEffort: 'max' } }]);
     assert.match(panel.innerHTML, /cc-toggle" aria-expanded="false"/);
     assert.doesNotMatch(panel.innerHTML, /cp-check-list|刷新列表/);
     assert.strictEqual(window.__codexPluginDrain().ccOpen, false);

@@ -52,7 +52,7 @@ function parseDsmlCalls(inner, tools) {
   while ((m = DSML_INVOKE_RE.exec(inner))) {
     if (inner.slice(invokeEnd, m.index).trim()) return null;
     const attrs = parseAttrs(m[1]);
-    if (!attrs.name || !tools.has(attrs.name)) return null;
+    if (!attrs.name || !tools.get(attrs.name)) return null;
     const params = [];
     DSML_PARAM_RE.lastIndex = 0;
     let pm;
@@ -104,11 +104,11 @@ function dsmlCallToTool(call, tools) {
     let input = '';
     if (inputParam) input = typeof inputParam.value === 'string' ? inputParam.value : JSON.stringify(inputParam.value);
     else if (call.params.length) input = JSON.stringify(Object.fromEntries(call.params.map((p) => [p.name, p.value])));
-    return { kind: 'custom', name: call.name, input };
+    return { kind: 'custom', name: def.name, namespace: def.namespace, input };
   }
   const args = {};
   for (const p of call.params) args[p.name] = p.value;
-  return { kind: 'function', name: call.name, arguments: JSON.stringify(args) };
+  return { kind: 'function', name: def.name, namespace: def.namespace, arguments: JSON.stringify(args) };
 }
 
 function rewriteMessageItem(item, text) {
@@ -124,30 +124,31 @@ function rewriteMessageItem(item, text) {
   }
   if (!replaced) content.unshift({ type: 'output_text', annotations: [], logprobs: [], text });
   return { ...item, type: 'message', status: 'completed', role: item.role || 'assistant',
-    phase: item.phase || 'final_answer', content };
+    phase: 'commentary', content };
 }
 
 function buildToolEvents(call, outputIndex) {
   const callId = 'call_' + crypto.randomBytes(16).toString('hex');
+  const target = { name: call.name, namespace: call.namespace };
   if (call.kind === 'custom') {
     const id = 'ctc_' + crypto.randomBytes(16).toString('hex');
-    const added = { call_id: callId, id, input: '', name: call.name, status: 'in_progress', type: 'custom_tool_call' };
-    const done = { call_id: callId, id, input: call.input, name: call.name, status: 'completed', type: 'custom_tool_call' };
+    const added = { call_id: callId, id, input: '', ...target, status: 'in_progress', type: 'custom_tool_call' };
+    const done = { ...added, input: call.input, status: 'completed' };
     return {
       events: [
         { type: 'response.output_item.added', data: { type: 'response.output_item.added', item: added, output_index: outputIndex } },
         { type: 'response.custom_tool_call_input.delta', data: { type: 'response.custom_tool_call_input.delta', delta: call.input,
           item_id: id, output_index: outputIndex } },
         { type: 'response.custom_tool_call_input.done', data: { type: 'response.custom_tool_call_input.done', call_id: callId,
-          input: call.input, item_id: id, name: call.name, output_index: outputIndex } },
+          input: call.input, item_id: id, ...target, output_index: outputIndex } },
         { type: 'response.output_item.done', data: { type: 'response.output_item.done', item: done, output_index: outputIndex } },
       ],
       finalItem: done,
     };
   }
   const id = 'fc_' + crypto.randomBytes(16).toString('hex');
-  const added = { type: 'function_call', id, call_id: callId, name: call.name, arguments: '', status: 'in_progress' };
-  const done = { type: 'function_call', id, call_id: callId, name: call.name, arguments: call.arguments, status: 'completed' };
+  const added = { type: 'function_call', id, call_id: callId, ...target, arguments: '', status: 'in_progress' };
+  const done = { ...added, arguments: call.arguments, status: 'completed' };
   return {
     events: [
       { type: 'response.output_item.added', data: { type: 'response.output_item.added', item: added, output_index: outputIndex } },
@@ -182,7 +183,8 @@ class SseRepair {
     if (!text) return;
     let data = this.pending + text;
     this.pending = '';
-    if (data.endsWith('\r')) { this.pending = '\r'; data = data.slice(0, -1); }
+    const trailingCR = data.endsWith('\r');
+    if (trailingCR) data = data.slice(0, -1);
     data = data.replace(/\r\n/g, '\n');
     let idx;
     while ((idx = data.indexOf('\n\n')) >= 0) {
@@ -190,7 +192,7 @@ class SseRepair {
       data = data.slice(idx + 2);
       this.handleBlock(block);
     }
-    this.pending += data;
+    this.pending = data + (trailingCR ? '\r' : '');
   }
 
   handleBlock(block) {
@@ -298,7 +300,7 @@ class SseRepair {
 
   finalizeState(state, text, template) {
     if (!state || state.finalized) return state && state.conversion;
-    if (typeof text === 'string') state.fullText = text;
+    if (typeof text === 'string' && text) state.fullText = text;
     const parsed = parseTerminalDsmlMessage(state.fullText, this.tools);
     if (parsed) {
       const parsedText = parsed.text.length >= state.emittedLength ? parsed.text : parsed.rawText;
@@ -331,9 +333,15 @@ class SseRepair {
 
   handleTerminal(type, data) {
     const response = isPlainObject(data.response) ? { ...data.response } : null;
-    if (!response || !Array.isArray(response.output)) { this.emit(type, data); return; }
+    if (type !== 'response.completed') {
+      // Never synthesize a tool call from a failed or incomplete turn.
+      this.messages.clear();
+      this.emit(type, data);
+      return;
+    }
     const output = [];
-    for (const item of response.output) {
+    const hasOutput = Array.isArray(response?.output);
+    for (const item of hasOutput ? response.output : []) {
       if (!item || item.type !== 'message' || !item.id) { output.push(item); continue; }
       const state = this.stateFor(item.id, {});
       const text = Array.isArray(item.content)
@@ -343,9 +351,11 @@ class SseRepair {
       if (!conversion) output.push(item);
       else if (conversion.text) output.push(rewriteMessageItem(item, conversion.text));
     }
-    this.emitConvertedTools(output);
-    response.output = output;
-    this.emit(type, { ...data, response });
+    // Codex stops reading at response.completed. Some relays omit the list
+    // or send an empty list, leaving only the previously streamed deltas.
+    for (const state of this.messages.values()) this.finalizeState(state, undefined, {});
+    this.emitConvertedTools(hasOutput ? output : Array(this.maxOutputIndex + 1));
+    this.emit(type, hasOutput ? { ...data, response: { ...response, output } } : data);
   }
 
   handleEvent(type, data) {
@@ -439,28 +449,53 @@ function couldBeginDsml(text) {
   return text[index] === '>' && index + 1 === text.length;
 }
 
-function parseRequestMeta(body) {
-  let parsed;
-  try { parsed = JSON.parse(body.toString('utf8')); } catch (_) { return null; }
-  if (!isPlainObject(parsed)) return null;
+function additionalToolLists(parsed) {
+  return Array.isArray(parsed.input) ? parsed.input
+    .filter(item => item?.type === 'additional_tools' && item.role === 'developer' && Array.isArray(item.tools))
+    .map(item => item.tools) : [];
+}
+
+function declaredTools(parsed) {
   const tools = new Map();
-  if (Array.isArray(parsed.tools)) {
-    for (const t of parsed.tools) {
-      if (isPlainObject(t) && typeof t.name === 'string' && t.name) {
-        tools.set(t.name, { type: t.type === 'custom' ? 'custom' : 'function' });
+  if (parsed.tool_choice === 'none') return tools;
+  // Codex declares functions.exec as a custom tool inside a namespace.
+  // DeepSeek may emit only "exec". Never guess between two namespaces.
+  function register(key, def) {
+    const prior = tools.get(key);
+    if (!tools.has(key)) tools.set(key, def);
+    else if (prior && (prior.namespace !== def.namespace || prior.type !== def.type || prior.name !== def.name)) {
+      tools.set(key, null);
+    }
+  }
+  function collect(list, namespace) {
+    if (!Array.isArray(list)) return;
+    for (const t of list) {
+      if (!isPlainObject(t) || typeof t.name !== 'string' || !t.name) continue;
+      if (t.type === 'namespace' && !namespace) {
+        collect(t.tools, t.name);
+      } else if (t.type === 'custom' || t.type === 'function') {
+        const def = { type: t.type, name: t.name, namespace };
+        register(t.name, def);
+        if (namespace) register(namespace + '.' + t.name, def);
       }
     }
   }
+  collect(parsed.tools);
+  for (const list of additionalToolLists(parsed)) collect(list);
+  return tools;
+}
+
+function requestProfile(parsed) {
   const reasoningEffort = isPlainObject(parsed.reasoning) && typeof parsed.reasoning.effort === 'string'
     ? parsed.reasoning.effort : '';
-  return { model: typeof parsed.model === 'string' ? parsed.model : '', reasoningEffort,
-    stream: parsed.stream !== false, tools };
+  return { model: typeof parsed.model === 'string' ? parsed.model : '', reasoningEffort };
 }
 
 function repairJsonResponse(body, tools) {
   let parsed;
   try { parsed = JSON.parse(body.toString('utf8')); } catch (_) { return null; }
-  if (!isPlainObject(parsed) || !Array.isArray(parsed.output)) return null;
+  if (!isPlainObject(parsed) || !Array.isArray(parsed.output) ||
+      (parsed.status && parsed.status !== 'completed')) return null;
   const out = [];
   let changed = false;
   let nextIndex = parsed.output.length;
@@ -593,7 +628,7 @@ function normalizeDeepSeekReasoningInput(input) {
 }
 
 function normalizeDeepSeekReasoningHistory(parsed) {
-  if (!Array.isArray(parsed.tools) || !parsed.tools.length) return false;
+  if (!(Array.isArray(parsed.tools) && parsed.tools.length) && !additionalToolLists(parsed).some(list => list.length)) return false;
   if (!Array.isArray(parsed.input)) return false;
   const result = normalizeDeepSeekReasoningInput(parsed.input);
   if (!result.changed) return false;
@@ -601,10 +636,7 @@ function normalizeDeepSeekReasoningHistory(parsed) {
   return true;
 }
 
-function rewriteRequestBody(body, provider, deepseek) {
-  let parsed;
-  try { parsed = JSON.parse(body.toString('utf8')); } catch (_) { return null; }
-  if (!isPlainObject(parsed)) return null;
+function rewriteRequestBody(parsed, provider, deepseek) {
   let changed = false;
   if (provider.model && parsed.model !== provider.model) {
     parsed.model = provider.model;
@@ -732,7 +764,10 @@ function createGateway(options) {
       sendJson(res, e.status || 400, { error: { message: e.message, type: 'codex_plugin_error' } });
       return;
     }
-    const { provider, threadId, providerId, turnId } = route;
+    const { threadId, providerId, turnId } = route;
+    // Never use dormant overrides for request rewriting, metrics or repair detection.
+    const provider = route.provider.followCodex === false ? route.provider :
+      { ...route.provider, model: '', reasoningEffort: '' };
     let upstream;
     try { upstream = new URL(provider.baseUrl); } catch (_) {
       sendJson(res, 502, { error: { message: `供应商 ${provider.name} 的服务地址无效`, type: 'codex_plugin_error' } });
@@ -781,7 +816,7 @@ function createGateway(options) {
     const lib = upstream.protocol === 'http:' ? http : https;
     let upstreamReq = null;
     let requestMeta = null;
-    let effectiveMeta = null;
+    let requestTools = new Map();
     let upstreamStarted = 0;
     let repairMode = /deepseek/i.test([provider.name, provider.model].filter(Boolean).join(' '));
     const notify = (callback, value) => {
@@ -801,6 +836,7 @@ function createGateway(options) {
     const openUpstream = () => {
       try {
         upstreamStarted = Date.now();
+        if (repairMode) headers['accept-encoding'] = 'identity';
         upstreamReq = lib.request({
           protocol: upstream.protocol,
           hostname: upstream.hostname.replace(/^\[|\]$/g, ''),
@@ -817,8 +853,10 @@ function createGateway(options) {
       }
       if (mayContainModel && threadId) {
         notify(onRequestStart, { threadId, turnId, providerId, started: upstreamStarted,
-          model: effectiveMeta?.model || provider.model || '',
-          reasoningEffort: effectiveMeta?.reasoningEffort || provider.reasoningEffort || '' });
+          codexModel: requestMeta?.model.slice(0, 200) || '',
+          codexEffort: requestMeta?.reasoningEffort.slice(0, 200) || '',
+          model: provider.model || requestMeta?.model || '',
+          reasoningEffort: provider.reasoningEffort || requestMeta?.reasoningEffort || '' });
       }
       upstreamReq.on('response', (upstreamRes) => {
         const outHeaders = {};
@@ -839,7 +877,8 @@ function createGateway(options) {
           notify(onRequestMetric, { threadId, turnId, providerId, started: upstreamStarted,
             ended: Math.max(Date.now(), upstreamStarted + 1), outputTokens });
         };
-        const canRepair = repairMode && statusCode === 200 && !outHeaders['content-encoding'];
+        const canRepair = repairMode && statusCode === 200 && (!outHeaders['content-encoding'] ||
+          outHeaders['content-encoding'] === 'identity');
         const startHeaders = () => {
           try {
             res.writeHead(statusCode, outHeaders);
@@ -858,7 +897,7 @@ function createGateway(options) {
           delete outHeaders['content-length'];
           if (!startHeaders()) return;
           const repair = new SseRepair({
-            tools: requestMeta && requestMeta.tools ? requestMeta.tools : new Map(),
+            tools: requestTools,
             write: (chunk) => {
               if (res.destroyed) return;
               try { if (!res.write(chunk)) upstreamRes.pause(); } catch (_) { /* ignore */ }
@@ -891,8 +930,7 @@ function createGateway(options) {
             reportMetric();
             let body = Buffer.concat(chunks);
             try {
-              const fixed = repairJsonResponse(body,
-                requestMeta && requestMeta.tools ? requestMeta.tools : new Map());
+              const fixed = repairJsonResponse(body, requestTools);
               if (fixed) {
                 body = fixed;
                 log(`gateway deepseek tool-call repair thread=${threadId || '-'} provider=${providerId} json`);
@@ -955,14 +993,16 @@ function createGateway(options) {
       req.on('end', () => {
         if (res.destroyed) return;
         const original = Buffer.concat(chunks);
-        requestMeta = parseRequestMeta(original);
-        if (requestMeta) {
+        let parsed, rewritten;
+        try { parsed = JSON.parse(original.toString('utf8')); } catch (_) { /* forward unmodified */ }
+        if (isPlainObject(parsed)) {
+          requestMeta = requestProfile(parsed);
           const effectiveModel = provider.model || requestMeta.model;
           repairMode = /deepseek/i.test([provider.name, effectiveModel].filter(Boolean).join(' '));
+          if (repairMode) requestTools = declaredTools(parsed);
+          rewritten = rewriteRequestBody(parsed, provider, repairMode);
         }
-        const rewritten = rewriteRequestBody(original, provider, repairMode);
         const body = rewritten || original;
-        effectiveMeta = parseRequestMeta(body);
         if (rewritten) headers['content-length'] = String(rewritten.length);
         if (!openUpstream()) return;
         upstreamReq.end(body);

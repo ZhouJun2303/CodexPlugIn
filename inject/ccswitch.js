@@ -81,15 +81,15 @@ function previewRows(store, rows) {
     const existing = store.getProvider(persistentId);
     const match = parsed.importable && providers.find((p) => sameProvider(p, parsed));
     const matchesOriginal = !!match && match.id === ORIGINAL_ID;
-    const keepFollow = !!existing && !existing.model && !existing.reasoningEffort;
-    const targetOverrides = keepFollow ? { model: '', reasoningEffort: '' } : parsed;
+    const followCodex = existing?.followCodex !== false;
     const changed = !!parsed.importable && !!existing &&
-      (!sameProvider(existing, parsed) || !sameOverrides(existing, targetOverrides) || existing.name !== name);
+      (!sameProvider(existing, parsed) || (!followCodex && !sameOverrides(existing, parsed)) || existing.name !== name);
     items.push({
       id,
       persistentId,
       name,
       baseUrl: parsed.baseUrl || '',
+      followCodex,
       model: parsed.model || '',
       reasoningEffort: parsed.reasoningEffort || '',
       wireApi: parsed.wireApi || '',
@@ -118,6 +118,7 @@ function publicPreview(result) {
       persistentId: it.persistentId,
       name: it.name,
       baseUrl: it.baseUrl,
+      followCodex: it.followCodex,
       model: it.model,
       reasoningEffort: it.reasoningEffort,
       wireApi: it.wireApi,
@@ -135,7 +136,8 @@ function publicPreview(result) {
 // must keep using their real IDs, even if the original config later changes.
 function providerView(store, ccPreview, threadId) {
   const original = store.getProvider(ORIGINAL_ID);
-  const copies = store.providers.filter((p) => p.id.startsWith('cc:') && sameProvider(original, p));
+  const copies = store.providers.filter((p) => p.id.startsWith('cc:') && sameProvider(original, p) &&
+    p.followCodex === original.followCodex && (p.followCodex || sameOverrides(original, p)));
   const alias = ccPreview?.originalName || copies[0]?.name;
   const hidden = new Set(copies.map((p) => p.id));
   const displayId = (id) => hidden.has(id) ? ORIGINAL_ID : id;
@@ -167,14 +169,15 @@ function importItems(store, ids, items) {
     const existing = store.getProvider(item.persistentId);
     // Providers that already follow Codex's model picker keep doing so; CC Switch
     // updates only refresh their endpoint, key or name.
-    const keepFollow = !!existing && !existing.model && !existing.reasoningEffort;
+    const keepFollow = existing?.followCodex === true;
     batch.push({
       id: item.persistentId,
       name: item.name,
       baseUrl: item.baseUrl,
       apiKey: item.key,
-      model: keepFollow ? '' : item.model,
-      reasoningEffort: keepFollow ? '' : item.reasoningEffort,
+      followCodex: existing?.followCodex !== false,
+      model: keepFollow ? existing.model : item.model,
+      reasoningEffort: keepFollow ? existing.reasoningEffort : item.reasoningEffort,
       headers: item.headers,
       query: item.query,
       source: 'ccswitch:' + item.id,

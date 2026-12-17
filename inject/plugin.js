@@ -64,6 +64,7 @@ function start() {
     notice: null,
     ccPreview: null,
     ccRevision: 0,
+    codexDefaults: {},
   };
   const seenThreads = new Set();
   const retiredTurns = new Map();
@@ -175,6 +176,12 @@ function start() {
     originalConfigText = baseText;
     originalConfigExisted = existed;
     lastAppliedText = next;
+    const config = parsed.value;
+    const profile = config.profiles?.[config.profile];
+    state.codexDefaults = {
+      model: profile?.model || config.model || '',
+      reasoningEffort: profile?.model_reasoning_effort || config.model_reasoning_effort || '',
+    };
 
     const previousProviders = store.runtimeProviders;
     store.setRuntimeProviders(analysis.original, analysis.candidates);
@@ -254,6 +261,7 @@ function start() {
       if (speed) speed.noteRequest(info);
       requestProfiles.set(info.threadId, {
         providerId: info.providerId,
+        codex: { model: info.codexModel, reasoningEffort: info.codexEffort },
         model: String(info.model || '').slice(0, 200),
         reasoningEffort: String(info.reasoningEffort || '').slice(0, 200),
       });
@@ -345,6 +353,7 @@ function start() {
       pending: !!entry.pending,
       threadId,
       threadTitle: history.names.get(threadId),
+      codexDefaults: requestProfiles.get(threadId)?.codex || state.codexDefaults,
       threadPage: entry.browse ? history.page(entry.browse, threadId, speeds, now) : undefined,
       clientThreadId: entry.clientThreadId || '',
       clientDraft: !!entry.clientDraft,
@@ -464,6 +473,7 @@ function start() {
       }
       case 'addProvider': {
         const p = s.addProvider({ name: action.name, baseUrl: action.baseUrl, apiKey: action.apiKey,
+          followCodex: action.followCodex,
           model: action.model, reasoningEffort: action.reasoningEffort, headers: action.headers, query: action.query });
         state.ccPreview = null;
         setNotice(`已添加供应商「${p.name}」`);

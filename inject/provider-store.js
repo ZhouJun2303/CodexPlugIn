@@ -18,9 +18,20 @@ function cleanOptional(value, label) {
 function validateOverrides(input) {
   const patch = input && typeof input === 'object' ? input : {};
   return {
+    followCodex: patch.followCodex !== false,
     model: cleanOptional(patch.model, '模型名称'),
     reasoningEffort: cleanOptional(patch.reasoningEffort, '思考强度'),
   };
+}
+
+function savedOverrides(item) {
+  const model = typeof item.model === 'string' ? item.model.trim() : '';
+  // Old versions copied the Codex model into saved overrides. Keep custom
+  // backends such as DeepSeek working, but unpin historical GPT selections.
+  const followCodex = typeof item.followCodex === 'boolean' ? item.followCodex :
+    !model || /^(?:openai\/)?(?:gpt|codex|o\d)(?:[-.\s]|$)/i.test(model);
+  return { followCodex, model,
+    reasoningEffort: typeof item.reasoningEffort === 'string' ? item.reasoningEffort.trim() : '' };
 }
 
 function validateProviderInput(input, options) {
@@ -74,7 +85,7 @@ class ProviderStore {
     this.settings = { hudVisible: true, entrySpeedVisible: true };
     this.defaultProviderId = ORIGINAL_ID;
     this.runtimeProviders = [];
-    this.originalOverrides = { model: '', reasoningEffort: '' };
+    this.runtimeOverrides = {};
     this.load();
   }
 
@@ -86,11 +97,11 @@ class ProviderStore {
     let migrateSecrets = false;
     if (data && typeof data === 'object') {
       this.defaultProviderId = typeof data.defaultProviderId === 'string' ? data.defaultProviderId : ORIGINAL_ID;
-      if (data.originalOverrides && typeof data.originalOverrides === 'object') {
-        this.originalOverrides = {
-          model: typeof data.originalOverrides.model === 'string' ? data.originalOverrides.model.trim() : '',
-          reasoningEffort: typeof data.originalOverrides.reasoningEffort === 'string' ? data.originalOverrides.reasoningEffort.trim() : '',
-        };
+      if (util.isPlainObject(data.originalOverrides)) {
+        this.runtimeOverrides[ORIGINAL_ID] = savedOverrides(data.originalOverrides);
+      }
+      for (const [id, item] of Object.entries(data.configOverrides || {})) {
+        if (id.startsWith('cfg:') && util.isPlainObject(item)) this.runtimeOverrides[id] = savedOverrides(item);
       }
       if (Array.isArray(data.providers)) {
         for (const item of data.providers) {
@@ -106,8 +117,7 @@ class ProviderStore {
             source: typeof item.source === 'string' ? item.source : 'manual',
             baseUrl: typeof item.baseUrl === 'string' ? item.baseUrl : '',
             key,
-            model: typeof item.model === 'string' ? item.model : '',
-            reasoningEffort: typeof item.reasoningEffort === 'string' ? item.reasoningEffort : '',
+            ...savedOverrides(item),
             headers: util.isPlainObject(options.headers) ? options.headers : {},
             query: util.isPlainObject(options.query) ? options.query : {},
           });
@@ -167,22 +177,23 @@ class ProviderStore {
   }
 
   saveProviders(providers = this.providers, defaultProviderId = this.defaultProviderId,
-      originalOverrides = this.originalOverrides) {
+      runtimeOverrides = this.runtimeOverrides) {
     const out = providers.map((p) => ({
       id: p.id,
       name: p.name,
       source: p.source,
       baseUrl: p.baseUrl,
       key: this._encryptKey(p.key),
+      followCodex: p.followCodex,
       model: p.model || '',
       reasoningEffort: p.reasoningEffort || '',
       encryptedOptions: this._encryptKey(JSON.stringify({ headers: p.headers || {}, query: p.query || {} })),
     }));
-    const payload = { version: 2, defaultProviderId, providers: out };
-    if (originalOverrides.model || originalOverrides.reasoningEffort) {
-      payload.originalOverrides = originalOverrides;
-    }
+    const { [ORIGINAL_ID]: originalOverrides, ...configOverrides } = runtimeOverrides;
+    const payload = { version: 3, defaultProviderId, providers: out, originalOverrides };
+    if (Object.keys(configOverrides).length) payload.configOverrides = configOverrides;
     util.writeJsonAtomic(this.providersFile, payload);
+    this.runtimeOverrides = runtimeOverrides;
     this.providers = providers;
     this.defaultProviderId = defaultProviderId;
   }
@@ -197,29 +208,19 @@ class ProviderStore {
     util.writeJsonAtomic(this.settingsFile, this.settings);
   }
 
-  _withOriginalOverrides(provider) {
-    if (!provider || provider.id !== ORIGINAL_ID) return provider;
-    return { ...provider, model: this.originalOverrides.model || '',
-      reasoningEffort: this.originalOverrides.reasoningEffort || '' };
-  }
-
   setRuntimeProviders(original, candidates) {
-    const list = [];
-    if (original) list.push(this._withOriginalOverrides(original));
-    for (const c of candidates || []) list.push(c);
-    this.runtimeProviders = list;
+    this.runtimeProviders = [original, ...(candidates || [])].filter(Boolean)
+      .map(p => ({ ...p, ...(this.runtimeOverrides[p.id] || validateOverrides()) }));
   }
 
-  setOriginalOverrides(patch) {
-    const merged = {
-      model: patch && patch.model !== undefined ? patch.model : this.originalOverrides.model,
-      reasoningEffort: patch && patch.reasoningEffort !== undefined ? patch.reasoningEffort : this.originalOverrides.reasoningEffort,
-    };
-    const v = validateOverrides(merged);
-    this.saveProviders(this.providers, this.defaultProviderId, v);
-    this.originalOverrides = v;
-    this.runtimeProviders = this.runtimeProviders.map((p) => p.id === ORIGINAL_ID ? { ...p, ...v } : p);
-    return this.getProvider(ORIGINAL_ID) || { id: ORIGINAL_ID, ...v };
+  setRuntimeOverrides(id, patch) {
+    if (this.isBusy(id)) throw new Error('供应商正在使用中');
+    const v = validateOverrides({ ...this.runtimeOverrides[id], ...patch });
+    const next = { ...this.runtimeOverrides, [id]: v };
+    if (v.followCodex && !v.model && !v.reasoningEffort) delete next[id];
+    this.saveProviders(this.providers, this.defaultProviderId, next);
+    this.runtimeProviders = this.runtimeProviders.map(p => p.id === id ? { ...p, ...v } : p);
+    return this.getProvider(id) || { id, ...v };
   }
 
   allProviders() {
@@ -241,6 +242,7 @@ class ProviderStore {
       source: 'manual',
       baseUrl: v.baseUrl,
       key: v.apiKey,
+      followCodex: v.followCodex,
       model: v.model,
       reasoningEffort: v.reasoningEffort,
       headers: v.headers,
@@ -251,11 +253,8 @@ class ProviderStore {
   }
 
   updateProvider(id, patch) {
-    if (id === ORIGINAL_ID) {
-      return this.setOriginalOverrides({
-        model: patch && patch.model !== undefined ? patch.model : undefined,
-        reasoningEffort: patch && patch.reasoningEffort !== undefined ? patch.reasoningEffort : undefined,
-      });
+    if (id === ORIGINAL_ID || this.runtimeProviders.some(p => p.id === id && p.source === 'config')) {
+      return this.setRuntimeOverrides(id, patch);
     }
     const provider = this.providers.find((p) => p.id === id);
     if (!provider) throw new Error('供应商不存在');
@@ -263,6 +262,7 @@ class ProviderStore {
       name: patch && patch.name !== undefined ? patch.name : provider.name,
       baseUrl: patch && patch.baseUrl !== undefined ? patch.baseUrl : provider.baseUrl,
       apiKey: patch && typeof patch.apiKey === 'string' && patch.apiKey.trim() ? patch.apiKey : provider.key,
+      followCodex: patch?.followCodex ?? provider.followCodex,
       model: patch && patch.model !== undefined ? patch.model : provider.model,
       reasoningEffort: patch && patch.reasoningEffort !== undefined ? patch.reasoningEffort : provider.reasoningEffort,
       headers: patch && patch.headers !== undefined ? patch.headers : provider.headers,
@@ -277,7 +277,7 @@ class ProviderStore {
 
   _stageProvider(next, previous, v) {
     if (this.isBusy(previous.id)) throw new Error('供应商正在使用中');
-    const p = { ...previous, name: v.name, baseUrl: v.baseUrl, key: v.apiKey,
+    const p = { ...previous, name: v.name, baseUrl: v.baseUrl, key: v.apiKey, followCodex: v.followCodex,
       model: v.model, reasoningEffort: v.reasoningEffort, headers: v.headers, query: v.query };
     const index = next.findIndex((item) => item.id === p.id);
     if (index < 0) next.push(p); else next[index] = p;
@@ -365,6 +365,7 @@ class ProviderStore {
         baseUrl: p.baseUrl,
         host,
         wireApi: p.wireApi || '',
+        followCodex: p.followCodex !== false,
         model: p.model || '',
         reasoningEffort: p.reasoningEffort || '',
         maskedKey: masked,
