@@ -518,6 +518,21 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(util.sanitizeStaleResourcePaths(untouched, res), untouched);
   });
 
+  await test('store: recent conversations default to two and persist visibility and count independently', () => {
+    const dataDir = tmpDir('recent-settings');
+    try {
+      fs.writeFileSync(path.join(dataDir, 'settings.json'), '{"entrySpeedVisible":false}');
+      const store = new ProviderStore({ dataDir });
+      assert.strictEqual(store.settings.recentVisible, true);
+      assert.strictEqual(store.settings.recentCount, 2);
+      store.setPrefs({ recentCount: 4 });
+      store.setPrefs({ recentVisible: false });
+      store.setPrefs({ recentCount: 999, recentVisible: 'true' });
+      assert.deepStrictEqual(new ProviderStore({ dataDir }).settings,
+        { hudVisible: true, entrySpeedVisible: false, recentVisible: false, recentCount: 4 });
+    } finally { fs.rmSync(dataDir, { recursive: true, force: true }); }
+  });
+
   await test('store: CRUD, DPAPI fallback, bindings and sanitization', () => {
     const dir = tmpDir('store');
     const store = new ProviderStore({ dataDir: dir });
@@ -790,6 +805,68 @@ experimental_bearer_token = "sk-second"
     await gw.stop();
     await new Promise((r) => upstream.close(r));
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('gateway: first content is timed before usage, once per request across split SSE frames', async () => {
+    const threadId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const speed = new SpeedMeter('');
+    const first = [], metrics = [];
+    let origin;
+    const upstream = http.createServer((req, res) => {
+      req.resume();
+      origin = res;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(': ping\n\ndata: {"type":"response.created"}\n\ndata: {"type":"response.in_progress"}\n\n');
+      res.write('data: {"type":"response.output_text.delta","delta":""}\n\n');
+    });
+    await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+    const provider = { name: 'Relay', baseUrl: 'http://127.0.0.1:' + upstream.address().port };
+    const gateway = createGateway({ port: 0, token: 'tok',
+      resolveRoute: () => ({ threadId, turnId: 'turn', providerId: 'relay', provider }),
+      onRequestStart: info => speed.noteRequest(info),
+      onFirstToken(info) { first.push(info); speed.noteFirstToken(info); },
+      onRequestMetric(info) { metrics.push(info); speed.acceptRequest(info); },
+    });
+    try {
+      const { port } = await gateway.start();
+      const snapshot = () => speed.snapshot(Date.now(), threadId)[threadId];
+      for (const type of ['output_text', 'reasoning_summary_text', 'function_call_arguments', 'custom_tool_call_input']) {
+        const count = first.length;
+        const response = await fetch('http://127.0.0.1:' + port + '/tok/v1/responses', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"stream":true}',
+          signal: AbortSignal.timeout(5000),
+        });
+        const reader = response.body.getReader();
+        let received = '';
+        const until = async marker => {
+          while (!received.includes(marker)) {
+            const { value, done } = await reader.read();
+            assert.ok(!done);
+            received += Buffer.from(value).toString();
+          }
+        };
+        origin.write('event: response.' + type + '.delta\r\ndata: {"delta":"par');
+        await until('par');
+        assert.strictEqual(first.length, count);
+        assert.strictEqual(snapshot().firstTokenMs, null, 'new request clears the previous latency');
+        origin.write('tial"}\r\n\r\n');
+        await until('partial');
+        assert.strictEqual(metrics.length, count, 'still streaming');
+        assert.strictEqual(first.length, count + 1);
+        const latency = snapshot().firstTokenMs;
+        assert.ok(Number.isFinite(latency) && latency >= 0);
+        origin.end('data: {"type":"response.output_text.delta","delta":"more"}\n\n' +
+          'data: {"type":"response.completed","response":{"usage":{"output_tokens":10}}}\n\n');
+        while (!(await reader.read()).done) { /* drain */ }
+        assert.strictEqual(first.length, count + 1);
+        assert.strictEqual(metrics[count].requestId, first[count].requestId);
+        assert.strictEqual(snapshot().firstTokenMs, latency);
+      }
+    } finally {
+      await gateway.stop();
+      upstream.closeAllConnections();
+      await new Promise(resolve => upstream.close(resolve));
+    }
   });
 
   await test('gateway: DeepSeek speed is sampled once at response.completed even if Codex closes early', async () => {
@@ -1582,6 +1659,28 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(snap.avg, 160 / 6, 'conversation request average survives a new turn');
   });
 
+  await test('speed: late first tokens and completions cannot replace the newest request or replay rollout trends', () => {
+    const threadId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const speed = new SpeedMeter('');
+    const meter = new TurnMeter(threadId);
+    meter.trend = () => assert.fail('the request meter already supplies the trend');
+    meter.output = 25;
+    speed.sessions.set('rollout', { id: threadId, meter });
+    const older = { threadId, requestId: 1, turnId: 'first', started: 1000 };
+    const latest = { threadId, requestId: 2, turnId: 'next', started: 1000 };
+    speed.noteRequest(older);
+    speed.noteRequest(latest);
+    speed.noteFirstToken({ ...older, firstTokenMs: 123 });
+    assert.strictEqual(speed.snapshot(1200, threadId)[threadId].firstTokenMs, null);
+    speed.noteFirstToken({ ...latest, firstTokenMs: 250 });
+    speed.acceptRequest({ ...latest, ended: 2000, outputTokens: 15 });
+    speed.acceptRequest({ ...older, ended: 3000, outputTokens: 10 });
+    const row = speed.snapshot(4000, threadId)[threadId];
+    assert.strictEqual(row.firstTokenMs, 250);
+    assert.deepStrictEqual(row.trend, [15]);
+    assert.strictEqual(row.output, 25);
+  });
+
   await test('speed: separate context remaining, cache hits and rolling speed across usage events', () => {
     const m = new TurnMeter('test');
     const start = Date.now();
@@ -1776,6 +1875,53 @@ experimental_bearer_token = "sk-second"
     }
   });
 
+  await test('speed: recent conversations use successful completion time, exclude active and selected threads', () => {
+    const dir = tmpDir('recent-threads'), meter = new SpeedMeter(dir);
+    const now = Date.now(), folder = meter._folders(now)[0];
+    const ids = Array.from({ length: 8 }, (_, i) => '11111111-2222-3333-4444-' + String(i).padStart(12, '0'));
+    const file = i => path.join(folder, 'rollout-test-' + ids[i] + '.jsonl');
+    const event = (type, offset, turn_id = 'turn') => JSON.stringify({
+      timestamp: new Date(now + offset).toISOString(), type: 'event_msg', payload: { type, turn_id },
+    }) + '\n';
+    const finish = (i, type, offset, extras = {}) => fs.writeFileSync(file(i),
+      JSON.stringify({ type: 'session_meta', payload: { id: ids[i], ...extras } }) + '\n' +
+      event('task_started', offset - 1000) + event(type, offset));
+    const recent = (selected = '', speeds = {}, count = 2) =>
+      meter.recentCompleted(selected, speeds, count).map(row => row.id);
+    try {
+      fs.mkdirSync(folder, { recursive: true });
+      finish(0, 'turn_complete', -1000);
+      finish(1, 'task_complete', -3000);
+      finish(2, 'task_complete', -2000);
+      finish(3, 'turn_aborted', -500);
+      finish(4, 'turn_failed', -400);
+      finish(5, 'task_complete', -300, { thread_source: 'guardian_review' });
+      finish(6, 'turn_complete', -200, { source: { subagent: { other: 'worker' } },
+        parent_thread_id: ids[0], session_id: ids[0] });
+      finish(7, 'task_complete', -3600000);
+      fs.appendFileSync(file(1), event('token_count', -50));
+      meter.noteRequest({ threadId: ids[0], started: now - 2000, requestId: 1 });
+      meter.noteFirstToken({ threadId: ids[0], requestId: 1, firstTokenMs: 345 });
+      meter.poll(now);
+      assert.deepStrictEqual(recent(), [ids[0], ids[2]]);
+      assert.strictEqual(meter.recentCompleted('', {}, 1)[0].firstTokenMs, 345);
+      assert.deepStrictEqual(recent(ids[0]), [ids[2], ids[1]]);
+      assert.deepStrictEqual(recent('', { [ids[0]]: { running: true } }, 1), [ids[2]]);
+      assert.deepStrictEqual(recent('', {}, 5), [ids[0], ids[2], ids[1]]);
+      fs.appendFileSync(file(0), event('turn_started', 500, 'next'));
+      meter.poll(now + 1000);
+      assert.deepStrictEqual(recent(), [ids[2], ids[1]]);
+      fs.appendFileSync(file(0), event('task_complete', 1500, 'next'));
+      meter.poll(now + 2000);
+      assert.deepStrictEqual(recent(), [ids[0], ids[2]]);
+      meter.poll(now + 700000);
+      assert.strictEqual(meter.sessions.size, 0);
+      assert.deepStrictEqual(recent(), [ids[0], ids[2]], 'recent display needs no active file watches');
+      meter.noteRequest({ threadId: ids[0], requestId: 2, started: now + 700000 });
+      assert.deepStrictEqual(recent(), [ids[2], ids[1]]);
+    } finally { meter.stop(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
   await test('ui: total sidebar speed, per-window HUD speed, drafts and ambiguous selection', () => {
     function renderer() {
       const nodes = {};
@@ -1824,17 +1970,18 @@ experimental_bearer_token = "sk-second"
     const a = '12345678-1234-1234-1234-123456789abc';
     const b = '12345678-1234-1234-1234-123456789def';
     const activeThreads = [
-      { id: a, rate: 32.6, avg: 28.4, trend: [20, 27, 32.6], contextWindow: 1000, contextLeft: 555, cacheHit: 0.765,
+      { id: a, firstTokenMs: 1250, rate: 32.6, avg: 28.4, trend: [20, 27, 32.6], contextWindow: 1000, contextLeft: 555, cacheHit: 0.765,
         model: 'gpt-6.3-astra', reasoningEffort: 'high', bindingProviderId: '__original__' },
-      { id: b, rate: 17.5, avg: 22, title: 'Other <script>', trend: [25, 24, 17.5], bindingProviderId: 'other' },
+      { id: b, firstTokenMs: 430, rate: 17.5, avg: 22, title: 'Other <script>', trend: [25, 24, 17.5], bindingProviderId: 'other' },
     ];
-    function render(view) {
+    function render(view, extra = {}) {
       const result = view.window.__codexPluginDrain();
       const speed = activeThreads.find(x => x.id === result.threadId);
       view.window.__codexPluginApply({
         ...result, activeThreads, bindingProviderId: speed?.bindingProviderId,
         providers: [{ id: '__original__', name: 'Local' }, { id: 'other', name: 'Remote <DS>' }],
         speed: speed && { ...speed, running: true, sampled: true, avg: 28.4, output: 1826 },
+        ...extra,
       });
       return result;
     }
@@ -1849,6 +1996,7 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
       const hud = left.nodes['cp-hud'];
       assert.match(hud.innerHTML, /合计.*50\.1.*2 个生成中/);
+      assert.match(hud.innerHTML, /最近一次请求的首字耗时 1250 ms.*首字 1\.25 s.*首字 430 ms/s);
       assert.strictEqual(hud.innerHTML.match(/class="cp-speed-row"/g).length, 2);
       assert.deepStrictEqual([...hud.innerHTML.matchAll(/class="cp-thread-provider" title="([^"]+)"/g)].map(m => m[1]),
         ['供应商 Local', '供应商 Remote &lt;DS&gt;']);
@@ -1856,8 +2004,8 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(hud.innerHTML.match(/<polyline /g).length, 2);
       assert.strictEqual(hud.innerHTML.match(/aria-current="true"/g).length, 1);
       assert.match(hud.innerHTML, /当前.*已用上下文 44\.5%（445 \/ 1,000 tokens）.*缓存 76\.5%.*输出 1,826.*模型 gpt-6\.3-astra · 思考 high.*cp-rates cp-high.*cp-high">↑ 32\.6.*均 28\.4/);
-      assert.match(hud.innerHTML, /Other &lt;script&gt;.*cp-low">↓ 17\.5.*均 22\.0.*Local.*插件设置/);
-      assert.doesNotMatch(hud.innerHTML, /全部对话/);
+      assert.match(hud.innerHTML, /Other &lt;script&gt;.*cp-low">↓ 17\.5.*均 22\.0.*Local.*全部对话/);
+      assert.doesNotMatch(hud.innerHTML, /插件设置|最近完成/);
     }
     const click = (id, action = 'open-thread') => left.nodes['cp-hud'].click({ target: { closest: () =>
       Object.assign(left.element(), { 'data-cp-action': action, 'data-id': id }) } });
@@ -1872,12 +2020,39 @@ experimental_bearer_token = "sk-second"
       render(left);
       assert.match(left.nodes['cp-hud'].innerHTML, /cp-near">≈ 17\.5/);
     }
-    click('', 'settings');
+    const recentThreads = ['abc123', 'def456'].map((suffix, i) => ({
+      id: '12345678-1234-1234-1234-123456' + suffix, title: 'Finished ' + i,
+      firstTokenMs: 600, rate: 150, avg: 80, running: false, completedAt: Date.now() - i,
+    }));
+    const hud = left.nodes['cp-hud'];
+    render(left, { recentThreads });
+    assert.match(hud.innerHTML, /50\.1.*2 个生成中.*最近完成 · 2.*Finished 0.*首字 600 ms.*已完成.*Finished 1/s);
+    assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
+    click('', 'fold-recent');
+    assert.doesNotMatch(hud.innerHTML, /Finished/);
+    click('', 'fold-recent');
+    assert.match(hud.innerHTML, /Finished 1/);
+    click(recentThreads[1].id);
+    assert.strictEqual(left.window.navigation.threadSelection.conversationId, recentThreads[1].id);
+    render(left, { recentThreads, prefs: { recentVisible: false } });
+    assert.doesNotMatch(hud.innerHTML, /最近完成|Finished/);
+    render(left);
+    click('', 'browse');
     const panel = left.nodes['cp-panel'];
     assert.strictEqual(panel.hidden, false);
+    assert.strictEqual(left.window.__codexPluginDrain().browse.page, 0);
+    assert.match(panel.innerHTML, /<span class="cp-title">全部对话<\/span>/);
+    panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'settings' }) } });
     assert.match(panel.innerHTML, /<span class="cp-title">插件设置<\/span>/);
+    assert.match(panel.innerHTML, /pref-recent" checked.*pref-recent-count.*value="2" selected/);
+    panel.change({ target: { getAttribute: () => 'pref-recent-count', value: '3' } });
+    panel.change({ target: { getAttribute: () => 'pref-recent', checked: false } });
+    const actions = left.window.__codexPluginDrain().actions;
+    assert.strictEqual(actions[0].prefs.recentCount, 3);
+    assert.strictEqual(actions[1].prefs.recentVisible, false);
     assert.match(panel.innerHTML, /data-cp-action="browse">全部对话/);
     assert.match(panel.innerHTML, /cp-thread-provider" title="供应商 Remote &lt;DS&gt;"/);
+    assert.match(panel.innerHTML, /首字 1\.25 s.*首字 430 ms/s);
     panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'browse' }) } });
     assert.strictEqual(left.window.__codexPluginDrain().browse.page, 0);
     assert.match(panel.innerHTML, /data-cp-action="settings">插件设置/);
@@ -2121,6 +2296,7 @@ experimental_bearer_token = "sk-second"
       seen.push([tag, req.headers.authorization]);
       if (req.headers['x-usage']) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: {"type":"response.output_text.delta","delta":"hi"}\n\n');
         res.write('data: {"type":"response.completed","response":{"usage":{"output_tokens":50}}}\n\n');
         if (req.headers['x-hold']) hold = res;
         else res.end();
@@ -2248,7 +2424,24 @@ experimental_bearer_token = "sk-second"
         headers: { 'content-type': 'application/json', 'x-usage': '1', ...extra,
           'x-codex-turn-metadata': JSON.stringify({ thread_id: id, turn_id }) },
       });
-      await (await stream(thread, 'turn-main', 'deepseek-flash')).text();
+      const main = await stream(thread, 'turn-main', 'deepseek-flash', { 'x-hold': '1' });
+      const mainResponse = hold;
+      const extra = await stream(other, 'extra', 'background', { 'x-hold': '1' });
+      const extraResponse = hold;
+      const opening = tick();
+      assert.deepStrictEqual(Array.from(opening.activeThreads, t => t.id), [thread],
+        'an unconfirmed gateway-only request must not create a second conversation');
+      assert.ok(Number.isFinite(opening.speed.firstTokenMs));
+      const browsing = hooks.buildState({ threadId: thread, browse: { query: '', page: 0 } });
+      assert.ok(!browsing.threadPage.items.some(t => t.id === other));
+      const parallel = hooks.buildState({ threadId: other });
+      assert.deepStrictEqual(new Set(parallel.activeThreads.map(t => t.id)), new Set([thread, other]),
+        'a real second window can identify a conversation even before its rollout exists');
+      assert.strictEqual(tick().activeThreads.length, 2);
+      extraResponse.end();
+      await extra.text();
+      mainResponse.end();
+      await main.text();
       const before = tick().speed;
       assert.ok(before.sampled && before.rate > 0);
       const review = await stream(guardian, 'review', 'review-model', { 'x-hold': '1' });

@@ -268,6 +268,9 @@ function start() {
         reasoningEffort: String(info.reasoningEffort || '').slice(0, 200),
       });
     },
+    onFirstToken(info) {
+      speed.noteFirstToken(info);
+    },
     onRequestMetric(info) {
       if (speed) speed.acceptRequest(info);
     },
@@ -303,10 +306,15 @@ function start() {
   }
 
   function snapshot(selected = '', options) {
-    const all = speed ? speed.snapshot(Date.now(), selected) : {};
-    for (const id of gateway.activeThreads(options)) {
-      if (options?.visibleOnly && speed.guardianThreads.has(id)) continue;
-      if (!all[id]?.running) all[id] = { sampled: false, rate: 0, output: 0, trend: [], ...all[id], running: true };
+    const inFlight = new Set(gateway.activeThreads(options));
+    const all = speed.snapshot(Date.now(), selected, inFlight);
+    for (const id of inFlight) {
+      // A new chat may also issue a transient request with its own UUID.
+      // Require a rollout or a renderer selection for display only. Provider
+      // switches must still wait for every open connection.
+      if (options?.visibleOnly && (speed.guardianThreads.has(id) || (!all[id] && !seenThreads.has(id)))) continue;
+      all[id] ??= { sampled: false, rate: 0, output: 0, trend: [], ...speed.requestMeters.get(id)?.snapshot() };
+      all[id].running = true;
     }
     return all;
   }
@@ -333,8 +341,11 @@ function start() {
       }
     }
     const speeds = snapshot(threadId, { visibleOnly: true });
+    const prefs = store?.settings || { hudVisible: true, entrySpeedVisible: true, recentVisible: true, recentCount: 2 };
+    const recent = prefs.hudVisible && prefs.recentVisible
+      ? speed.recentCompleted(threadId, speeds, prefs.recentCount) : [];
     const now = Date.now();
-    if (threadId || entry.browse || Object.keys(speeds).length) history.refreshNames(now);
+    if (threadId || entry.browse || recent.length || Object.keys(speeds).length) history.refreshNames(now);
     if (threadId && !speeds[threadId] && speed.historyFiles.has(threadId)) {
       speeds[threadId] = history.summary(threadId, speed.historyFiles.get(threadId));
     }
@@ -362,7 +373,8 @@ function start() {
       providers: view?.providers || [],
       speed: speedFor,
       activeThreads,
-      prefs: store ? store.settings : { hudVisible: true, entrySpeedVisible: true },
+      recentThreads: recent.map(row => ({ title: history.names.get(row.id), ...conversationStats(row.id, row, view) })),
+      prefs,
       ccRevision: state.ccRevision,
       ccSwitch: entry.ccOpen && entry.ccRevision !== state.ccRevision ? state.ccPreview : undefined,
       status: {

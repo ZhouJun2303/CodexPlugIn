@@ -226,7 +226,11 @@
 .cp-low { color: var(--cp-danger); }
 .cp-unknown { color: var(--cp-text-3); }
 .cp-rates.cp-high .hud-avg, .cp-rates.cp-near .hud-avg, .cp-rates.cp-low .hud-avg { color: inherit; }
-.cp-trend { width: 100%; height: 32px; fill: none; }
+.cp-request-stats {
+  color: var(--cp-text-3); text-align: center; font-size: 11px; font-variant-numeric: tabular-nums;
+  white-space: nowrap; min-width: 0;
+}
+.cp-trend { width: 100%; height: 20px; fill: none; }
 .cp-trend polyline { stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
 .cp-mean { stroke: var(--cp-text-3); stroke-opacity: 0.72; stroke-dasharray: 3 3; }
 .cp-legend {
@@ -259,6 +263,7 @@
 .cp-check-main .cp-sub { margin-top: 3px; }
 .cp-pref-row + .cp-pref-row { border-top: 1px solid var(--cp-border); margin-top: 8px; padding-top: 8px; }
 .cp-pref-row label { display: flex; align-items: center; justify-content: space-between; cursor: pointer; }
+#cp-layer .cp-pref-row select { width: auto; height: 28px; }
 .cp-pref-row input {
   order: 1; width: 32px; height: 19px; border-radius: 12px; padding: 3px; background: var(--cp-border-strong);
   transition: background 0.15s ease;
@@ -289,7 +294,14 @@
 #cp-hud.dragging .hud-head { cursor: grabbing; }
 .hud-head [aria-expanded="true"] svg, .hud-provider[aria-expanded="true"] svg:last-child { transform: rotate(180deg); }
 .hud-foot { padding: 4px 3px 0; justify-content: space-between; }
-#cp-hud .cp-live-list { margin: 5px 0 2px; }
+#cp-hud .cp-live-list { margin: 5px 0 2px; max-height: min(268px, 48vh); }
+.cp-recent-toggle {
+  display: flex; align-items: center; justify-content: space-between; width: 100%;
+  margin-top: 4px; padding: 5px 10px; border: 0; border-top: 1px solid var(--cp-border);
+  background: transparent; color: var(--cp-text-3); font-size: 11.5px; font-weight: 500;
+}
+.cp-recent-toggle:hover { color: var(--cp-text); background: var(--cp-bg-hover); }
+.cp-recent-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
 #cp-hud .cp-live-list + .hud-foot { border-top: 1px solid var(--cp-border); margin-top: 5px; }
 .hud-provider {
   min-width: 0; border: 0; border-radius: 7px; padding: 5px 6px; background: transparent;

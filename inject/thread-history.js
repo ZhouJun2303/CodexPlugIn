@@ -103,7 +103,7 @@ class ThreadHistory {
     const page = Math.min(pages - 1, Math.max(0, Math.trunc(request.page) || 0));
     const items = matches.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map(id => {
       const file = speed.historyFiles.get(id);
-      const stats = speeds[id] || this.summary(id, file);
+      const stats = speeds[id] || { ...this.summary(id, file), ...speed.requestMeters.get(id)?.snapshot() };
       return { id, title: this.names.get(id), archived: file && path.basename(path.dirname(file)) === 'archived_sessions', ...stats };
     });
     return { query, page, pages, total: matches.length, items };

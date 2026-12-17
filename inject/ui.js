@@ -10,6 +10,7 @@
     panelOpen: false,
     browse: null,
     folded: false,
+    recentFolded: false,
     quickOpen: false,
     ccOpen: false,
     editing: null, // provider id | 'new' | null
@@ -654,11 +655,17 @@
     var rate = live ? fmtRate(sp.rate) : sp.running || sp.loading ? '…' : '—';
     var avg = sp.avg > 0 ? fmtRate(sp.avg) : '—';
     var band = live ? speedBand(sp.rate, sp.avg) : 'unknown';
-    var status = sp.loading ? '读取中…' : sp.running ? (live ? '生成中' : '等待采样') : sp.archived ? '已归档' : '空闲';
+    var status = sp.loading ? '读取中…' : sp.running ? (live ? '生成中' : '等待采样') :
+      sp.completedAt ? '已完成' : sp.archived ? '已归档' : '空闲';
     var output = sp.output != null ? '输出 ' + fmtInt(sp.output) : '';
     var meta = sp.loading || (sp.running && !live) ? status : output;
     var cache = Number.isFinite(sp.cacheHit) ? +(sp.cacheHit * 100).toFixed(1) + '%' : '—';
     var cacheLabel = (sp.cacheLast ? '最近一次请求' : '本对话累计') + '缓存命中率 ' + cache;
+    var ms = sp.firstTokenMs;
+    var measured = Number.isFinite(ms) && ms >= 0;
+    var latency = !measured ? '—' : ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(2) + ' s';
+    var latencyTip = '最近一次请求的首字耗时' + (measured ? ' ' + ms + ' ms' : '暂不可用') +
+      '，从网关发出请求到收到首段正文、推理或工具参数';
     var tip = title + ' · ' + sp.id + '\n' + status + ' · ' + rate + ' tok/s ' + bands[band].label +
       ' · 请求均速 ' + avg + ' tok/s\n虚线为本对话请求均速，点击定位到对话';
     return '<button class="cp-speed-row" data-cp-action="open-thread" data-id="' + esc(sp.id) +
@@ -670,7 +677,8 @@
       contextRing(sp) + '<span title="' + cacheLabel + '">缓存 ' + cache + '</span>' +
       (meta ? '<span class="cp-output">· ' + esc(meta) + '</span>' : '') + '</span>' +
       requestProfileHtml(current ? currentProfile(st) : sp, current) + '</span>' +
-      sparkline(sp, 'cp-line-' + scope + '-' + esc(sp.id)) +
+      '<span class="cp-request-stats">' + sparkline(sp, 'cp-line-' + scope + '-' + esc(sp.id)) +
+      '<span title="' + latencyTip + '">首字 ' + latency + '</span></span>' +
       '<span class="cp-rates cp-' + band + '">' + (!sp.running && !sp.loading ? '<span class="cp-idle">' + status :
       '<span class="hud-speed cp-' + band + '">' + bands[band].symbol + ' ' + rate) +
       '</span><span class="hud-avg">均 ' + avg + '</span></span></button>';
@@ -683,6 +691,13 @@
       threadProviderHtml(st, '') + '</div>';
     for (var t of st.activeThreads || []) {
       if (t.id !== st.threadId) rows += speedRow(st, Object.assign({ running: true }, t), scope);
+    }
+    if (scope === 'hud' && st.prefs?.recentVisible !== false && st.recentThreads?.length) {
+      rows += '<button class="cp-recent-toggle" data-cp-action="fold-recent" aria-expanded="' + !ui.recentFolded +
+        '">最近完成 · ' + st.recentThreads.length + icon('chevron', 13) + '</button>';
+      if (!ui.recentFolded) {
+        for (var recent of st.recentThreads) rows += speedRow(st, recent, scope);
+      }
     }
     return rows ? '<div class="cp-live-list">' + rows + '</div>' : '';
   }
@@ -700,10 +715,6 @@
 
   function browseButton() {
     return '<button class="cp-link" data-cp-action="browse">全部对话' + icon('arrow', 14) + '</button>';
-  }
-
-  function settingsButton() {
-    return '<button class="cp-link" data-cp-action="settings">插件设置' + icon('arrow', 14) + '</button>';
   }
 
   function statsHtml(st) {
@@ -750,6 +761,12 @@
     // Preferences
     h += '<div class="cp-section"><div class="cp-section-title">显示</div><div class="cp-card">' +
       '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-hud"' + (st.prefs && st.prefs.hudVisible ? ' checked' : '') + '> 显示悬浮速度条</label></div>' +
+      '<div class="cp-pref-row"><label><input type="checkbox" role="switch" data-cp-field="pref-recent"' +
+      (st.prefs?.recentVisible !== false ? ' checked' : '') + '> 悬浮窗显示最近完成的对话</label></div>' +
+      '<div class="cp-pref-row"><label>最近完成的显示数量<select data-cp-field="pref-recent-count">' +
+      [1, 2, 3, 4, 5].map(function (n) {
+        return '<option value="' + n + '"' + (n === (st.prefs?.recentCount || 2) ? ' selected' : '') + '>' + n + ' 个</option>';
+      }).join('') + '</select></label></div>' +
       '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-entry"' + (!st.prefs || st.prefs.entrySpeedVisible !== false ? ' checked' : '') + '> 侧栏显示运行中任务的总速度</label></div>' +
       '</div></div>';
 
@@ -1149,6 +1166,12 @@
       return;
     }
     if (field === 'pref-hud') { send({ type: 'setPrefs', prefs: { hudVisible: !!t.checked } }); syncHudVisibility(); return; }
+    if (field === 'pref-recent') {
+      ui.recentFolded = false;
+      send({ type: 'setPrefs', prefs: { recentVisible: !!t.checked } });
+      return;
+    }
+    if (field === 'pref-recent-count') { send({ type: 'setPrefs', prefs: { recentCount: Number(t.value) } }); return; }
     if (field === 'pref-entry') { send({ type: 'setPrefs', prefs: { entrySpeedVisible: !!t.checked } }); updateEntryBadge(); return; }
   });
 
@@ -1273,11 +1296,11 @@
     if (!button) return;
     var action = button.getAttribute('data-cp-action');
     if (action === 'open-thread') { openThread(button.getAttribute('data-id')); return; }
-    if (action === 'settings') { toggleQuick(false); togglePanel(true); return; }
     if (action === 'browse') { showAllThreads(); return; }
-    if (action === 'fold') {
+    if (action === 'fold' || action === 'fold-recent') {
       toggleQuick(false);
-      ui.folded = !ui.folded;
+      if (action === 'fold') ui.folded = !ui.folded;
+      else ui.recentFolded = !ui.recentFolded;
       renderHud();
       return;
     }
@@ -1339,7 +1362,7 @@
     if (!ui.folded) {
       html += liveRows(st, 'hud') + '<div class="hud-foot"><button class="hud-provider" data-cp-action="provider" ' +
         'aria-haspopup="menu" aria-expanded="' + ui.quickOpen + '" title="' + esc(name) + '">' + icon('layers', 15) +
-        '<span>' + esc(name) + '</span>' + icon('chevron', 13) + '</button>' + settingsButton() + '</div>';
+        '<span>' + esc(name) + '</span>' + icon('chevron', 13) + '</button>' + browseButton() + '</div>';
     }
     updateSpeeds(hud, html);
     syncHudVisibility();

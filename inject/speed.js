@@ -53,6 +53,7 @@ class TurnMeter {
     this.lastEvent = 0;
     this.completedTokens = 0;
     this.completedMs = 0;
+    this.completedAt = 0;
     this.finalized = true;
   }
 
@@ -79,6 +80,7 @@ class TurnMeter {
         this.intervals = [];
         this.started = at;
         this.ended = 0;
+        this.completedAt = 0;
         this.previous = at;
         this.running = true;
         this.sampled = false;
@@ -88,9 +90,10 @@ class TurnMeter {
         break;
       case 'task_complete':
       case 'turn_complete':
-        if (id == null || this.turnId == null || id === this.turnId) {
+        if (this.running && (id == null || this.turnId == null || id === this.turnId)) {
           this.running = false;
           this._finalize(at);
+          this.completedAt = this.ended;
         }
         break;
       case 'turn_aborted':
@@ -164,17 +167,20 @@ class TurnMeter {
       +this._rateAt(count ? start + (end - start) * i / count : end).toFixed(3));
   }
 
-  snapshot(now) {
+  snapshot(now, request) {
     const running = this.running && now - this.lastEvent <= ACTIVE_MS;
     const at = running ? now : this.lastEvent;
+    // Building the fallback trend replays up to 31 windows of token counts.
+    // Gateway samples already provide the whole speed series.
+    const speed = request ? request.snapshot() : {
+      rate: running ? this.rate(at) : 0, avg: this.average(at),
+      sampled: this.sampled, trend: this.trend(at),
+    };
     return {
-      rate: running ? this.rate(at) : 0,
-      avg: this.average(at),
+      ...speed,
       running,
-      sampled: this.sampled,
       output: this.output,
-      lastEvent: this.lastEvent,
-      trend: this.trend(at),
+      lastEvent: Math.max(this.lastEvent, request?.lastEvent || 0),
       ...this.usage,
     };
   }
@@ -206,7 +212,9 @@ class RequestMeter {
     this.lastEvent = 0;
   }
 
-  note(turnId, at) {
+  note(turnId, at, requestId) {
+    this.requestId = requestId;
+    this.firstTokenMs = null;
     const nextTurn = typeof turnId === 'string' ? turnId : '';
     if (nextTurn && nextTurn !== this.turnId) {
       this.turnId = nextTurn;
@@ -221,24 +229,28 @@ class RequestMeter {
     const tokens = Number(sample && sample.outputTokens);
     if (!Number.isFinite(started) || !Number.isFinite(ended) || ended <= started ||
         !Number.isFinite(tokens) || tokens < 0) return false;
-    this.note(sample.turnId, ended);
+    // A retry or another turn can start before this response finishes.
+    if (sample.requestId == null || this.requestId == null) this.note(sample.turnId, started, sample.requestId);
+    this.lastEvent = Math.max(this.lastEvent, ended);
     const elapsed = ended - started;
-    const rate = tokens / (elapsed / 1000);
-    this.points.push({ at: ended, rate });
-    if (this.points.length > MAX_REQUEST_POINTS) this.points.splice(0, this.points.length - MAX_REQUEST_POINTS);
+    if (!sample.turnId || sample.turnId === this.turnId) {
+      this.points.push(+(tokens / (elapsed / 1000)).toFixed(3));
+      if (this.points.length > MAX_REQUEST_POINTS) this.points.shift();
+    }
     this.totalTokens += tokens;
     this.totalMs += elapsed;
     return true;
   }
 
   snapshot() {
-    const rates = this.points.map((p) => +p.rate.toFixed(3));
+    const rates = this.points.slice();
     return {
       rate: rates.length ? rates[rates.length - 1] : 0,
       avg: this.totalMs > 0 ? this.totalTokens / (this.totalMs / 1000) : 0,
       sampled: rates.length > 0,
       trend: rates,
       lastEvent: this.lastEvent,
+      firstTokenMs: this.firstTokenMs,
       speedSource: 'requests',
     };
   }
@@ -259,6 +271,7 @@ class SpeedMeter {
     this.folderWatchers = new Map();
     this.changed = new Set();
     this.requestMeters = new Map();
+    this.completed = [];
     this.timer = null;
   }
 
@@ -275,7 +288,15 @@ class SpeedMeter {
 
   noteRequest(sample) {
     const meter = this._requestMeter(sample && sample.threadId);
-    if (meter) meter.note(sample.turnId, Number(sample.started) || Date.now());
+    if (!meter) return;
+    this._removeCompleted(meter.threadId);
+    meter.note(sample.turnId, Number(sample.started) || Date.now(), sample.requestId);
+  }
+
+  noteFirstToken({ threadId, requestId, firstTokenMs }) {
+    const meter = this.requestMeters.get(threadId);
+    if (meter && requestId === meter.requestId && meter.firstTokenMs == null &&
+        Number.isFinite(firstTokenMs) && firstTokenMs >= 0) meter.firstTokenMs = firstTokenMs;
   }
 
   acceptRequest(sample) {
@@ -283,11 +304,27 @@ class SpeedMeter {
     return !!(meter && meter.accept(sample));
   }
 
-  _withRequestSpeed(id, base) {
-    const meter = this.requestMeters.get(id);
-    if (!meter) return base;
-    const request = meter.snapshot();
-    return { ...base, ...request, lastEvent: Math.max(Number(base.lastEvent) || 0, request.lastEvent) };
+  _removeCompleted(id) {
+    const index = this.completed.findIndex(row => row.id === id);
+    if (index >= 0) this.completed.splice(index, 1);
+  }
+
+  // Keep small snapshots after idle file watches expire. Historical browsing
+  // never enters this path, and opening an old chat must not promote it.
+  _updateCompleted({ id, meter, owner }, now) {
+    if (!meter || owner || this.guardianThreads.has(id)) return;
+    if (!meter.completedAt) { this._removeCompleted(id); return; }
+    if (now - meter.completedAt > ACTIVE_MS) return;
+    this._removeCompleted(id);
+    this.completed.push({ id, completedAt: meter.completedAt, ...meter.snapshot(now, this.requestMeters.get(id)) });
+    this.completed.sort((a, b) => b.completedAt - a.completedAt);
+    // Allow the five display slots plus the separately pinned selection.
+    if (this.completed.length > 6) this.completed.pop();
+  }
+
+  recentCompleted(selected, speeds, count) {
+    return this.completed.filter(row => row.id !== selected && !speeds[row.id]?.running &&
+      !this.guardianThreads.has(row.id)).slice(0, count);
   }
 
   _folders(now) {
@@ -436,6 +473,7 @@ class SpeedMeter {
       if (e.code === 'ENOENT') {
         this._forget(full);
         const id = path.basename(full, '.jsonl').slice(-36).toLowerCase();
+        this._removeCompleted(id);
         if (this.index.get(id) === full) this.index.delete(id);
       }
       return;
@@ -445,6 +483,7 @@ class SpeedMeter {
     const lastWatch = session?.lastWatch ?? -Infinity;
     if (session && (stat.size < session.size || stat.ino !== session.ino ||
         (stat.size === session.size && stat.mtimeMs !== session.mtime))) {
+      this._removeCompleted(session.id);
       this._forget(full);
       session = null;
     }
@@ -486,6 +525,7 @@ class SpeedMeter {
       session.offset = offset;
       session.size = stat.size;
       session.mtime = stat.mtimeMs;
+      this._updateCompleted(session, now);
       if (watchedId && session.id === watchedId) {
         session.lastWatch = lastWatch;
         this.watched.set(watchedId, full);
@@ -525,20 +565,22 @@ class SpeedMeter {
     try { session.meter.accept(JSON.parse(line)); } catch (_) { /* ignore malformed line */ }
   }
 
-  snapshot(now = Date.now(), selected) {
+  snapshot(now = Date.now(), selected, inFlight) {
     const out = {};
     for (const session of this.sessions.values()) {
       if (!session.meter || !session.id || this.guardianThreads.has(session.id)) continue;
       const m = session.meter;
       const active = m.running && now - m.lastEvent <= ACTIVE_MS;
-      if (selected !== undefined && !active && session.id !== selected) continue;
-      out[session.id] = this._withRequestSpeed(session.id, m.snapshot(now));
+      if (selected !== undefined && !active && session.id !== selected && !inFlight?.has(session.id)) continue;
+      out[session.id] = m.snapshot(now, this.requestMeters.get(session.id));
       if (session.owner) out[session.id].ownerId = session.owner;
     }
-    for (const [id, meter] of this.requestMeters) {
+    // A request ID alone is not evidence of a user conversation. The selected
+    // thread can legitimately start streaming before its rollout is created.
+    for (const id of selected === undefined ? this.requestMeters.keys() : [selected]) {
       if (out[id] || this.guardianThreads.has(id)) continue;
-      if (selected !== undefined && id !== selected && now - meter.lastEvent > ACTIVE_MS) continue;
-      out[id] = this._withRequestSpeed(id, { running: false, output: 0 });
+      const meter = this.requestMeters.get(id);
+      if (meter) out[id] = { running: false, output: 0, ...meter.snapshot() };
     }
     return out;
   }

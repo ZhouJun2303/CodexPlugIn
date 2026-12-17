@@ -3,6 +3,7 @@
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
+const { performance } = require('perf_hooks');
 const { StringDecoder } = require('string_decoder');
 const { log, isPlainObject } = require('./util');
 
@@ -661,9 +662,16 @@ function outputTokensFrom(value) {
   return Number.isFinite(tokens) && tokens >= 0 ? tokens : null;
 }
 
+const CONTENT_DELTAS = new Set([
+  'response.output_text.delta', 'response.refusal.delta',
+  'response.reasoning_text.delta', 'response.reasoning_summary_text.delta',
+  'response.function_call_arguments.delta', 'response.custom_tool_call_input.delta',
+]);
+
 class ResponseUsageObserver {
-  constructor(isSse) {
+  constructor(isSse, onFirstToken) {
     this.isSse = isSse;
+    this.onFirstToken = onFirstToken;
     this.tokens = null;
     this.size = 0;
     this.chunks = [];
@@ -681,9 +689,16 @@ class ResponseUsageObserver {
     const text = this.data.join('\n');
     this.data = [];
     if (!text || text === '[DONE]') return;
+    // After the first token, ordinary deltas cannot change the usage sample.
+    if (!this.onFirstToken && !text.includes('"usage"') &&
+        (eventName.endsWith('.delta') || text.includes('.delta"'))) return;
     let data;
     try { data = JSON.parse(text); } catch (_) { return; }
     const type = data?.type || eventName;
+    if (this.onFirstToken && CONTENT_DELTAS.has(type) && typeof data?.delta === 'string' && data.delta.length) {
+      this.onFirstToken();
+      this.onFirstToken = null;
+    }
     // Some relays send placeholder usage in response.created.
     this.tokens = outputTokensFrom(data) ?? this.tokens;
     this.terminal = this.tokens !== null &&
@@ -742,7 +757,9 @@ function createGateway(options) {
   const token = options.token;
   const resolveRoute = options.resolveRoute;
   const onRequestStart = typeof options.onRequestStart === 'function' ? options.onRequestStart : null;
+  const onFirstToken = typeof options.onFirstToken === 'function' ? options.onFirstToken : null;
   const onRequestMetric = typeof options.onRequestMetric === 'function' ? options.onRequestMetric : null;
+  let requestSequence = 0;
   const prefix = '/' + token;
   let server = null;
   let listening = false;
@@ -835,7 +852,6 @@ function createGateway(options) {
     let upstreamReq = null;
     let requestMeta = null;
     let requestTools = new Map();
-    let upstreamStarted = 0;
     let repairMode = /deepseek/i.test([provider.name, provider.model].filter(Boolean).join(' '));
     const notify = (callback, value) => {
       if (!callback) return;
@@ -852,8 +868,10 @@ function createGateway(options) {
       });
     };
     const openUpstream = () => {
+      const requestId = ++requestSequence;
+      const upstreamStarted = Date.now();
+      const startClock = performance.now();
       try {
-        upstreamStarted = Date.now();
         if (repairMode) headers['accept-encoding'] = 'identity';
         upstreamReq = lib.request({
           protocol: upstream.protocol,
@@ -869,8 +887,9 @@ function createGateway(options) {
         sendJson(res, 502, { error: { message: `供应商 ${provider.name} 的地址或请求头无效`, type: 'codex_plugin_error' } });
         return false;
       }
-      if (mayContainModel && threadId && !route.background) {
-        notify(onRequestStart, { threadId, turnId, providerId, started: upstreamStarted,
+      const measure = isModelRequest && threadId && !route.background;
+      if (measure) {
+        notify(onRequestStart, { threadId, turnId, providerId, requestId, started: upstreamStarted,
           codexModel: requestMeta?.model.slice(0, 200) || '',
           codexEffort: requestMeta?.reasoningEffort.slice(0, 200) || '',
           model: provider.model || requestMeta?.model || '',
@@ -886,14 +905,17 @@ function createGateway(options) {
         const contentType = String(outHeaders['content-type'] || '').toLowerCase();
         const isSse = contentType.includes('text/event-stream');
         const isJson = contentType.includes('application/json');
-        let usage = onRequestMetric && threadId && !route.background && statusCode === 200 && (isSse || isJson)
-          ? new ResponseUsageObserver(isSse) : null;
+        const firstToken = isSse && onFirstToken ? () => notify(onFirstToken, {
+          threadId, requestId, firstTokenMs: Math.round(performance.now() - startClock),
+        }) : null;
+        let usage = measure && statusCode === 200 && (isSse || isJson) && (onRequestMetric || firstToken)
+          ? new ResponseUsageObserver(isSse, firstToken) : null;
         const reportMetric = () => {
           if (!usage) return;
           const outputTokens = usage.finish();
           usage = null;
           if (outputTokens === null) return;
-          notify(onRequestMetric, { threadId, turnId, providerId, started: upstreamStarted,
+          notify(onRequestMetric, { threadId, turnId, providerId, requestId, started: upstreamStarted,
             ended: Math.max(Date.now(), upstreamStarted + 1), outputTokens });
         };
         const observe = (chunk) => {
@@ -996,12 +1018,13 @@ function createGateway(options) {
       return true;
     };
     const hasOverrides = !!(provider.model || provider.reasoningEffort);
-    const mayContainModel = /^\/(?:v1\/)?responses\/?$/.test(suffix) &&
+    const isModelRequest = req.method === 'POST' && /^\/(?:v1\/)?responses\/?$/.test(suffix);
+    const mayContainModel = isModelRequest &&
       String(headers['content-type'] || '').toLowerCase().includes('application/json');
     const rewriteBody = (hasOverrides || repairMode || mayContainModel) && !headers['content-encoding'] &&
       !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
     if (threadId) {
-      const entry = { threadId, background: route.background };
+      const entry = { threadId, background: route.background || !isModelRequest };
       inFlight.add(entry);
       res.once('close', () => inFlight.delete(entry));
     }

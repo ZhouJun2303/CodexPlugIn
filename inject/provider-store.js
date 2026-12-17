@@ -82,7 +82,7 @@ class ProviderStore {
     this.providers = [];
     this.bindings = {};
     this.pendingSwitches = {};
-    this.settings = { hudVisible: true, entrySpeedVisible: true };
+    this.settings = { hudVisible: true, entrySpeedVisible: true, recentVisible: true, recentCount: 2 };
     this.defaultProviderId = ORIGINAL_ID;
     this.runtimeProviders = [];
     this.runtimeOverrides = {};
@@ -140,11 +140,7 @@ class ProviderStore {
         }
       }
     }
-    const settings = util.readJson(this.settingsFile, null);
-    if (settings && util.isPlainObject(settings)) {
-      if (typeof settings.hudVisible === 'boolean') this.settings.hudVisible = settings.hudVisible;
-      if (typeof settings.entrySpeedVisible === 'boolean') this.settings.entrySpeedVisible = settings.entrySpeedVisible;
-    }
+    this._applyPrefs(util.readJson(this.settingsFile, null));
   }
 
   _encryptKey(key) {
@@ -345,9 +341,18 @@ class ProviderStore {
     this.saveBindings(threads, pending);
   }
 
+  _applyPrefs(patch) {
+    if (!util.isPlainObject(patch)) return;
+    for (const key of ['hudVisible', 'entrySpeedVisible', 'recentVisible']) {
+      if (typeof patch[key] === 'boolean') this.settings[key] = patch[key];
+    }
+    if (Number.isInteger(patch.recentCount) && patch.recentCount >= 1 && patch.recentCount <= 5) {
+      this.settings.recentCount = patch.recentCount;
+    }
+  }
+
   setPrefs(patch) {
-    if (patch && typeof patch.hudVisible === 'boolean') this.settings.hudVisible = patch.hudVisible;
-    if (patch && typeof patch.entrySpeedVisible === 'boolean') this.settings.entrySpeedVisible = patch.entrySpeedVisible;
+    this._applyPrefs(patch);
     this.saveSettings();
   }
 
