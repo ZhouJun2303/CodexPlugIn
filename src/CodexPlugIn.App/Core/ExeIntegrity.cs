@@ -15,12 +15,23 @@ public static class ExeIntegrity
         if (oldHeaderSha256.Length != 64 || newHeaderSha256.Length != 64)
             throw new ArgumentException("头部哈希必须是 64 位十六进制");
 
+        int firstHashIdx = ValidateBinding(exe, oldHeaderSha256);
+        var patched = (byte[])exe.Clone();
+        Encoding.ASCII.GetBytes(newHeaderSha256, patched.AsSpan(firstHashIdx, 64));
+        ValidateBinding(patched, newHeaderSha256);
+        if (IndexOf(patched, Encoding.ASCII.GetBytes(oldHeaderSha256), 0) >= 0)
+            throw new InvalidOperationException("替换后仍残留旧头部哈希");
+        return patched;
+    }
+
+    internal static int ValidateBinding(byte[] exe, string headerSha256)
+    {
         byte[] marker = Encoding.ASCII.GetBytes(MarkerAscii);
         byte[] prefix = Encoding.ASCII.GetBytes(ValuePrefix);
         int markerIdx = IndexOf(exe, marker, 0);
         if (markerIdx < 0) throw new InvalidOperationException("ChatGPT.exe 中未找到 Electron ASAR 完整性资源（app.asar 条目）");
 
-        byte[] oldHashBytes = Encoding.ASCII.GetBytes(oldHeaderSha256);
+        byte[] oldHashBytes = Encoding.ASCII.GetBytes(headerSha256);
         int firstHashIdx = IndexOf(exe, oldHashBytes, 0);
         if (firstHashIdx < 0) throw new InvalidOperationException("ChatGPT.exe 中未找到原 app.asar 头部哈希");
         if (IndexOf(exe, oldHashBytes, firstHashIdx + 1) >= 0) throw new InvalidOperationException("ChatGPT.exe 中 app.asar 头部哈希出现多次，无法安全定位");
@@ -34,15 +45,10 @@ public static class ExeIntegrity
                 throw new InvalidOperationException("ChatGPT.exe 完整性资源结构与预期不符（前缀）");
         }
 
-        var patched = (byte[])exe.Clone();
-        byte[] newHashBytes = Encoding.ASCII.GetBytes(newHeaderSha256);
-        Buffer.BlockCopy(newHashBytes, 0, patched, firstHashIdx, 64);
-
-        // Sanity: parse the surrounding JSON resource array and confirm the new value.
-        int jsonStart = LastIndexOf(patched, Encoding.ASCII.GetBytes("[{"), firstHashIdx);
-        int jsonEnd = IndexOf(patched, Encoding.ASCII.GetBytes("}]"), firstHashIdx + 64);
+        int jsonStart = LastIndexOf(exe, Encoding.ASCII.GetBytes("[{"), firstHashIdx);
+        int jsonEnd = IndexOf(exe, Encoding.ASCII.GetBytes("}]"), firstHashIdx + 64);
         if (jsonStart < 0 || jsonEnd < 0) throw new InvalidOperationException("ChatGPT.exe 完整性资源 JSON 边界无效");
-        string json = Encoding.ASCII.GetString(patched, jsonStart, jsonEnd + 2 - jsonStart);
+        string json = Encoding.ASCII.GetString(exe, jsonStart, jsonEnd + 2 - jsonStart);
         try
         {
             using var doc = JsonDocument.Parse(json);
@@ -51,19 +57,18 @@ public static class ExeIntegrity
             {
                 if (!el.TryGetProperty("file", out var file) || file.GetString() != "resources\\app.asar") continue;
                 string? value = el.TryGetProperty("value", out var v) ? v.GetString() : null;
-                if (!string.Equals(value, newHeaderSha256, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("替换后完整性资源校验失败");
+                if (found || el.GetProperty("alg").GetString() != "SHA256" || value != headerSha256)
+                    throw new InvalidOperationException("app.asar 完整性条目重复或校验失败");
                 found = true;
             }
-            if (!found) throw new InvalidOperationException("替换后未找到 app.asar 完整性条目");
+            if (!found) throw new InvalidOperationException("未找到 app.asar 完整性条目");
         }
         catch (JsonException ex)
         {
             throw new InvalidOperationException("ChatGPT.exe 完整性资源 JSON 解析失败：" + ex.Message, ex);
         }
 
-        if (IndexOf(patched, oldHashBytes, 0) >= 0) throw new InvalidOperationException("替换后仍残留旧头部哈希");
-        return patched;
+        return firstHashIdx;
     }
 
     private static string NormalizeSha(string sha)

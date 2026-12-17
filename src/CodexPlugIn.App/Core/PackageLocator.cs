@@ -195,7 +195,7 @@ if ($items.Count -eq 0) {
         {
             var psi = new ProcessStartInfo
             {
-                FileName = "powershell.exe",
+                FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
                 Arguments = "-NoProfile -NonInteractive -OutputFormat Text -EncodedCommand " +
                             Convert.ToBase64String(Encoding.Unicode.GetBytes(script)),
                 RedirectStandardOutput = true,
@@ -205,6 +205,7 @@ if ($items.Count -eq 0) {
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
+            psi.Environment["PSModulePath"] = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\Modules");
             using var proc = Process.Start(psi);
             if (proc == null) return list;
             var output = proc.StandardOutput.ReadToEndAsync();
@@ -383,7 +384,7 @@ if ($items.Count -eq 0) {
     internal static void Evaluate(CodexInstallation inst, PatchState? state, bool forceCompat)
     {
         inst.Compatibility = "未评估";
-        inst.IsKnownBuild = false;
+        inst.AboutVersion = inst.HeaderSha256 = inst.ExeSha256 = inst.AsarSha256 = "";
         inst.Manifest = null;
         void Reject(InstallState status, string reason)
         {
@@ -425,6 +426,38 @@ if ($items.Count -eq 0) {
                 return;
             }
 
+            EvaluateOriginal(inst, forceCompat, WritablePackage.VerifyPublisher);
+        }
+        catch (Exception ex)
+        {
+            Reject(InstallState.Invalid, "兼容性检查失败：" + ex.Message);
+        }
+    }
+
+    internal static void EvaluateOriginal(CodexInstallation inst, bool forceCompat, Action<string> verifyPublisher)
+    {
+        inst.Manifest = null;
+        void Ready(PatchManifest verified, string compatibility)
+        {
+            inst.Manifest = verified;
+            inst.Compatibility = compatibility;
+            inst.State = InstallState.Ready;
+            inst.Reason = inst.IsUnregisteredLayout
+                ? "注入后自动创建「Codex」快捷方式并注册 codex://，保留商店版。"
+                : inst.Protected
+                ? "将复制到独立目录并设置「Codex」启动入口，保留商店版。"
+                : inst.IsAppx
+                    ? "可写注册包：可直接原地修改并保留原 Codex 入口"
+                    : "可原地修改：注入时启用更新屏蔽策略并拦截应用内更新";
+        }
+        void Reject(InstallState status, string reason)
+        {
+            inst.State = status;
+            inst.Reason = reason;
+        }
+
+        try
+        {
             if (new FileInfo(inst.AsarPath).Length > 256 * 1024 * 1024)
                 throw new InvalidDataException("归档超出兼容性检查范围");
             var bytes = File.ReadAllBytes(inst.AsarPath);
@@ -439,7 +472,7 @@ if ($items.Count -eq 0) {
             var manifest = string.IsNullOrEmpty(inst.Version) ? null : PatchManifest.MatchByVersion(inst.Version);
             // A writable registration keeps the original app content but raises the MSIX revision,
             // so fall back to the about-page version when the package revision no longer matches.
-            manifest ??= PatchManifest.All.FirstOrDefault(m => m.AboutVersion == inst.AboutVersion);
+            manifest ??= PatchManifest.MatchByAboutVersion(inst.AboutVersion);
             if (manifest != null && (manifest.OriginalAsarSha256 != inst.AsarSha256 ||
                 manifest.OriginalExeSha256 != inst.ExeSha256 || manifest.AboutVersion != inst.AboutVersion ||
                 manifest.OriginalHeaderSha256 != inst.HeaderSha256 || manifest.OriginalAsarSize != bytes.LongLength ||
@@ -448,17 +481,22 @@ if ($items.Count -eq 0) {
                 Reject(InstallState.UnsupportedBuild, "已收录版本的文件或元数据不匹配，禁止强制覆盖");
                 return;
             }
-            if (manifest == null && !forceCompat)
+            bool sameSeries = PatchManifest.IsCompatibleVersion(inst.Version, inst.AboutVersion);
+            if (manifest == null && !sameSeries && !forceCompat)
             {
-                Reject(InstallState.UnsupportedVersion, "版本未收录，可启用强制兼容评估");
+                Reject(InstallState.UnsupportedVersion, $"仅自动兼容 {PatchManifest.CompatibleMajorVersion}.x，包版本与关于页版本的前两段需一致。可勾选只读评估查看归档检查结果。");
                 return;
             }
 
             string? entry = json.GetProperty("main").GetString();
+            var profile = manifest ?? PatchManifest.All.FirstOrDefault(m => m.MainEntryPath == entry &&
+                Version.Parse(m.AboutVersion).Major == PatchManifest.CompatibleMajorVersion);
             if (json.GetProperty("name").GetString() != "openai-codex-electron" ||
-                !Version.TryParse(inst.AboutVersion, out _) || !PatchManifest.All.Any(m => m.MainEntryPath == entry) ||
-                layout.Find(entry!) is not { Unpacked: false, Size: > 0 } ||
-                layout.Files.Any(f => f.Path.StartsWith(".codex-plugin/", StringComparison.OrdinalIgnoreCase)))
+                !Version.TryParse(inst.AboutVersion, out _) || profile == null || profile.MainEntryPath != entry ||
+                layout.Find(profile.MainEntryPath) is not { Unpacked: false, Size: > 0 } main ||
+                (json.TryGetProperty("type", out var type) && type.GetString() == "module") ||
+                layout.Files.Any(f => f.Path.StartsWith(profile.PluginDir + "/", StringComparison.OrdinalIgnoreCase)) ||
+                AsarUtil.ReadFileBytes(layout, main).AsSpan().IndexOf(".codex-plugin/bootstrap.js"u8) >= 0)
                 throw new InvalidDataException("应用身份、主入口或归档布局不兼容");
             if (layout.Files.Any(f => !f.Unpacked &&
                 (f.Node["integrity"]?["algorithm"]?.GetValue<string>() != "SHA256" ||
@@ -467,23 +505,29 @@ if ($items.Count -eq 0) {
             if (!AsarValidator.ValidateStructure(bytes, out string error) || !AsarValidator.ValidateIntegrity(bytes, out error))
                 throw new InvalidDataException(error);
 
-            inst.Manifest = manifest;
-            inst.IsKnownBuild = manifest != null;
-            inst.Compatibility = manifest != null ? "原始版本、文件哈希及归档完整性通过"
-                : "归档和入口检查通过，未收录构建的来源及运行接口未验证";
-            if (manifest == null)
+            if (manifest != null)
             {
-                Reject(InstallState.UnsupportedBuild, inst.Compatibility);
+                Ready(manifest, "已收录，原文件哈希及归档完整性通过");
                 return;
             }
-            inst.State = InstallState.Ready;
-            inst.Reason = inst.IsUnregisteredLayout
-                ? "注入后自动创建「Codex」快捷方式并注册 codex://，保留商店版。"
-                : inst.Protected
-                ? "将复制到独立目录并设置「Codex」启动入口，保留商店版。"
-                : inst.IsAppx
-                    ? "可写注册包：可直接原地修改并保留原 Codex 入口"
-                    : "可原地修改：注入时启用更新屏蔽策略并拦截应用内更新";
+            if (!sameSeries)
+            {
+                inst.Compatibility = "只读评估通过，归档和入口符合预期";
+                Reject(InstallState.UnsupportedBuild, "超出自动兼容范围或包版本与关于页版本不一致，无法注入。");
+                return;
+            }
+
+            // Keep the signed file open without write/delete sharing until the
+            // publisher and its embedded ASAR digest have both been checked.
+            using var exeFile = File.OpenRead(inst.ExePath);
+            if (exeFile.Length > 256 * 1024 * 1024) throw new InvalidDataException("程序过大，无法核验");
+            var exe = new byte[exeFile.Length];
+            exeFile.ReadExactly(exe);
+            if (AsarUtil.Sha256Hex(exe) != inst.ExeSha256) throw new IOException("检测期间程序发生变化");
+            ExeIntegrity.ValidateBinding(exe, inst.HeaderSha256);
+            verifyPublisher(inst.ExePath);
+            Ready(profile.ForVerifiedBuild(inst, bytes.LongLength, exe.LongLength),
+                $"同主版本兼容 · {PatchManifest.CompatibleMajorVersion}.x · OpenAI 签名、入口及归档校验通过，运行效果待验证");
         }
         catch (Exception ex)
         {

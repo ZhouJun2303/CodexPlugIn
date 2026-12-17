@@ -176,7 +176,7 @@ public static class Cli
         WriteLine("  --force-close    与 --restart 同用：优雅退出超时后强制结束 Codex 进程");
         WriteLine("  --install-dir <目录>  仅对指定安装目录操作（可重复，用于测试/便携副本）");
         WriteLine("  --id <安装 ID>   仅操作指定安装 ID（可重复）");
-        WriteLine("  --force-compat      评估未收录构建，保留完整性检查");
+        WriteLine("  --force-compat      额外只读评估范围外版本，不放宽注入条件");
         WriteLine("  --json           --status 以 JSON 输出");
     }
 
@@ -214,6 +214,7 @@ public static class Cli
                 tool = ToolInfo.Name,
                 version = ToolInfo.Version,
                 supported = PatchManifest.All.Select(m => new { m.Version, m.AboutVersion, m.OriginalAsarSha256, m.OriginalExeSha256 }),
+                compatibleMajor = PatchManifest.CompatibleMajorVersion,
                 running,
                 forceCompat,
                 updatePolicyAutoDownload = policy,
@@ -225,7 +226,7 @@ public static class Cli
                 installs = installs.Select(i => new
                 {
                     i.Id, i.Source, i.PackageFullName, i.PackageFamilyName, i.Version, i.InstallLocation, i.AppDir, i.ExePath,
-                    i.AboutVersion, i.HeaderSha256, i.IsKnownBuild, i.Protected, i.IsWritablePackage, i.IsUnregisteredLayout, i.LegacyCopy, i.Compatibility,
+                    i.AboutVersion, i.HeaderSha256, i.IsKnownBuild, i.IsCompatibleBuild, i.Protected, i.IsWritablePackage, i.IsUnregisteredLayout, i.LegacyCopy, i.Compatibility,
                     i.UpdateControl, i.SelectableForInject, i.CurrentUserRegistered, state = i.State.ToString(), i.Reason, i.AsarSha256, i.ExeSha256,
                 }),
             };

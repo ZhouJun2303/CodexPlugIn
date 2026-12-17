@@ -42,12 +42,13 @@ public sealed class CodexInstallation
     public string HeaderSha256 { get; set; } = "";
     public string Compatibility { get; set; } = "未评估";
     public string UpdateControl { get; set; } = "注入时启用商店更新屏蔽策略与应用内更新拦截";
-    public bool IsKnownBuild { get; set; }
+    public bool IsKnownBuild => Manifest != null && PatchManifest.MatchById(Manifest.Id) != null;
+    public bool IsCompatibleBuild => Manifest != null && !IsKnownBuild;
 
     public string DisplayName => IsUnregisteredLayout ? "Codex（独立目录）" :
         string.IsNullOrEmpty(PackageFullName) ? InstallLocation : PackageFullName;
     public bool IsAppx => Source.StartsWith("Appx", StringComparison.Ordinal);
-    public bool SelectableForInject => State == InstallState.Ready;
+    public bool SelectableForInject => State == InstallState.Ready && Manifest != null;
     public bool SelectableForReinject => State == InstallState.Injected && !Protected && !LegacyCopy;
 
     public string StateLabel => State switch

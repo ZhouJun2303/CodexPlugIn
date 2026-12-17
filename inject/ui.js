@@ -616,7 +616,7 @@
   }
 
   function contextRing(sp) {
-    var known = sp.contextWindow > 0 && Number.isFinite(sp.contextLeft);
+    var known = Number.isFinite(sp.contextWindow) && sp.contextWindow > 0 && Number.isFinite(sp.contextLeft);
     var used = known ? Math.min(sp.contextWindow, Math.max(0, sp.contextWindow - sp.contextLeft)) : 0;
     var pct = known ? +(100 * used / sp.contextWindow).toFixed(1) : 0;
     var stroke = pct >= 90 ? 'var(--cp-danger)' : pct >= 80 ? 'var(--cp-context-warn)' :
@@ -624,10 +624,14 @@
     var label = known ? '已用上下文 ' + pct + '%（' + fmtInt(used) + ' / ' +
       fmtInt(sp.contextWindow) + ' tokens）' : '暂无上下文用量';
     var circle = '<circle cx="9" cy="9" r="7" pathLength="100" ';
-    return '<span class="cp-context" title="' + label + '" aria-label="' + label + '" role="img">' +
+    var active = sp.running && !sp.completedAt && !sp.loading;
+    var motion = active ? ' data-cp-ring="' + esc(sp.id) + '"' : '';
+    return '<span class="cp-context"' + motion + ' title="' + label + '" aria-label="' + label + '" role="img">' +
       '<svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke-width="2.6" aria-hidden="true">' +
-      circle + 'stroke="var(--cp-border-strong)"' + (known ? '' : ' stroke-dasharray="10 10"') + '/>' +
-      (known ? circle + 'transform="rotate(-90 9 9)" stroke="' + stroke + '" stroke-dasharray="' + pct + ' 100"/>' : '') +
+      circle + 'stroke="var(--cp-border-strong)"' + (known ? '' : ' stroke-dasharray="10 10"') +
+      (active && !pct ? ' class="cp-ring-wait"' : '') + '/>' +
+      (known ? circle + 'transform="rotate(-90 9 9)" stroke="' + stroke + '" stroke-dasharray="' + pct + ' 100"' +
+        (active && pct ? ' class="cp-ring-fill" style="--cp-used:' + pct + '"' : '') + '/>' : '') +
       '</svg></span>';
   }
 
@@ -785,6 +789,18 @@
     return h + '<div class="cp-footer">' + lines.map(function (x) { return '<div>' + x + '</div>'; }).join('') + '</div>';
   }
 
+  // Speed samples replace the row DOM. Resume each running ring on its own
+  // timeline so frequent redraws never keep it near zero.
+  var ringStarts = new Map();
+  function syncContextRings(target) {
+    var now = window.performance?.now() ?? Date.now();
+    for (var ring of target.querySelectorAll?.('[data-cp-ring]') || []) {
+      var id = ring.getAttribute('data-cp-ring');
+      if (!ringStarts.has(id)) ringStarts.set(id, now);
+      ring.style.setProperty('--cp-ring-delay', (ringStarts.get(id) - now) + 'ms');
+    }
+  }
+
   // Keep the list's scroll position and keyboard focus during speed updates.
   function updateSpeeds(target, html) {
     if (!target || target.__html === html) return;
@@ -797,6 +813,7 @@
     }
     var top = list && list.scrollTop;
     target.innerHTML = html;
+    syncContextRings(target);
     target.__html = html;
     if (top && (list = target.querySelector('.cp-live-list'))) list.scrollTop = top;
     if (selector) target.querySelector(selector)?.focus({ preventScroll: true });
@@ -878,6 +895,7 @@
       '<div class="cp-row">' + browseButton() +
       '<button class="cp-close" data-cp-action="close-panel" title="关闭" aria-label="关闭面板">' + icon('close', 18) + '</button></div></div>' +
       '<div class="cp-body">' + panelHtml(state, stats) + '</div>';
+    syncContextRings(panel);
     var newBody = panel.querySelector('.cp-body');
     if (newBody) newBody.scrollTop = scrollTop;
     if (focusSelector) {
@@ -1412,6 +1430,11 @@
     if (!ui.ccOpen) next.ccSwitch = null;
     else if (!next.ccSwitch && state && next.ccRevision === state.ccRevision) next.ccSwitch = state.ccSwitch;
     state = next;
+    for (var id of ringStarts.keys()) {
+      if (!(next.threadId === id && next.speed?.running) &&
+          !next.activeThreads?.some(t => t.id === id && t.running !== false) &&
+          !next.threadPage?.items?.some(t => t.id === id && t.running)) ringStarts.delete(id);
+    }
     try {
       ensureEntry();
       // A refresh between pointerdown and pointerup would detach the clicked

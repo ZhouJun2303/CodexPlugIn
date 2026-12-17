@@ -49,7 +49,7 @@ public static class Injector
                 return OperationResult.Failure(msg, lines);
             }
 
-            var targets = installs.Where(i => i.State == InstallState.Ready &&
+            var targets = installs.Where(i => i.SelectableForInject &&
                 (options.TargetIds == null || options.TargetIds.Contains(i.Id))).ToList();
             var already = installs.Where(i => i.State == InstallState.Injected).ToList();
 
@@ -214,7 +214,8 @@ public static class Injector
                 PatchStateStore.Save(state);
                 RestoreOne(rec, L);
                 PackageLocator.Evaluate(inst, null, forceCompat: false);
-                if (!inst.SelectableForInject || !inst.IsKnownBuild)
+                if (!inst.SelectableForInject || inst.AsarSha256 != rec.OriginalAsarSha256 ||
+                    inst.ExeSha256 != rec.OriginalExeSha256)
                     throw new InvalidDataException("恢复后的安装未通过原始构建校验：" + inst.Reason);
                 InjectOne(inst, state, L, reuseBackup: true);
                 PatchStateStore.Save(state);
@@ -233,9 +234,10 @@ public static class Injector
     private static InstalledPatchRecord InjectOne(CodexInstallation inst, PatchState state, Action<string> L,
         bool reuseBackup = false)
     {
-        if (inst.Protected || !inst.SelectableForInject || !inst.IsKnownBuild)
+        if (inst.Protected || !inst.SelectableForInject)
             throw new InvalidOperationException("未通过安装及更新控制验证");
         var manifest = inst.Manifest ?? throw new InvalidOperationException("没有匹配的版本清单");
+        if (inst.IsCompatibleBuild) L($"Codex {manifest.AboutVersion} · {inst.Compatibility}");
         L($"读取并校验原始文件：{inst.DisplayName}");
         byte[] origAsar = File.ReadAllBytes(inst.AsarPath);
         byte[] origExe = File.ReadAllBytes(inst.ExePath);
@@ -524,13 +526,36 @@ public static class Injector
 
     private static void ValidateRestoreSource(InstalledPatchRecord rec)
     {
-        var manifest = PatchManifest.MatchById(rec.ManifestId);
-        if (manifest == null || manifest.OriginalExeSha256 != rec.OriginalExeSha256 ||
-            manifest.OriginalAsarSha256 != rec.OriginalAsarSha256 ||
-            rec.AppDir.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("无法验证原安装或备份来源");
-        if (!LegacyCopy.Same(rec.BackupDir, Path.Combine(ModifierLog.DataDir, "backup", SafeDirName(rec.Id))))
+        if (WritablePackage.IsProtectedLocation(rec.AppDir) ||
+            !LegacyCopy.Same(rec.BackupDir, Path.Combine(ModifierLog.DataDir, "backup", SafeDirName(rec.Id))) ||
+            !LegacyCopy.Same(rec.BackupAsar, Path.Combine(rec.BackupDir, "app.asar")) ||
+            !LegacyCopy.Same(rec.BackupExe, Path.Combine(rec.BackupDir, "ChatGPT.exe")))
             throw new InvalidDataException("备份目录不属于当前安装");
+        var manifest = PatchManifest.MatchById(rec.ManifestId);
+        if (manifest != null)
+        {
+            if (manifest.OriginalExeSha256 != rec.OriginalExeSha256 ||
+                manifest.OriginalAsarSha256 != rec.OriginalAsarSha256)
+                throw new InvalidDataException("无法验证原安装或备份来源");
+            return;
+        }
+        ValidateCompatibleBackup(rec, WritablePackage.VerifyPublisher);
+    }
+
+    internal static void ValidateCompatibleBackup(InstalledPatchRecord rec, Action<string> verifyPublisher)
+    {
+        // Re-establish trust from the original signed backup, even after a restart.
+        // A newer tool may already have an exact manifest for this build.
+        var original = new CodexInstallation
+        {
+            Version = rec.Version, AsarPath = rec.BackupAsar, ExePath = rec.BackupExe,
+            AsarSha256 = rec.OriginalAsarSha256, ExeSha256 = rec.OriginalExeSha256,
+        };
+        PackageLocator.EvaluateOriginal(original, false, verifyPublisher);
+        if (original.Manifest == null || rec.ManifestId != PatchManifest.CompatibilityId(original) ||
+            original.Manifest.OriginalAsarSize != rec.OriginalAsarSize ||
+            original.Manifest.OriginalExeSize != rec.OriginalExeSize)
+            throw new InvalidDataException("无法验证兼容构建的原始备份。" + original.Reason);
     }
 
     private static void RestoreMetadata(string path, FileAttributes? attributes, DateTime? written)

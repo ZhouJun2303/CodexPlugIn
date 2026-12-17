@@ -2010,6 +2010,16 @@ experimental_bearer_token = "sk-second"
       return result;
     }
     const left = renderer(), right = renderer();
+    let ringTime = 100, delays = {};
+    left.window.performance = { now: () => ringTime };
+    left.nodes['cp-hud'].querySelectorAll = function (selector) {
+      if (selector !== '[data-cp-ring]') return [];
+      delays = {};
+      return [...this.innerHTML.matchAll(/data-cp-ring="([^"]+)"/g)].map(([, id]) => ({
+        getAttribute: () => id,
+        style: { setProperty(key, value) { if (key === '--cp-ring-delay') delays[id] = value; } },
+      }));
+    };
     for (const prefix of ['', 'local:', 'local:local:', 'codex:thread:local:']) {
       left.state.rows = [Object.assign(left.element(), {
         'data-app-action-sidebar-thread-id': prefix + a.toUpperCase(),
@@ -2031,11 +2041,28 @@ experimental_bearer_token = "sk-second"
       assert.match(hud.innerHTML, /Other &lt;script&gt;.*cp-low">↓ 17\.5.*均 22\.0.*Local.*全部对话/);
       assert.doesNotMatch(hud.innerHTML, /插件设置|最近完成/);
     }
+    const ringHud = left.nodes['cp-hud'];
+    assert.deepStrictEqual(delays, { [a]: '0ms', [b]: '0ms' });
+    assert.match(ringHud.innerHTML, /stroke-dasharray="44\.5 100" class="cp-ring-fill" style="--cp-used:44\.5"/);
+    assert.match(ringHud.innerHTML, /暂无上下文用量.*class="cp-ring-wait"/);
+    ringTime += 450;
+    render(left, { speed: { ...activeThreads[0], running: true, sampled: false, contextLeft: 100 } });
+    assert.deepStrictEqual(delays, { [a]: '-450ms', [b]: '-450ms' });
+    assert.match(ringHud.innerHTML, /stroke-dasharray="90 100" class="cp-ring-fill" style="--cp-used:90"/);
+    ringTime += 500;
+    render(left, { speed: { ...activeThreads[0], running: false, completedAt: 1 }, activeThreads: [activeThreads[1]] });
+    assert.deepStrictEqual(delays, { [b]: '-950ms' });
+    assert.doesNotMatch(ringHud.innerHTML, /cp-ring-fill/);
+    ringTime += 1700;
+    render(left, { speed: { ...activeThreads[0], running: true, contextLeft: 1000 } });
+    assert.deepStrictEqual(delays, { [a]: '0ms', [b]: '-2650ms' });
+    assert.strictEqual(ringHud.innerHTML.match(/class="cp-ring-wait"/g).length, 2);
     for (const [used, color] of [
       [0, 'accent'], [499, 'accent'], [500, 'ok'], [799, 'ok'],
       [800, 'context-warn'], [899, 'context-warn'], [900, 'danger'], [1000, 'danger'],
     ]) {
       render(left, { activeThreads: [], speed: { contextWindow: 1000, contextLeft: 1000 - used } });
+      assert.doesNotMatch(ringHud.innerHTML, /data-cp-ring|cp-ring-fill|cp-ring-wait/);
       assert.ok(left.nodes['cp-hud'].innerHTML.includes(
         'stroke="var(--cp-' + color + ')" stroke-dasharray="' + used / 10 + ' 100"'), 'context usage ' + used / 10 + '%');
     }
@@ -2059,10 +2086,14 @@ experimental_bearer_token = "sk-second"
     const recentThreads = ['abc123', 'def456'].map((suffix, i) => ({
       id: '12345678-1234-1234-1234-123456' + suffix, title: 'Finished ' + i,
       firstTokenMs: 600, rate: 150, avg: 80, running: false, completedAt: Date.now() - i,
+      contextWindow: 1000, contextLeft: 350,
     }));
     const hud = left.nodes['cp-hud'];
     render(left, { recentThreads });
     assert.match(hud.innerHTML, /50\.1.*2 个生成中.*最近完成 · 2.*Finished 0.*首字 600 ms.*已完成.*Finished 1/s);
+    const finished = hud.innerHTML.split('最近完成 · 2')[1];
+    assert.strictEqual(finished.match(/stroke-dasharray="65 100"/g).length, 2);
+    assert.doesNotMatch(finished, /data-cp-ring|cp-ring-fill|cp-ring-wait/);
     assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
     click('', 'fold-recent');
     assert.doesNotMatch(hud.innerHTML, /Finished/);

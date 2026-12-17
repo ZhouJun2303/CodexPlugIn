@@ -1,7 +1,12 @@
 namespace CodexPlugIn.Core;
 
-public sealed class PatchManifest
+public sealed record PatchManifest
 {
+    // Codex desktop builds use a four-part package version while the version in
+    // package.json can have three parts.  The first component is the release
+    // family that remains stable across the builds this patch understands.
+    public const int CompatibleMajorVersion = 26;
+
     public string Id { get; init; } = "";
     public string PackageName { get; init; } = "";
     public string Version { get; init; } = "";
@@ -54,8 +59,40 @@ public sealed class PatchManifest
     public static PatchManifest? MatchByVersion(string version)
         => All.FirstOrDefault(m => string.Equals(m.Version, version, StringComparison.OrdinalIgnoreCase));
 
+    public static PatchManifest? MatchByAboutVersion(string aboutVersion)
+        => All.FirstOrDefault(m => string.Equals(m.AboutVersion, aboutVersion, StringComparison.OrdinalIgnoreCase));
+
+    internal static bool IsCompatibleVersion(string version, string aboutVersion)
+    {
+        // Directory installs may have no MSIX version. The archive version is mandatory.
+        if (!System.Version.TryParse(aboutVersion, out var about) || about.Build < 0 ||
+            about.Major != CompatibleMajorVersion || about.ToString() != aboutVersion) return false;
+        return string.IsNullOrEmpty(version) ||
+            (System.Version.TryParse(version, out var package) && package.Build >= 0 &&
+             package.Major == about.Major && package.Minor == about.Minor && package.ToString() == version);
+    }
+
+    // The ID binds both original files and the version metadata. It is never proof of origin.
+    internal static string CompatibilityId(CodexInstallation inst)
+        => $"codex-compat-v1-{inst.AboutVersion}-" + AsarUtil.Sha256Hex(AsarUtil.Utf8(
+            $"{inst.Version}|{inst.AboutVersion}|{inst.AsarSha256}|{inst.ExeSha256}"));
+
+    internal PatchManifest ForVerifiedBuild(CodexInstallation inst, long asarSize, long exeSize)
+        => this with
+        {
+            Id = CompatibilityId(inst),
+            Version = string.IsNullOrEmpty(inst.Version) ? inst.AboutVersion : inst.Version,
+            AboutVersion = inst.AboutVersion,
+            OriginalAsarSha256 = inst.AsarSha256,
+            OriginalExeSha256 = inst.ExeSha256,
+            OriginalAsarSize = asarSize,
+            OriginalExeSize = exeSize,
+            OriginalHeaderSha256 = inst.HeaderSha256,
+        };
+
     public static PatchManifest? MatchById(string id)
         => All.FirstOrDefault(m => string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase));
 
-    public static string SupportedVersionsText => string.Join("、", All.Select(m => m.Summary));
+    public static string SupportedVersionsText => string.Join("、", All.Select(m => m.Summary)) +
+        $"。其他 {CompatibleMajorVersion}.x 构建自动检查签名和文件完整性。";
 }

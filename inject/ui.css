@@ -202,6 +202,19 @@
 .cp-speed-row[aria-current]:hover { box-shadow: inset 0 0 0 1px var(--cp-accent-border); }
 .cp-speed-row:focus-visible, .hud-provider:focus-visible { outline: 2px solid var(--cp-accent); outline-offset: -2px; }
 .cp-thread-info { min-width: 0; }
+.cp-context { flex: none; }
+.cp-ring-fill, .cp-ring-wait {
+  animation: cp-context-fill 1.6s ease-in-out var(--cp-ring-delay, 0ms) infinite;
+}
+.cp-ring-wait { animation-name: cp-context-wait; }
+@keyframes cp-context-fill {
+  from { stroke-dashoffset: var(--cp-used); }
+  82%, 100% { stroke-dashoffset: 0; }
+}
+@keyframes cp-context-wait {
+  0%, 100% { opacity: .45; }
+  50% { opacity: 1; stroke: var(--cp-accent); }
+}
 .cp-thread-title, .cp-thread-sub, .cp-draft-profile { display: flex; gap: 5px; align-items: center; }
 .cp-thread-title { grid-column: 1 / -1; min-width: 0; }
 .cp-thread-title .cp-tag { background: var(--cp-bg); padding: 0 5px; font-weight: 600; }

@@ -142,8 +142,10 @@ public static class WritablePackage
 
         var migrated = PackageLocator.Locate(state, null, forceCompat)
             .SingleOrDefault(i => LegacyCopy.Same(i.InstallLocation, finalRoot));
-        if (migrated == null || migrated.State != InstallState.Ready)
+        if (migrated == null || !migrated.SelectableForInject)
             throw new InvalidOperationException("可写目录未通过重新检测：" + (migrated?.Reason ?? finalRoot));
+        if (migrated.AsarSha256 != source.AsarSha256 || migrated.ExeSha256 != source.ExeSha256)
+            throw new InvalidOperationException("独立目录文件与原商店版本不一致，请重新检测。");
         if (!migrated.IsUnregisteredLayout)
             throw new InvalidOperationException("目录的 AppX 注册状态已改变，请重新检测。");
         return migrated;
@@ -181,7 +183,22 @@ foreach ($pkg in $packages) {
 [pscustomobject]@{ Staged = $staged; OtherInstalled = $others; LayoutRegistered = $registered } | ConvertTo-Json -Compress
 """;
 
-    private static string RunAppxScript(string body, string operation)
+    internal static void VerifyPublisher(string exePath)
+    {
+        const string script = """
+$sig = Get-AuthenticodeSignature -LiteralPath $env:CODEXPLUGIN_VERIFY_FILE
+if ($sig.Status -ne 'Valid' -or $sig.SignatureType -ne 'Authenticode') {
+  throw "ChatGPT.exe 签名无效或无法验证 ($($sig.Status))"
+}
+$name = $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+if ($name -ne 'OpenAI OpCo, LLC') { throw 'ChatGPT.exe 签名发布者与 OpenAI 不匹配' }
+'verified'
+""";
+        if (RunAppxScript(script, "核对 OpenAI 签名", exePath) != "verified")
+            throw new InvalidDataException("未能确认 ChatGPT.exe 的 OpenAI 签名");
+    }
+
+    private static string RunAppxScript(string body, string operation, string? exePath = null)
     {
         string script = """
 $ErrorActionPreference = 'Stop'
@@ -206,12 +223,15 @@ try {
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
         };
+        // PowerShell 7 callers can put incompatible modules ahead of Windows PowerShell's.
+        psi.Environment["PSModulePath"] = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\Modules");
         psi.Environment["CODEXPLUGIN_FAMILY"] = FamilyName;
         psi.Environment["CODEXPLUGIN_LAYOUT"] = LayoutRoot;
+        if (exePath != null) psi.Environment["CODEXPLUGIN_VERIFY_FILE"] = exePath;
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 PowerShell");
         var stdout = proc.StandardOutput.ReadToEndAsync();
         var stderr = proc.StandardError.ReadToEndAsync();
-        if (!proc.WaitForExit(180000))
+        if (!proc.WaitForExit(exePath == null ? 180000 : 30000))
         {
             try { proc.Kill(true); } catch { /* best effort */ }
             throw new TimeoutException(operation + "超时");

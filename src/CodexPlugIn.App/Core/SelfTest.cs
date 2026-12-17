@@ -40,6 +40,13 @@ public static class SelfTest
 
         try
         {
+            TestCompatibleBuild();
+            Ok("26.x compatibility, signature & ASAR binding, patch, backup validation and re-evaluation");
+        }
+        catch (Exception ex) { Fail("same-major compatibility", ex.ToString()); }
+
+        try
+        {
             TestWritablePackage();
             TestDirectoryLaunch();
             Ok("writable package layout and independent launch selection before and after restore");
@@ -275,6 +282,91 @@ public static class SelfTest
         var damaged = Probe(true);
         if (damaged.State != InstallState.Invalid || AsarUtil.Sha256File(rec.AsarPath) != AsarUtil.Sha256Hex(bytes))
             throw new Exception("Damaged archive was accepted or changed");
+    }
+
+    private static void TestCompatibleBuild()
+    {
+        using var test = new TemporaryInstall();
+        var rec = test.Record;
+        const string about = "26.1216.11921";
+        const string version = "26.1216.5123.0";
+        var profile = PatchManifest.All[0];
+        var metadata = new JsonObject
+        {
+            ["version"] = about, ["name"] = "openai-codex-electron", ["main"] = profile.MainEntryPath,
+        };
+        var bytes = AsarPatcher.Build(BuildSyntheticAsar(), new Dictionary<string, byte[]>(),
+            new Dictionary<string, byte[]> {
+                ["package.json"] = AsarUtil.Utf8(metadata.ToJsonString()),
+                [profile.MainEntryPath] = AsarUtil.Utf8("/* synthetic entry */"),
+            }, out var header, out _);
+        var exe = AsarUtil.Utf8($$"""[{"file":"resources\\app.asar","alg":"SHA256","value":"{{header}}"}]""");
+        File.WriteAllBytes(rec.AsarPath, bytes);
+        File.WriteAllBytes(rec.ExePath, exe);
+        File.WriteAllText(Path.Combine(rec.AppDir, "resources", "webview.asar"), "fixture");
+        int signatures = 0;
+        void FixturePublisher(string path)
+        {
+            if (!File.ReadAllBytes(path).SequenceEqual(exe)) throw new InvalidDataException("unexpected fixture");
+            signatures++;
+        }
+        CodexInstallation Check(string package, bool force = false)
+        {
+            var inst = new CodexInstallation
+            {
+                Version = package, AsarPath = rec.AsarPath, ExePath = rec.ExePath,
+                AsarSha256 = AsarUtil.Sha256File(rec.AsarPath), ExeSha256 = AsarUtil.Sha256File(rec.ExePath),
+            };
+            PackageLocator.EvaluateOriginal(inst, force, FixturePublisher);
+            return inst;
+        }
+        if (!PatchManifest.IsCompatibleVersion("26.1212.6000.1", "26.1212.50000") ||
+            PatchManifest.IsCompatibleVersion(version, "26.1216") ||
+            PatchManifest.IsCompatibleVersion("27.1216.5123.0", about) ||
+            PatchManifest.IsCompatibleVersion("broken", about) ||
+            Check("26.1212.9999.0", true).SelectableForInject ||
+            Check(profile.Version, true).State != InstallState.UnsupportedBuild || signatures != 0)
+            throw new Exception("Wrong version or conflicting known build accepted");
+
+        var directory = Check("");
+        var ready = Check(version);
+        if (!directory.SelectableForInject || !ready.SelectableForInject || ready.IsKnownBuild ||
+            !ready.IsCompatibleBuild || ready.Manifest == null || signatures != 2 ||
+            ready.Manifest.Version != version || directory.Manifest?.Version != about ||
+            ready.Manifest.AboutVersion != about || ready.Manifest.OriginalHeaderSha256 != header)
+            throw new Exception("Same-major verification failed: " + ready.Reason);
+        var unsigned = PackageLocator.Locate(null, [rec.AppDir], true).Single();
+        if (unsigned.SelectableForInject || !unsigned.Reason.Contains("签名无效或无法验证"))
+            throw new Exception("Unsigned build must fail real publisher verification: " + unsigned.Reason);
+
+        var patch = PatchBuilder.Build(bytes, exe, ready.Manifest, RuntimeResources.LoadAll());
+        ExeIntegrity.ValidateBinding(patch.PatchedExe, patch.NewHeaderSha256);
+        File.WriteAllBytes(rec.BackupAsar, bytes);
+        File.WriteAllBytes(rec.BackupExe, exe);
+        rec.ManifestId = ready.Manifest.Id;
+        rec.Version = version;
+        rec.OriginalAsarSha256 = ready.AsarSha256;
+        rec.OriginalExeSha256 = ready.ExeSha256;
+        rec.OriginalAsarSize = bytes.Length;
+        rec.OriginalExeSize = exe.Length;
+        rec.PatchedAsarSha256 = patch.PatchedAsarSha256;
+        rec.PatchedExeSha256 = patch.PatchedExeSha256;
+        File.WriteAllBytes(rec.AsarPath, patch.PatchedAsar);
+        File.WriteAllBytes(rec.ExePath, patch.PatchedExe);
+        if (Check(version, true).SelectableForInject) throw new Exception("Duplicate injection accepted");
+        Injector.ValidateRestore(rec);
+        Injector.ValidateCompatibleBackup(rec, FixturePublisher);
+        rec.ManifestId += "x";
+        try { Injector.ValidateCompatibleBackup(rec, FixturePublisher); throw new Exception("Wrong manifest ID accepted"); }
+        catch (InvalidDataException) { }
+        rec.ManifestId = ready.Manifest.Id;
+        File.Copy(rec.BackupAsar, rec.AsarPath, true);
+        if (Check(version).SelectableForInject) throw new Exception("Mismatched executable and archive accepted");
+        File.Copy(rec.BackupExe, rec.ExePath, true);
+        if (Check(version).Manifest != ready.Manifest) throw new Exception("Re-evaluation lost original manifest");
+        File.WriteAllText(rec.BackupExe, "corrupt");
+        try { Injector.ValidateCompatibleBackup(rec, FixturePublisher); throw new Exception("Corrupt backup accepted"); }
+        catch (InvalidDataException) { }
     }
 
     private static void TestWritablePackage()
@@ -690,7 +782,8 @@ public static class SelfTest
         var installs = PackageLocator.Locate(state, overrideDirectories);
         foreach (var inst in installs)
         {
-            if (inst.SelectableForInject && (!inst.IsKnownBuild || inst.State != InstallState.Ready))
+            if (inst.State == InstallState.Ready && (!inst.SelectableForInject ||
+                inst.Manifest?.OriginalExeSha256 != inst.ExeSha256 || inst.Manifest.OriginalAsarSha256 != inst.AsarSha256))
                 throw new InvalidOperationException("Unverified installation selectable");
             if (inst.SelectableForReinject)
             {
@@ -701,6 +794,6 @@ public static class SelfTest
             }
             output($"{inst.DisplayName} {inst.Compatibility} {inst.Reason}");
         }
-        return $"checked {installs.Count} installation(s), {installs.Count(i => i.IsKnownBuild)} verified builds";
+        return $"checked {installs.Count} installation(s), {installs.Count(i => i.IsKnownBuild)} known, {installs.Count(i => i.IsCompatibleBuild)} compatible";
     }
 }
