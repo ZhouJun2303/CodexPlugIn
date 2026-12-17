@@ -296,6 +296,7 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(view.providers[0].name, 'Relay one');
     assert.strictEqual(view.providers[0].isDefault, true);
     assert.strictEqual(view.bindingProviderId, '__original__');
+    assert.strictEqual(view.displayId('cc:one'), '__original__', 'other conversation rows use the same merged provider name');
     assert.strictEqual(view.defaultProviderId, '__original__');
     assert.strictEqual(store.defaultProviderId, 'cc:one');
     assert.strictEqual(router.resolveRoute(store, { session_id: thread }).providerId, 'cc:one');
@@ -789,6 +790,53 @@ experimental_bearer_token = "sk-second"
     await gw.stop();
     await new Promise((r) => upstream.close(r));
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('gateway: DeepSeek speed is sampled once at response.completed even if Codex closes early', async () => {
+    const threadId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const speed = new SpeedMeter('');
+    const metrics = [];
+    const upstream = http.createServer((req, res) => {
+      req.resume();
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"type":"response.created","response":{"usage":{"output_tokens":0}}}\r\n\r\n');
+      res.write('event: response.completed\r\ndata: {"response":{"usage":{"output_');
+      res.write('tokens":120}}}\r\n\r\n');
+      // Leave the first response open until the client disconnects.
+      if (req.url === '/responses?finish=1') res.end('data: [DONE]\n\n');
+    });
+    await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+    const provider = { name: 'Relay', baseUrl: 'http://127.0.0.1:' + upstream.address().port };
+    const gateway = createGateway({ port: 0, token: 'tok',
+      resolveRoute: () => ({ threadId, turnId: 'turn-1', providerId: 'ds', provider }),
+      onRequestStart: info => speed.noteRequest(info),
+      onRequestMetric(info) { metrics.push(info); speed.acceptRequest(info); },
+    });
+    try {
+      const { port } = await gateway.start();
+      const call = finish => fetch('http://127.0.0.1:' + port + '/tok/responses?finish=' + finish, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'deepseek-flash', input: 'hi', stream: true }),
+        signal: AbortSignal.timeout(5000),
+      });
+      const response = await call(0);
+      let text = '';
+      for await (const chunk of response.body) {
+        text += Buffer.from(chunk).toString();
+        if (text.includes('response.completed')) break;
+      }
+      assert.match(text, /response\.completed/);
+      assert.deepStrictEqual(metrics.map(m => m.outputTokens), [120], 'usage must arrive before HTTP end');
+      const snapshot = speed.snapshot()[threadId];
+      assert.ok(snapshot.sampled && snapshot.rate > 0);
+      assert.deepStrictEqual(snapshot.trend, [snapshot.rate]);
+      await (await call(1)).text();
+      assert.deepStrictEqual(metrics.map(m => m.outputTokens), [120, 120], 'HTTP end must not count usage twice');
+    } finally {
+      await gateway.stop();
+      upstream.closeAllConnections();
+      await new Promise(resolve => upstream.close(resolve));
+    }
   });
 
   await test('gateway: repairs leaked DeepSeek DSML tool calls and preserves normal replies', async () => {
@@ -1588,6 +1636,7 @@ experimental_bearer_token = "sk-second"
       fs.mkdirSync(archive);
       fs.writeFileSync(path.join(dir, 'session_index.jsonl'), '{"id":"bad"}\n' +
         JSON.stringify({ id: ids[0], thread_name: 'Original' }) + '\n' +
+        JSON.stringify({ id: ids[1], thread_name: 'Guardian review' }) + '\n' +
         JSON.stringify({ id: ids[0], thread_name: 'Renamed' }) + '\n{');
       ids.forEach((id, i) => {
         const text = JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n' +
@@ -1599,8 +1648,13 @@ experimental_bearer_token = "sk-second"
         else fs.writeFileSync(file, text);
       });
       history.refreshNames(now);
+      const guardian = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+      meter.acceptLine({}, JSON.stringify({ type: 'session_meta', payload: { id: guardian, thread_source: 'guardian_review' } }));
+      assert.ok(meter.guardianThreads.has(guardian));
+      fs.writeFileSync(path.join(folder, 'rollout-test-' + guardian + '.jsonl'), '');
       const live = { [ids[3]]: { running: true, rate: 20 } };
       const request = (query, page = 0) => history.page({ query, page }, ids[3], live, now);
+      assert.strictEqual(request(guardian).total, 0);
       const filtered = request('RENAMED');
       assert.strictEqual(filtered.total, 1);
       assert.strictEqual(filtered.items[0].archived, true);
@@ -1623,6 +1677,7 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(first.pages, 2);
       assert.ok(history.loading <= 2);
       await wait();
+      assert.strictEqual(request('Guardian review').total, 1, 'a user conversation with the same title stays visible');
       const next = request('', 1);
       assert.strictEqual(new Set([...first.items, ...next.items].map(x => x.id)).size, ids.length);
       await wait();
@@ -1770,14 +1825,15 @@ experimental_bearer_token = "sk-second"
     const b = '12345678-1234-1234-1234-123456789def';
     const activeThreads = [
       { id: a, rate: 32.6, avg: 28.4, trend: [20, 27, 32.6], contextWindow: 1000, contextLeft: 555, cacheHit: 0.765,
-        model: 'gpt-6.3-astra', reasoningEffort: 'high' },
-      { id: b, rate: 17.5, avg: 22, title: 'Other <script>', trend: [25, 24, 17.5] },
+        model: 'gpt-6.3-astra', reasoningEffort: 'high', bindingProviderId: '__original__' },
+      { id: b, rate: 17.5, avg: 22, title: 'Other <script>', trend: [25, 24, 17.5], bindingProviderId: 'other' },
     ];
     function render(view) {
       const result = view.window.__codexPluginDrain();
       const speed = activeThreads.find(x => x.id === result.threadId);
       view.window.__codexPluginApply({
-        ...result, activeThreads, providers: [{ id: '__original__', name: 'Local' }, { id: 'other', name: 'Remote' }],
+        ...result, activeThreads, bindingProviderId: speed?.bindingProviderId,
+        providers: [{ id: '__original__', name: 'Local' }, { id: 'other', name: 'Remote <DS>' }],
         speed: speed && { ...speed, running: true, sampled: true, avg: 28.4, output: 1826 },
       });
       return result;
@@ -1794,6 +1850,8 @@ experimental_bearer_token = "sk-second"
       const hud = left.nodes['cp-hud'];
       assert.match(hud.innerHTML, /合计.*50\.1.*2 个生成中/);
       assert.strictEqual(hud.innerHTML.match(/class="cp-speed-row"/g).length, 2);
+      assert.deepStrictEqual([...hud.innerHTML.matchAll(/class="cp-thread-provider" title="([^"]+)"/g)].map(m => m[1]),
+        ['供应商 Local', '供应商 Remote &lt;DS&gt;']);
       assert.strictEqual(hud.innerHTML.match(/class="cp-mean"/g).length, 2);
       assert.strictEqual(hud.innerHTML.match(/<polyline /g).length, 2);
       assert.strictEqual(hud.innerHTML.match(/aria-current="true"/g).length, 1);
@@ -1819,6 +1877,7 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(panel.hidden, false);
     assert.match(panel.innerHTML, /<span class="cp-title">插件设置<\/span>/);
     assert.match(panel.innerHTML, /data-cp-action="browse">全部对话/);
+    assert.match(panel.innerHTML, /cp-thread-provider" title="供应商 Remote &lt;DS&gt;"/);
     panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'browse' }) } });
     assert.strictEqual(left.window.__codexPluginDrain().browse.page, 0);
     assert.match(panel.innerHTML, /data-cp-action="settings">插件设置/);
@@ -1836,6 +1895,8 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(render(right).threadId, b);
     assert.strictEqual(right.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
     assert.match(right.nodes['cp-hud'].innerHTML, /17\.5/);
+    assert.deepStrictEqual([...right.nodes['cp-hud'].innerHTML.matchAll(/class="cp-thread-provider" title="([^"]+)"/g)].map(m => m[1]),
+      ['供应商 Remote &lt;DS&gt;', '供应商 Local']);
     left.state.home = true;
     left.state.composer = [Object.assign(left.element(), { 'data-above-composer-conversation-id': 'draft' })];
     assert.strictEqual(render(left).threadId, '');
@@ -2058,6 +2119,13 @@ experimental_bearer_token = "sk-second"
     let app, hooks, endpoint, data, hold;
     const servers = ['A', 'B'].map(tag => http.createServer((req, res) => {
       seen.push([tag, req.headers.authorization]);
+      if (req.headers['x-usage']) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: {"type":"response.completed","response":{"usage":{"output_tokens":50}}}\n\n');
+        if (req.headers['x-hold']) hold = res;
+        else res.end();
+        return;
+      }
       if (req.headers['x-hold']) { hold = res; res.write(tag); }
       else res.end(tag);
     }));
@@ -2138,6 +2206,8 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(tick('cfg:b', other).pending, true);
       assert.strictEqual(await send(thread), 'A');
       assert.strictEqual(tick('cfg:b').pendingProviderId, 'cfg:b');
+      assert.strictEqual(tick().activeThreads.find(t => t.id === thread).bindingProviderId, '__original__',
+        'a queued provider does not replace the current one in the active list');
       assert.strictEqual(await send('local:' + client), 'A', 'retry during same turn');
       assert.strictEqual(tick('__original__').pendingProviderId, '', 'cancel pending switch');
       assert.strictEqual(tick('cfg:b').bindingProviderId, '__original__');
@@ -2167,6 +2237,28 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(tick('__original__').bindingProviderId, '__original__', 'stopped switch is immediate');
       assert.strictEqual(await send(thread), 'A');
       assert.strictEqual(await send(child), 'A', 'previous child does not keep a stale provider');
+      const guardian = '01a27eda-2345-7123-8123-123456789abc';
+      fs.writeFileSync(path.join(recent, 'rollout-test-' + guardian + '.jsonl'), JSON.stringify({
+        type: 'session_meta', payload: { id: guardian, session_id: thread, parent_thread_id: thread,
+          source: { subagent: { other: 'guardian' } } },
+      }) + '\n' + JSON.stringify({ type: 'event_msg', timestamp: new Date().toISOString(),
+        payload: { type: 'task_started', turn_id: 'review' } }) + '\n');
+      const stream = (id, turn_id, model, extra) => fetch(endpoint, {
+        method: 'POST', body: JSON.stringify({ model, stream: true }), signal: AbortSignal.timeout(4000),
+        headers: { 'content-type': 'application/json', 'x-usage': '1', ...extra,
+          'x-codex-turn-metadata': JSON.stringify({ thread_id: id, turn_id }) },
+      });
+      await (await stream(thread, 'turn-main', 'deepseek-flash')).text();
+      const before = tick().speed;
+      assert.ok(before.sampled && before.rate > 0);
+      const review = await stream(guardian, 'review', 'review-model', { 'x-hold': '1' });
+      const reviewing = tick();
+      assert.strictEqual(reviewing.activeThreads.length, 0, 'neither the review nor its idle parent is generating');
+      assert.strictEqual(reviewing.speed.model, 'deepseek-flash');
+      assert.deepStrictEqual(reviewing.speed.trend, before.trend, 'review must not reset the main turn');
+      hold.end();
+      await review.text();
+      assert.strictEqual(tick().speed.avg, before.avg, 'review must not contribute to the conversation average');
       events('task_started', 'turn2');
       assert.strictEqual(tick('cfg:b').pendingProviderId, 'cfg:b');
       events('task_complete', 'turn2');
@@ -2176,6 +2268,12 @@ experimental_bearer_token = "sk-second"
       await launch();
       assert.strictEqual(tick().bindingProviderId, 'cfg:b');
       assert.strictEqual(await send(thread), 'B');
+      const page = hooks.buildState({ threadId: other, browse: { query: '', page: 0 } }).threadPage;
+      assert.strictEqual(page.items.find(t => t.id === thread).bindingProviderId, 'cfg:b');
+      assert.strictEqual(page.items.find(t => t.id === other).bindingProviderId, '__original__');
+      assert.strictEqual(hooks.buildState({ threadId: child }).speed.bindingProviderId, 'cfg:b',
+        'ordinary subagents display the provider they inherit from the parent');
+      assert.ok(!page.items.some(t => t.id === guardian));
       const saved = JSON.parse(fs.readFileSync(path.join(data, 'bindings.json'), 'utf8'));
       assert.deepStrictEqual(saved.threads, { [thread]: 'cfg:b', [other]: '__original__' });
       assert.deepStrictEqual(saved.pendingSwitches, {});

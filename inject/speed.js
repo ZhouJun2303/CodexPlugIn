@@ -253,6 +253,7 @@ class SpeedMeter {
     this.watched = new Map();
     this.index = new Map();
     this.historyFiles = new Map();
+    this.guardianThreads = new Set();
     this.lastIndex = -Infinity;
     this.lastScan = -Infinity;
     this.folderWatchers = new Map();
@@ -504,6 +505,11 @@ class SpeedMeter {
         const id = entry && entry.payload && typeof entry.payload.id === 'string' ? entry.payload.id.toLowerCase() : '';
         if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) return;
         session.id = id;
+        // A Guardian review has its own rollout and turn IDs, even though it
+        // uses the parent conversation's provider. Titles can be user-edited.
+        if (entry.payload.thread_source === 'guardian_review' || entry.payload.source?.subagent?.other === 'guardian') {
+          this.guardianThreads.add(id);
+        }
         // Only an explicit subagent relationship joins a parent conversation.
         // A fork, or an unrelated chat sharing a session header, stays isolated.
         const parent = canonicalThreadId(entry.payload.parent_thread_id);
@@ -522,14 +528,15 @@ class SpeedMeter {
   snapshot(now = Date.now(), selected) {
     const out = {};
     for (const session of this.sessions.values()) {
-      if (!session.meter || !session.id) continue;
+      if (!session.meter || !session.id || this.guardianThreads.has(session.id)) continue;
       const m = session.meter;
       const active = m.running && now - m.lastEvent <= ACTIVE_MS;
       if (selected !== undefined && !active && session.id !== selected) continue;
       out[session.id] = this._withRequestSpeed(session.id, m.snapshot(now));
+      if (session.owner) out[session.id].ownerId = session.owner;
     }
     for (const [id, meter] of this.requestMeters) {
-      if (out[id]) continue;
+      if (out[id] || this.guardianThreads.has(id)) continue;
       if (selected !== undefined && id !== selected && now - meter.lastEvent > ACTIVE_MS) continue;
       out[id] = this._withRequestSpeed(id, { running: false, output: 0 });
     }

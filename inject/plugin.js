@@ -238,7 +238,7 @@ function start() {
 
   function resolveRoute(headers, request) {
     const s = ensureStore();
-    return router.resolveRoute(s, headers, request, identities, (source, turnId) => {
+    const route = router.resolveRoute(s, headers, request, identities, (source, turnId) => {
       const thread = speed.ownerOf(source);
       if (thread !== source) {
         speed.watch(thread);
@@ -250,6 +250,8 @@ function start() {
       }
       return thread;
     });
+    route.background = speed.guardianThreads.has(route.sourceId);
+    return route;
   }
 
   gateway = createGateway({
@@ -300,20 +302,24 @@ function start() {
     state.ccRevision++;
   }
 
-  function snapshot(selected = '') {
+  function snapshot(selected = '', options) {
     const all = speed ? speed.snapshot(Date.now(), selected) : {};
-    for (const id of gateway.activeThreads()) {
+    for (const id of gateway.activeThreads(options)) {
+      if (options?.visibleOnly && speed.guardianThreads.has(id)) continue;
       if (!all[id]?.running) all[id] = { sampled: false, rate: 0, output: 0, trend: [], ...all[id], running: true };
     }
     return all;
   }
 
-  function withRequestProfile(id, stats) {
+  function conversationStats(id, stats, view) {
     const profile = requestProfiles.get(id);
-    if (!profile) return stats;
-    const providerId = store && store.getBinding(id);
-    if (providerId && providerId !== profile.providerId) return stats;
-    return { ...stats, model: profile.model, reasoningEffort: profile.reasoningEffort };
+    const binding = store?.getBinding(stats?.ownerId || id);
+    const row = { ...stats, bindingProviderId: view?.displayId(binding) || '' };
+    if (profile && profile.providerId === (binding || store?.defaultProviderId)) {
+      row.model = profile.model;
+      row.reasoningEffort = profile.reasoningEffort;
+    }
+    return row;
   }
 
   function buildState(entry) {
@@ -326,42 +332,34 @@ function start() {
         entry.switchError = err.message;
       }
     }
-    const speeds = snapshot(threadId);
+    const speeds = snapshot(threadId, { visibleOnly: true });
     const now = Date.now();
     if (threadId || entry.browse || Object.keys(speeds).length) history.refreshNames(now);
     if (threadId && !speeds[threadId] && speed.historyFiles.has(threadId)) {
       speeds[threadId] = history.summary(threadId, speed.historyFiles.get(threadId));
     }
-    let binding = '';
-    let pendingProviderId = '';
-    let defaultProviderId = ORIGINAL_ID;
-    let providers = [];
-    if (store) {
-      if (entry.ccOpen && !state.ccPreview) cachePreview(ccswitch.preview(store));
-      const view = ccswitch.providerView(store, state.ccPreview, threadId);
-      binding = view.bindingProviderId;
-      pendingProviderId = view.pendingProviderId;
-      defaultProviderId = view.defaultProviderId;
-      providers = view.providers;
-    }
-    const speedFor = threadId ? withRequestProfile(threadId, speeds[threadId] || {}) : null;
+    if (store && entry.ccOpen && !state.ccPreview) cachePreview(ccswitch.preview(store));
+    const view = store && ccswitch.providerView(store, state.ccPreview, threadId);
+    const speedFor = threadId ? conversationStats(threadId, speeds[threadId], view) : null;
     const activeThreads = Object.entries(speeds)
       .filter(([, v]) => v.running)
-      .map(([id, v]) => ({ id, title: history.names.get(id), ...withRequestProfile(id, v) }));
+      .map(([id, v]) => ({ id, title: history.names.get(id), ...conversationStats(id, v, view) }));
+    const threadPage = entry.browse ? history.page(entry.browse, threadId, speeds, now) : undefined;
+    if (threadPage) threadPage.items = threadPage.items.map(row => conversationStats(row.id, row, view));
     return {
       v: 2,
       pending: !!entry.pending,
       threadId,
       threadTitle: history.names.get(threadId),
       codexDefaults: requestProfiles.get(threadId)?.codex || state.codexDefaults,
-      threadPage: entry.browse ? history.page(entry.browse, threadId, speeds, now) : undefined,
+      threadPage,
       clientThreadId: entry.clientThreadId || '',
       clientDraft: !!entry.clientDraft,
       selectionError: entry.selectionError || '',
-      bindingProviderId: binding || '',
-      pendingProviderId,
-      defaultProviderId,
-      providers,
+      bindingProviderId: view?.bindingProviderId || '',
+      pendingProviderId: view?.pendingProviderId || '',
+      defaultProviderId: view?.defaultProviderId || ORIGINAL_ID,
+      providers: view?.providers || [],
       speed: speedFor,
       activeThreads,
       prefs: store ? store.settings : { hudVisible: true, entrySpeedVisible: true },

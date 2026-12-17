@@ -656,9 +656,8 @@ function rewriteRequestBody(parsed, provider, deepseek) {
 
 function outputTokensFrom(value) {
   if (!isPlainObject(value)) return null;
-  const response = isPlainObject(value.response) ? value.response : value;
-  const usage = isPlainObject(response.usage) ? response.usage : null;
-  const tokens = usage && usage.output_tokens;
+  const usage = value.response?.usage ?? value.usage;
+  const tokens = usage?.output_tokens ?? usage?.completion_tokens;
   return Number.isFinite(tokens) && tokens >= 0 ? tokens : null;
 }
 
@@ -670,15 +669,25 @@ class ResponseUsageObserver {
     this.chunks = [];
     this.pending = '';
     this.data = [];
+    this.eventName = '';
+    this.terminal = false;
     this.decoder = isSse ? new StringDecoder('utf8') : null;
   }
 
   _event() {
-    if (!this.data.length || this.tokens !== null) { this.data = []; return; }
+    const eventName = this.eventName;
+    this.eventName = '';
+    if (!this.data.length || this.terminal) { this.data = []; return; }
     const text = this.data.join('\n');
     this.data = [];
     if (!text || text === '[DONE]') return;
-    try { this.tokens = outputTokensFrom(JSON.parse(text)); } catch (_) { /* ignore partial or non-JSON events */ }
+    let data;
+    try { data = JSON.parse(text); } catch (_) { return; }
+    const type = data?.type || eventName;
+    // Some relays send placeholder usage in response.created.
+    this.tokens = outputTokensFrom(data) ?? this.tokens;
+    this.terminal = this.tokens !== null &&
+      (type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed');
   }
 
   _text(text, final) {
@@ -689,6 +698,7 @@ class ResponseUsageObserver {
       this.pending = this.pending.slice(newline + 1);
       if (line.endsWith('\r')) line = line.slice(0, -1);
       if (!line) this._event();
+      else if (line.startsWith('event:')) this.eventName = line.slice(6).trim();
       else if (line.startsWith('data:')) this.data.push(line.slice(5).replace(/^ /, ''));
     }
     if (final) {
@@ -699,7 +709,6 @@ class ResponseUsageObserver {
   }
 
   feed(chunk) {
-    if (this.tokens !== null) return;
     if (this.isSse) {
       this._text(this.decoder.write(chunk), false);
       return;
@@ -737,7 +746,16 @@ function createGateway(options) {
   const prefix = '/' + token;
   let server = null;
   let listening = false;
-  const inFlight = new Map();
+  const inFlight = new Set();
+
+  // Background reviews still hold the provider busy during a pending switch.
+  function activeThreads({ visibleOnly = false } = {}) {
+    const ids = new Set();
+    for (const request of inFlight) {
+      if (!visibleOnly || !request.background) ids.add(request.threadId);
+    }
+    return [...ids];
+  }
 
   function handle(req, res) {
     const started = Date.now();
@@ -851,7 +869,7 @@ function createGateway(options) {
         sendJson(res, 502, { error: { message: `供应商 ${provider.name} 的地址或请求头无效`, type: 'codex_plugin_error' } });
         return false;
       }
-      if (mayContainModel && threadId) {
+      if (mayContainModel && threadId && !route.background) {
         notify(onRequestStart, { threadId, turnId, providerId, started: upstreamStarted,
           codexModel: requestMeta?.model.slice(0, 200) || '',
           codexEffort: requestMeta?.reasoningEffort.slice(0, 200) || '',
@@ -868,14 +886,22 @@ function createGateway(options) {
         const contentType = String(outHeaders['content-type'] || '').toLowerCase();
         const isSse = contentType.includes('text/event-stream');
         const isJson = contentType.includes('application/json');
-        const usage = statusCode === 200 && (isSse || isJson) ? new ResponseUsageObserver(isSse) : null;
-        const observe = (chunk) => { if (usage) usage.feed(chunk); };
+        let usage = onRequestMetric && threadId && !route.background && statusCode === 200 && (isSse || isJson)
+          ? new ResponseUsageObserver(isSse) : null;
         const reportMetric = () => {
-          if (!usage || !threadId) return;
+          if (!usage) return;
           const outputTokens = usage.finish();
+          usage = null;
           if (outputTokens === null) return;
           notify(onRequestMetric, { threadId, turnId, providerId, started: upstreamStarted,
             ended: Math.max(Date.now(), upstreamStarted + 1), outputTokens });
+        };
+        const observe = (chunk) => {
+          if (!usage) return;
+          usage.feed(chunk);
+          // Codex can close the connection as soon as we forward response.completed,
+          // so the upstream HTTP 'end' event is not guaranteed to arrive.
+          if (usage.terminal) reportMetric();
         };
         const canRepair = repairMode && statusCode === 200 && (!outHeaders['content-encoding'] ||
           outHeaders['content-encoding'] === 'identity');
@@ -975,12 +1001,9 @@ function createGateway(options) {
     const rewriteBody = (hasOverrides || repairMode || mayContainModel) && !headers['content-encoding'] &&
       !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
     if (threadId) {
-      inFlight.set(threadId, (inFlight.get(threadId) || 0) + 1);
-      res.once('close', () => {
-        const remaining = inFlight.get(threadId) - 1;
-        if (remaining > 0) inFlight.set(threadId, remaining);
-        else inFlight.delete(threadId);
-      });
+      const entry = { threadId, background: route.background };
+      inFlight.add(entry);
+      res.once('close', () => inFlight.delete(entry));
     }
     req.on('aborted', () => { if (upstreamReq) { try { upstreamReq.destroy(); } catch (_) { /* ignore */ } } });
     res.on('close', () => {
@@ -1044,7 +1067,7 @@ function createGateway(options) {
     });
   }
 
-  return { start, stop, activeThreads: () => [...inFlight.keys()], get listening() { return listening; } };
+  return { start, stop, activeThreads, get listening() { return listening; } };
 }
 
 module.exports = { createGateway };

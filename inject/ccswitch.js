@@ -150,7 +150,7 @@ function providerView(store, ccPreview, threadId) {
       p.mergedCcSwitch = true;
     }
   }
-  return { providers, defaultProviderId, bindingProviderId: displayId(store.getBinding(threadId)),
+  return { providers, defaultProviderId, displayId, bindingProviderId: displayId(store.getBinding(threadId)),
     pendingProviderId: displayId(store.pendingSwitches[threadId]?.providerId || '') };
 }
 

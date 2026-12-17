@@ -639,6 +639,14 @@
     return '<span class="cp-request-profile" title="' + (current ? '当前选择' : '实际请求') + ' · ' + esc(label) + '">' + esc(label) + '</span>';
   }
 
+  function threadProviderHtml(st, binding) {
+    var provider = findProvider(st, binding || st.defaultProviderId || '__original__');
+    var name = provider ? provider.name : '供应商不可用';
+    var label = (binding ? '供应商 ' : '默认供应商 ') + name;
+    return '<span class="cp-thread-provider" title="' + esc(label) + '">' + icon('layers', 13) +
+      '<span>' + esc(name) + '</span></span>';
+  }
+
   function speedRow(st, sp, scope) {
     var current = sp.id === st.threadId;
     var title = (current && (ui.threadTitle || st.threadTitle)) || sp.title || '对话 ' + shortId(sp.id) + '…' + sp.id.slice(-4);
@@ -655,8 +663,10 @@
       ' · 请求均速 ' + avg + ' tok/s\n虚线为本对话请求均速，点击定位到对话';
     return '<button class="cp-speed-row" data-cp-action="open-thread" data-id="' + esc(sp.id) +
       '" title="' + esc(tip) + '"' + (current ? ' aria-current="true"' : '') + '>' +
-      '<span class="cp-thread-info"><span class="cp-thread-title">' + (current ? tag('当前', 'accent') : '') +
-      '<span class="cp-name">' + esc(title) + '</span></span><span class="cp-thread-sub">' +
+      '<span class="cp-thread-title">' + (current ? tag('当前', 'accent') : '') +
+      '<span class="cp-name">' + esc(title) + '</span>' +
+      threadProviderHtml(st, sp.bindingProviderId || (current && st.bindingProviderId)) + '</span>' +
+      '<span class="cp-thread-info"><span class="cp-thread-sub">' +
       contextRing(sp) + '<span title="' + cacheLabel + '">缓存 ' + cache + '</span>' +
       (meta ? '<span class="cp-output">· ' + esc(meta) + '</span>' : '') + '</span>' +
       requestProfileHtml(current ? currentProfile(st) : sp, current) + '</span>' +
@@ -669,7 +679,8 @@
   function liveRows(st, scope) {
     var rows = '';
     if (st.threadId) rows += speedRow(st, Object.assign({ id: st.threadId }, st.speed), scope);
-    else if (!st.pending) rows += '<div class="cp-draft-profile">' + requestProfileHtml(currentProfile(st), true) + '</div>';
+    else if (!st.pending) rows += '<div class="cp-draft-profile">' + requestProfileHtml(currentProfile(st), true) +
+      threadProviderHtml(st, '') + '</div>';
     for (var t of st.activeThreads || []) {
       if (t.id !== st.threadId) rows += speedRow(st, Object.assign({ running: true }, t), scope);
     }

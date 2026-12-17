@@ -35,7 +35,7 @@ async function readSummary(speed, id, file) {
   if (session.id !== id) return {};
   // A historical record without a closing event isn't evidence of live work.
   const m = session.meter;
-  return { avg: m.average(m.lastEvent), trend: m.trend(m.lastEvent), output: m.output, ...m.usage };
+  return { ownerId: session.owner, avg: m.average(m.lastEvent), trend: m.trend(m.lastEvent), output: m.output, ...m.usage };
 }
 
 class ThreadHistory {
@@ -97,7 +97,7 @@ class ThreadHistory {
     const query = String(request.query || '').slice(0, 160);
     const filter = query.trim().toLowerCase();
     const ids = new Set([selected, ...Object.keys(speeds), ...[...speed.historyFiles.keys()].sort().reverse()]);
-    const matches = [...ids].filter(id => id && (id.includes(filter) ||
+    const matches = [...ids].filter(id => id && !speed.guardianThreads.has(id) && (id.includes(filter) ||
       (this.names.get(id) || '').toLowerCase().includes(filter)));
     const pages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
     const page = Math.min(pages - 1, Math.max(0, Math.trunc(request.page) || 0));
