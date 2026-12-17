@@ -619,13 +619,15 @@
     var known = sp.contextWindow > 0 && Number.isFinite(sp.contextLeft);
     var used = known ? Math.min(sp.contextWindow, Math.max(0, sp.contextWindow - sp.contextLeft)) : 0;
     var pct = known ? +(100 * used / sp.contextWindow).toFixed(1) : 0;
+    var stroke = pct >= 90 ? 'var(--cp-danger)' : pct >= 80 ? 'var(--cp-context-warn)' :
+      pct >= 50 ? 'var(--cp-ok)' : 'var(--cp-accent)';
     var label = known ? '已用上下文 ' + pct + '%（' + fmtInt(used) + ' / ' +
       fmtInt(sp.contextWindow) + ' tokens）' : '暂无上下文用量';
     var circle = '<circle cx="9" cy="9" r="7" pathLength="100" ';
     return '<span class="cp-context" title="' + label + '" aria-label="' + label + '" role="img">' +
       '<svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke-width="2.6" aria-hidden="true">' +
       circle + 'stroke="var(--cp-border-strong)"' + (known ? '' : ' stroke-dasharray="10 10"') + '/>' +
-      (known ? circle + 'transform="rotate(-90 9 9)" stroke="currentColor" stroke-dasharray="' + pct + ' 100"/>' : '') +
+      (known ? circle + 'transform="rotate(-90 9 9)" stroke="' + stroke + '" stroke-dasharray="' + pct + ' 100"/>' : '') +
       '</svg></span>';
   }
 
@@ -664,7 +666,7 @@
     var ms = sp.firstTokenMs;
     var measured = Number.isFinite(ms) && ms >= 0;
     var latency = !measured ? '—' : ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(2) + ' s';
-    var latencyTip = '最近一次请求的首字耗时' + (measured ? ' ' + ms + ' ms' : '暂不可用') +
+    var latencyTip = '最近测得的首字耗时' + (measured ? ' ' + ms + ' ms' : '暂不可用') +
       '，从网关发出请求到收到首段正文、推理或工具参数';
     var tip = title + ' · ' + sp.id + '\n' + status + ' · ' + rate + ' tok/s ' + bands[band].label +
       ' · 请求均速 ' + avg + ' tok/s\n虚线为本对话请求均速，点击定位到对话';
@@ -763,10 +765,12 @@
       '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-hud"' + (st.prefs && st.prefs.hudVisible ? ' checked' : '') + '> 显示悬浮速度条</label></div>' +
       '<div class="cp-pref-row"><label><input type="checkbox" role="switch" data-cp-field="pref-recent"' +
       (st.prefs?.recentVisible !== false ? ' checked' : '') + '> 悬浮窗显示最近完成的对话</label></div>' +
-      '<div class="cp-pref-row"><label>最近完成的显示数量<select data-cp-field="pref-recent-count">' +
+      '<div class="cp-pref-row cp-between cp-recent-limit"><span id="cp-recent-label">最近完成的对话数</span>' +
+      '<div class="cp-recent-count" role="radiogroup" aria-labelledby="cp-recent-label">' +
       [1, 2, 3, 4, 5].map(function (n) {
-        return '<option value="' + n + '"' + (n === (st.prefs?.recentCount || 2) ? ' selected' : '') + '>' + n + ' 个</option>';
-      }).join('') + '</select></label></div>' +
+        return '<label><input type="radio" name="cp-recent-count" data-cp-field="pref-recent-count" value="' + n + '"' +
+          (n === (st.prefs?.recentCount || 2) ? ' checked' : '') + '><span>' + n + '</span></label>';
+      }).join('') + '</div></div>' +
       '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-entry"' + (!st.prefs || st.prefs.entrySpeedVisible !== false ? ' checked' : '') + '> 侧栏显示运行中任务的总速度</label></div>' +
       '</div></div>';
 
@@ -856,14 +860,16 @@
 
     var body = panel.querySelector('.cp-body');
     var scrollTop = body ? body.scrollTop : 0;
-    var focusField = null;
+    var focusSelector = null;
     var selStart = null;
     var selEnd = null;
     try {
-      if (document.activeElement && panel.contains(document.activeElement)) {
-        focusField = document.activeElement.getAttribute('data-cp-field');
-        selStart = document.activeElement.selectionStart;
-        selEnd = document.activeElement.selectionEnd;
+      var focused = shadow.activeElement;
+      if (focused && panel.contains(focused) && focused.hasAttribute('data-cp-field')) {
+        focusSelector = '[data-cp-field="' + focused.getAttribute('data-cp-field') + '"]';
+        if (focused.type === 'radio') focusSelector += ':checked';
+        selStart = focused.selectionStart;
+        selEnd = focused.selectionEnd;
       }
     } catch (_) { /* ignore */ }
 
@@ -874,11 +880,11 @@
       '<div class="cp-body">' + panelHtml(state, stats) + '</div>';
     var newBody = panel.querySelector('.cp-body');
     if (newBody) newBody.scrollTop = scrollTop;
-    if (focusField) {
+    if (focusSelector) {
       try {
-        var target = panel.querySelector('[data-cp-field="' + focusField + '"]');
+        var target = panel.querySelector(focusSelector);
         if (target && target.focus) {
-          target.focus();
+          target.focus({ preventScroll: true });
           if (selStart !== null && target.setSelectionRange) target.setSelectionRange(selStart, selEnd);
         }
       } catch (_) { /* ignore */ }

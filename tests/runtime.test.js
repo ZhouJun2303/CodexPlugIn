@@ -848,13 +848,15 @@ experimental_bearer_token = "sk-second"
         origin.write('event: response.' + type + '.delta\r\ndata: {"delta":"par');
         await until('par');
         assert.strictEqual(first.length, count);
-        assert.strictEqual(snapshot().firstTokenMs, null, 'new request clears the previous latency');
+        assert.strictEqual(snapshot().firstTokenMs, first.at(-1)?.firstTokenMs ?? null,
+          'keep the previous latency until a complete content delta arrives');
         origin.write('tial"}\r\n\r\n');
         await until('partial');
         assert.strictEqual(metrics.length, count, 'still streaming');
         assert.strictEqual(first.length, count + 1);
         const latency = snapshot().firstTokenMs;
         assert.ok(Number.isFinite(latency) && latency >= 0);
+        assert.strictEqual(latency, first[count].firstTokenMs);
         origin.end('data: {"type":"response.output_text.delta","delta":"more"}\n\n' +
           'data: {"type":"response.completed","response":{"usage":{"output_tokens":10}}}\n\n');
         while (!(await reader.read()).done) { /* drain */ }
@@ -1681,6 +1683,28 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(row.output, 25);
   });
 
+  await test('speed: retain first-token latency across turns until the next valid sample', () => {
+    const threadId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const speed = new SpeedMeter('');
+    const latency = () => speed.snapshot(4000, threadId)[threadId].firstTokenMs;
+    const first = { threadId, requestId: 1, turnId: 'first', started: 1000 };
+    const empty = { threadId, requestId: 2, turnId: 'next', started: 2000 };
+    const retry = { ...empty, requestId: 3, started: 3000 };
+    speed.noteRequest(first);
+    speed.noteFirstToken({ ...first, firstTokenMs: 450 });
+    speed.noteRequest(empty);
+    assert.strictEqual(latency(), 450);
+    speed.acceptRequest({ ...empty, ended: 2200, outputTokens: 0 });
+    assert.strictEqual(latency(), 450);
+    speed.noteRequest(retry);
+    speed.noteFirstToken({ ...empty, firstTokenMs: 100 });
+    speed.noteFirstToken({ ...retry, firstTokenMs: -1 });
+    assert.strictEqual(latency(), 450);
+    speed.noteFirstToken({ ...retry, firstTokenMs: 0 });
+    speed.noteFirstToken({ ...retry, firstTokenMs: 200 });
+    assert.strictEqual(latency(), 0, 'only the first valid sample replaces the previous value');
+  });
+
   await test('speed: separate context remaining, cache hits and rolling speed across usage events', () => {
     const m = new TurnMeter('test');
     const start = Date.now();
@@ -1996,7 +2020,7 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
       const hud = left.nodes['cp-hud'];
       assert.match(hud.innerHTML, /合计.*50\.1.*2 个生成中/);
-      assert.match(hud.innerHTML, /最近一次请求的首字耗时 1250 ms.*首字 1\.25 s.*首字 430 ms/s);
+      assert.match(hud.innerHTML, /最近测得的首字耗时 1250 ms.*首字 1\.25 s.*首字 430 ms/s);
       assert.strictEqual(hud.innerHTML.match(/class="cp-speed-row"/g).length, 2);
       assert.deepStrictEqual([...hud.innerHTML.matchAll(/class="cp-thread-provider" title="([^"]+)"/g)].map(m => m[1]),
         ['供应商 Local', '供应商 Remote &lt;DS&gt;']);
@@ -2007,6 +2031,18 @@ experimental_bearer_token = "sk-second"
       assert.match(hud.innerHTML, /Other &lt;script&gt;.*cp-low">↓ 17\.5.*均 22\.0.*Local.*全部对话/);
       assert.doesNotMatch(hud.innerHTML, /插件设置|最近完成/);
     }
+    for (const [used, color] of [
+      [0, 'accent'], [499, 'accent'], [500, 'ok'], [799, 'ok'],
+      [800, 'context-warn'], [899, 'context-warn'], [900, 'danger'], [1000, 'danger'],
+    ]) {
+      render(left, { activeThreads: [], speed: { contextWindow: 1000, contextLeft: 1000 - used } });
+      assert.ok(left.nodes['cp-hud'].innerHTML.includes(
+        'stroke="var(--cp-' + color + ')" stroke-dasharray="' + used / 10 + ' 100"'), 'context usage ' + used / 10 + '%');
+    }
+    render(left, { speed: { contextWindow: 258400, contextLeft: 258400 - 211404 } });
+    assert.match(left.nodes['cp-hud'].innerHTML, /已用上下文 81\.8%.*stroke="var\(--cp-context-warn\)" stroke-dasharray="81\.8 100"/);
+    assert.match(left.nodes['cp-hud'].innerHTML, /暂无上下文用量.*stroke-dasharray="10 10"/);
+    render(left);
     const click = (id, action = 'open-thread') => left.nodes['cp-hud'].click({ target: { closest: () =>
       Object.assign(left.element(), { 'data-cp-action': action, 'data-id': id }) } });
     click('invalid');
@@ -2044,12 +2080,17 @@ experimental_bearer_token = "sk-second"
     assert.match(panel.innerHTML, /<span class="cp-title">全部对话<\/span>/);
     panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'settings' }) } });
     assert.match(panel.innerHTML, /<span class="cp-title">插件设置<\/span>/);
-    assert.match(panel.innerHTML, /pref-recent" checked.*pref-recent-count.*value="2" selected/);
+    assert.match(panel.innerHTML, /pref-recent" checked.*role="radiogroup" aria-labelledby="cp-recent-label"/);
+    const recentOptions = () => [...panel.innerHTML.matchAll(/type="radio" name="cp-recent-count" data-cp-field="pref-recent-count" value="(\d)"( checked)?>/g)];
+    assert.deepStrictEqual(recentOptions().map(m => m[1]), ['1', '2', '3', '4', '5']);
+    assert.deepStrictEqual(recentOptions().filter(m => m[2]).map(m => m[1]), ['2']);
     panel.change({ target: { getAttribute: () => 'pref-recent-count', value: '3' } });
     panel.change({ target: { getAttribute: () => 'pref-recent', checked: false } });
     const actions = left.window.__codexPluginDrain().actions;
     assert.strictEqual(actions[0].prefs.recentCount, 3);
     assert.strictEqual(actions[1].prefs.recentVisible, false);
+    render(left, { prefs: { recentCount: 3, recentVisible: false } });
+    assert.deepStrictEqual(recentOptions().filter(m => m[2]).map(m => m[1]), ['3']);
     assert.match(panel.innerHTML, /data-cp-action="browse">全部对话/);
     assert.match(panel.innerHTML, /cp-thread-provider" title="供应商 Remote &lt;DS&gt;"/);
     assert.match(panel.innerHTML, /首字 1\.25 s.*首字 430 ms/s);

@@ -210,11 +210,13 @@ class RequestMeter {
     this.totalTokens = 0;
     this.totalMs = 0;
     this.lastEvent = 0;
+    this.firstTokenMs = null;
   }
 
   note(turnId, at, requestId) {
     this.requestId = requestId;
-    this.firstTokenMs = null;
+    // Keep the last measurement visible until this request produces content.
+    this.awaitingFirstToken = true;
     const nextTurn = typeof turnId === 'string' ? turnId : '';
     if (nextTurn && nextTurn !== this.turnId) {
       this.turnId = nextTurn;
@@ -295,8 +297,10 @@ class SpeedMeter {
 
   noteFirstToken({ threadId, requestId, firstTokenMs }) {
     const meter = this.requestMeters.get(threadId);
-    if (meter && requestId === meter.requestId && meter.firstTokenMs == null &&
-        Number.isFinite(firstTokenMs) && firstTokenMs >= 0) meter.firstTokenMs = firstTokenMs;
+    if (!meter?.awaitingFirstToken || requestId !== meter.requestId ||
+        !Number.isFinite(firstTokenMs) || firstTokenMs < 0) return;
+    meter.firstTokenMs = firstTokenMs;
+    meter.awaitingFirstToken = false;
   }
 
   acceptRequest(sample) {
