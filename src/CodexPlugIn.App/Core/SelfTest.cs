@@ -351,8 +351,11 @@ public static class SelfTest
         string exe = Path.Combine(Directory.CreateDirectory(Path.Combine(test.Root, "测试 App")).FullName, "ChatGPT.exe");
         File.Copy(test.Record.ExePath, exe);
         const string command = @"Software\Classes\codex\shell\open\command";
+        const string handlerCommand = @"Software\Classes\CodexPlugIn.CodexUrl\shell\open\command";
         const string appPath = @"Software\Microsoft\Windows\CurrentVersion\App Paths\Codex.exe";
         const string old = @"""%LOCALAPPDATA%\OldApp.exe"" ""%1""";
+        string legacy = $"\"{exe}\" --single-argument \"%1\"";
+        string expected = $"\"{exe}\" -- \"%1\"";
         string testKey = @"Software\CodexPlugIn-Test-" + Guid.NewGuid().ToString("N");
         using var root = Registry.CurrentUser.CreateSubKey(testKey);
         try
@@ -362,18 +365,26 @@ public static class SelfTest
             File.WriteAllText(desktopLink, "original");
             var backup = shell.Capture();
             shell.Apply(backup);
+            void CheckCommands()
+            {
+                using var open = root.OpenSubKey(command);
+                using var handler = root.OpenSubKey(handlerCommand);
+                if ((string?)open?.GetValue("") != expected || (string?)handler?.GetValue("") != expected)
+                    throw new Exception("Codex project links must be passed as one URI after the switch terminator");
+            }
+            CheckCommands();
             string json = System.Text.Json.JsonSerializer.Serialize(backup);
             var saved = System.Text.Json.JsonSerializer.Deserialize<LaunchSnapshot>(json)!;
+            // Both a direct scheme and a user-selected ProgID can still point at the old command.
+            using (var open = root.CreateSubKey(command)) open.SetValue("", legacy);
+            using (var handler = root.CreateSubKey(handlerCommand)) handler.SetValue("", legacy);
             File.Delete(startLink);
             shell.Apply(saved);
-            using (var open = root.OpenSubKey(command))
+            CheckCommands();
             using (var app = root.OpenSubKey(appPath))
-            using (var handler = root.OpenSubKey(@"Software\Classes\CodexPlugIn.CodexUrl\shell\open\command"))
             {
-                string expected = $"\"{exe}\" --single-argument \"%1\"";
-                if ((string?)open?.GetValue("") != expected || (string?)handler?.GetValue("") != expected ||
-                    (string?)app?.GetValue("") != exe || (string?)app?.GetValue("Path") != Path.GetDirectoryName(exe))
-                    throw new Exception("Shell discovery paths or URI arguments incorrect");
+                if ((string?)app?.GetValue("") != exe || (string?)app?.GetValue("Path") != Path.GetDirectoryName(exe))
+                    throw new Exception("Shell discovery paths incorrect");
             }
             if (!File.ReadAllBytes(startLink).SequenceEqual(File.ReadAllBytes(desktopLink)) ||
                 File.ReadAllBytes(startLink).AsSpan().IndexOf(Encoding.Unicode.GetBytes("CodexPlugIn.Codex")) < 0)
@@ -390,11 +401,20 @@ public static class SelfTest
                     throw new Exception("Restore did not preserve the original values and shortcuts");
             }
             shell.Apply(saved);
+            using (var handler = root.CreateSubKey(handlerCommand)) handler.SetValue("", legacy);
+            using (var open = root.CreateSubKey(command)) open.SetValue("", legacy + " --external");
+            try
+            {
+                shell.Apply(saved);
+                throw new Exception("Repair overwrote a custom protocol command");
+            }
+            catch (IOException) { }
             File.WriteAllText(startLink, "custom");
-            using (var open = root.CreateSubKey(command)) open.SetValue("", "custom");
             shell.Undo(saved, _ => { });
             using var custom = root.OpenSubKey(command);
-            if ((string?)custom?.GetValue("") != "custom" || File.ReadAllText(startLink) != "custom")
+            using var restoredHandler = root.OpenSubKey(handlerCommand);
+            if ((string?)custom?.GetValue("") != legacy + " --external" || restoredHandler != null ||
+                File.ReadAllText(startLink) != "custom")
                 throw new Exception("External changes lost on restore");
         }
         finally { Registry.CurrentUser.DeleteSubKeyTree(testKey, false); }

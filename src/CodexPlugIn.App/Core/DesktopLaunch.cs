@@ -38,7 +38,9 @@ internal sealed class DesktopLaunch
             ["desktop"] = Path.Combine(desktop, "Codex.lnk"),
             ["programs"] = Path.Combine(programs, "Codex.lnk"),
         };
-        string command = $"\"{exe}\" --single-argument \"%1\"";
+        // Stop switch parsing and pass one quoted URI. Codex drops the entire
+        // --single-argument launch if the forwarded URI isn't its sole final argument.
+        string command = $"\"{exe}\" -- \"%1\"";
         entries = [
             new("scheme", Scheme, "", "URL:Codex"),
             new("protocol", Scheme, "URL Protocol", ""),
@@ -200,6 +202,9 @@ internal sealed class DesktopLaunch
         return snapshot;
     }
 
+    private bool IsLegacyCommand(Entry entry, LaunchValue value) =>
+        entry.Id is "command" or "open" && value == new LaunchValue($"\"{exe}\" --single-argument \"%1\"");
+
     internal void Apply(LaunchSnapshot snapshot)
     {
         foreach (var (id, path) in links)
@@ -214,7 +219,7 @@ internal sealed class DesktopLaunch
         {
             var current = Read(e);
             if (current == new LaunchValue(e.Data)) continue;
-            if (current.Data != null && current != snapshot.Values[e.Id])
+            if (current.Data != null && current != snapshot.Values[e.Id] && !IsLegacyCommand(e, current))
                 throw new IOException("启动项已被外部修改，已保留：" + e.Key);
             Write(e, new(e.Data));
         }
@@ -228,7 +233,7 @@ internal sealed class DesktopLaunch
             var current = Read(e);
             var original = snapshot.Values[e.Id];
             if (current == original) continue;
-            if (current == new LaunchValue(e.Data)) Write(e, original);
+            if (current == new LaunchValue(e.Data) || IsLegacyCommand(e, current)) Write(e, original);
             else log("保留外部更改的启动项：" + e.Key);
         }
         foreach (var key in Keys.Reverse().Where(snapshot.CreatedKeys.Contains))
