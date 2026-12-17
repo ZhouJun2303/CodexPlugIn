@@ -418,6 +418,9 @@ public static class SelfTest
             batch.Contains("& bad") || !batch.Contains("pause") || !batch.Contains("exit /b %RC%") ||
             !batch.Contains("chcp 65001"))
             throw new Exception("batch script content mismatch");
+        int resultWrite = batch.IndexOf("CODEXPLUGIN_RESULT_FILE", StringComparison.Ordinal);
+        if (resultWrite < 0 || resultWrite > batch.IndexOf("pause", StringComparison.Ordinal))
+            throw new Exception("batch script must record CLI exit code before pause");
     }
 
     private static void TestConfigRecovery()

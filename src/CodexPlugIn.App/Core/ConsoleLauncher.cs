@@ -35,6 +35,8 @@ public static class ConsoleLauncher
         Directory.CreateDirectory(ModifierLog.LogDir);
         string batchPath = Path.Combine(ModifierLog.LogDir,
             $"console-{Environment.ProcessId}-{Guid.NewGuid():N}.cmd");
+        string resultPath = Path.Combine(ModifierLog.LogDir,
+            $"console-result-{Environment.ProcessId}-{Guid.NewGuid():N}.txt");
         File.WriteAllText(batchPath, BuildBatchScript(safeTitle), Encoding.ASCII);
         try
         {
@@ -49,6 +51,7 @@ public static class ConsoleLauncher
             };
             psi.Environment["CODEXPLUGIN_EXE"] = exe;
             psi.Environment["CODEXPLUGIN_ARGS"] = argLine;
+            psi.Environment["CODEXPLUGIN_RESULT_FILE"] = resultPath;
 
             using var proc = new Process { StartInfo = psi };
             if (!proc.Start())
@@ -56,7 +59,7 @@ public static class ConsoleLauncher
             try
             {
                 await proc.WaitForExitAsync().ConfigureAwait(false);
-                return proc.ExitCode;
+                return ReadResultFile(resultPath) ?? proc.ExitCode;
             }
             catch (OperationCanceledException)
             {
@@ -67,6 +70,20 @@ public static class ConsoleLauncher
         finally
         {
             try { File.Delete(batchPath); } catch { /* best effort */ }
+            try { File.Delete(resultPath); } catch { /* best effort */ }
+        }
+    }
+
+    private static int? ReadResultFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            return int.TryParse(File.ReadAllText(path).Trim(), out int code) ? code : null;
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -111,6 +128,7 @@ public static class ConsoleLauncher
             "echo.",
             "\"%CODEXPLUGIN_EXE%\" %CODEXPLUGIN_ARGS%",
             "set \"RC=%ERRORLEVEL%\"",
+            "if defined CODEXPLUGIN_RESULT_FILE >\"%CODEXPLUGIN_RESULT_FILE%\" echo %RC%",
             "echo.",
             "if \"%RC%\"==\"0\" echo [CodexPlugIn] Operation completed (exit code 0).",
             "if not \"%RC%\"==\"0\" echo [CodexPlugIn] Operation failed (exit code %RC%). See the messages above.",
