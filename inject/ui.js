@@ -8,10 +8,12 @@
   var outbox = [];
   var ui = {
     panelOpen: false,
+    browse: null,
+    folded: false,
     quickOpen: false,
     ccOpen: false,
     editing: null, // provider id | 'new' | null
-    draft: { name: '', baseUrl: '', apiKey: '' },
+    draft: { name: '', baseUrl: '', apiKey: '', model: '', reasoningEffort: '' },
     importChecked: Object.create(null),
     lastNoticeAt: 0,
     lastSig: '',
@@ -74,8 +76,7 @@
   var panel = el('aside', { id: 'cp-panel', hidden: true });
   var quick = el('div', { id: 'cp-quick', hidden: true, role: 'menu', 'aria-label': '选择供应商' });
   var modal = el('div', { id: 'cp-modal', hidden: true });
-  var hud = el('div', { id: 'cp-hud', hidden: true, role: 'button', tabindex: '0', 'aria-haspopup': 'menu',
-    'aria-expanded': 'false', title: 'Codex 插件：点击选择供应商，拖动可移动' });
+  var hud = el('div', { id: 'cp-hud', hidden: true, role: 'group', 'aria-label': '对话输出速度' });
   var toast = el('div', { id: 'cp-toast' });
   layer.appendChild(panel);
   layer.appendChild(quick);
@@ -205,33 +206,34 @@
     } catch (_) { /* never break the host UI */ }
   }
 
+  function totalSpeed(st) {
+    var tasks = st.activeThreads || [];
+    var total = 0, sampled = 0;
+    for (var task of tasks) {
+      if (task.sampled === false || !Number.isFinite(task.rate) || task.rate < 0) continue;
+      total += task.rate;
+      sampled++;
+    }
+    var title = tasks.length ? tasks.length + ' 个任务的合计输出速度' : '当前没有运行中的任务';
+    if (sampled < tasks.length) title += '，其中 ' + (tasks.length - sampled) + ' 个等待首批数据';
+    return { value: sampled ? fmtRate(total) : tasks.length ? '…' : '—', count: tasks.length, title: title };
+  }
+
   function updateEntryBadge() {
     if (!entryBadge) return;
     var st = state;
     var text = '';
     var title = '';
     if (st && (!st.prefs || st.prefs.entrySpeedVisible !== false)) {
-      var tasks = st.activeThreads || [];
-      var total = 0, sampled = 0;
-      for (var i = 0; i < tasks.length; i++) {
-        var task = tasks[i];
-        if (task.sampled === false || !Number.isFinite(task.rate) || task.rate < 0) continue;
-        total += task.rate;
-        sampled++;
-      }
-      text = (sampled ? fmtRate(total) : tasks.length ? '…' : '—') + ' tok/s';
-      title = tasks.length ? tasks.length + ' 个任务的合计输出速度' : '当前没有运行中的任务';
-      if (sampled < tasks.length) title += '，其中 ' + (tasks.length - sampled) + ' 个等待首批数据';
+      var total = totalSpeed(st);
+      text = total.value + ' tok/s';
+      title = total.title;
     }
     if (entryBadge.title !== title) entryBadge.title = title;
     if (entryBadge.textContent !== text) entryBadge.textContent = text;
   }
 
   // ---------- current thread detection ----------
-  function currentRate(sp) {
-    if (!sp || !sp.running) return '—';
-    return sp.sampled ? fmtRate(sp.rate) : '…';
-  }
   function threadKey(value) {
     var key = String(value || '').trim().toLowerCase().replace(/^(?:codex:thread:)?local:(?:local:)?/, '');
     if (UUID_RE.test(key)) return key;
@@ -406,6 +408,8 @@
     var keyLine = p.kind === 'forward'
       ? '使用 Codex 当前登录凭据原样透传'
       : ('Key: ' + esc(p.maskedKey || '（未设置）'));
+    var overrideLine = (p.model ? '<span>模型: ' + esc(p.model) + '</span>' : '') +
+      (p.reasoningEffort ? '<span>思考强度: ' + esc(p.reasoningEffort) + '</span>' : '');
     var actions = [];
     if (st.threadId) {
       if (st.pendingProviderId && isEffective) {
@@ -431,7 +435,7 @@
       '<div class="cp-provider-info"><div class="cp-name" title="' + esc(p.name) + '">' + esc(p.name) + '</div>' +
       '<div class="cp-sub" title="' + esc(p.baseUrl || p.host) + '">' + esc(p.host || p.baseUrl) + '</div></div>' +
       (status ? tag(status, isEffective ? 'accent' : '') : '') + '</div>' +
-      '<div class="cp-provider-meta"><span>' + esc(source) + '</span><span>' + keyLine + '</span></div>' +
+      '<div class="cp-provider-meta"><span>' + esc(source) + '</span>' + overrideLine + '<span>' + keyLine + '</span></div>' +
       (actions.length ? '<div class="cp-actions">' + actions.join('') + '</div>' : '') +
       '</div>';
   }
@@ -440,12 +444,30 @@
     if (!ui.editing) return '';
     var isNew = ui.editing === 'new';
     var d = ui.draft;
+    var efforts = [
+      ['', '跟随 Codex 当前设置'],
+      ['minimal', 'minimal（最低）'],
+      ['low', 'low（低）'],
+      ['medium', 'medium（中）'],
+      ['high', 'high（高）'],
+      ['xhigh', 'xhigh（超高）'],
+      ['max', 'max（最大）'],
+    ];
+    var currentEffort = d.reasoningEffort || '';
+    if (currentEffort && !efforts.some(function (item) { return item[0] === currentEffort; })) {
+      efforts.push([currentEffort, currentEffort]);
+    }
+    var effortOptions = efforts.map(function (item) {
+      return '<option value="' + esc(item[0]) + '"' + (item[0] === currentEffort ? ' selected' : '') + '>' + esc(item[1]) + '</option>';
+    }).join('');
     return '<div class="cp-card cp-active" data-cp-editor="1">' +
       '<div class="cp-name" style="margin-bottom:8px;">' + (isNew ? '添加供应商' : '编辑供应商') + '</div>' +
       '<div class="cp-input-row"><label>名称</label><input type="text" data-cp-field="name" placeholder="例如：公司中转" value="' + esc(d.name) + '"></div>' +
       '<div class="cp-input-row"><label>Base URL</label><input type="text" data-cp-field="baseUrl" placeholder="https://example.com 或 https://example.com/v1" value="' + esc(d.baseUrl) + '"></div>' +
       '<div class="cp-input-row"><label>API Key</label><input type="password" data-cp-field="apiKey" placeholder="' + (isNew ? 'sk-…' : '留空则保持不变') + '" value="' + esc(d.apiKey) + '"></div>' +
-      '<div class="cp-hint">Codex 会在 Base URL 后追加 /responses 并发送 Responses 协议请求。</div>' +
+      '<div class="cp-input-row"><label>模型</label><input type="text" data-cp-field="model" placeholder="留空跟随 Codex 当前模型" value="' + esc(d.model || '') + '"></div>' +
+      '<div class="cp-input-row"><label>思考强度</label><select data-cp-field="reasoningEffort">' + effortOptions + '</select></div>' +
+      '<div class="cp-hint">Codex 会在 Base URL 后追加 /responses 并发送 Responses 协议请求。填写模型或思考强度后，切换到该供应商时会覆盖请求里的 model 和 reasoning.effort；留空则沿用 Codex 当前设置。</div>' +
       '<div class="cp-actions">' +
       '<button class="cp-btn primary" data-cp-action="save-provider">保存</button>' +
       '<button class="cp-btn" data-cp-action="cancel-edit">取消</button>' +
@@ -491,7 +513,8 @@
       else if (it.changed) tags.push(tag('有更新', 'accent'));
       else if (it.alreadyImported && !it.matchesOriginal) tags.push(tag('已导入', 'ok'));
       var sub = it.importable
-        ? esc(it.baseUrl || '') + (it.model ? ' · ' + esc(it.model) : '')
+        ? esc(it.baseUrl || '') + (it.model ? ' · ' + esc(it.model) : '') +
+          (it.reasoningEffort ? ' · 思考强度 ' + esc(it.reasoningEffort) : '')
         : esc(it.reason || '');
       html += '<label class="cp-check-item' + (it.selectable ? '' : ' disabled') + '">' +
         '<input type="checkbox" data-cp-field="cc-item" data-id="' + esc(it.id) + '"' + (checked ? ' checked' : '') + (it.selectable ? '' : ' disabled') + '>' +
@@ -504,42 +527,120 @@
     return html;
   }
 
-  function activeThreadsHtml(st) {
-    var list = st.activeThreads || [];
-    if (!list.length) return '';
-    var rows = '';
-    for (var i = 0; i < list.length; i++) {
-      var t = list[i];
-      var isCur = t.id === st.threadId;
-      rows += '<div class="cp-between" style="padding:3px 0;">' +
-        '<span class="cp-sub">' + (isCur ? '<span class="cp-dot on"></span>' : '') + esc(shortId(t.id)) + (isCur ? '（当前）' : '') + '</span>' +
-        '<span class="cp-sub" style="font-variant-numeric:tabular-nums;">' + (t.sampled ? fmtRate(t.rate) + ' tok/s' : '…') + '</span></div>';
-    }
-    return '<div class="cp-card"><div class="cp-section-title" style="margin-bottom:4px;">正在生成的对话（' + list.length + '）</div>' + rows + '</div>';
+  // Each conversation is measured against its own cumulative average.
+  var bands = {
+    high: { symbol: '↑', label: '高于均速' },
+    near: { symbol: '≈', label: '接近均速' },
+    low: { symbol: '↓', label: '低于均速' },
+    unknown: { symbol: '', label: '' },
+  };
+  function speedBand(rate, avg) {
+    if (!(avg > 0) || !Number.isFinite(rate)) return 'unknown';
+    var ratio = rate / avg;
+    return ratio > 1.1 ? 'high' : ratio < 0.9 ? 'low' : 'near';
   }
 
-  function conversationHtml(st) {
-    var h = '';
-    var sp = st.speed;
-    var effId = effectiveProviderId(st);
-    var effName = providerNameOf(st, effId);
-    var threadText = ui.threadTitle ? ui.threadTitle + '（' + shortId(st.threadId) + '）' : '对话 ' + shortId(st.threadId);
-    // Current conversation
-    h += '<div class="cp-section"><div class="cp-section-title">当前对话</div>';
-    h += '<div class="cp-card">';
-    h += '<div class="cp-between"><span class="cp-sub" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--cp-text);font-weight:500;">' + esc(threadText) + '</span>' +
-      (sp && sp.running ? '<span class="cp-tag accent"><span class="cp-dot on"></span>生成中</span>' : '<span class="cp-tag">空闲</span>') + '</div>';
-    h += '<div class="cp-speed-hero" style="margin-top:8px;"><span class="value">' + (sp && sp.running && sp.sampled ? fmtRate(sp.rate) : (sp && sp.running ? '…' : '—')) + '</span><span class="unit">tok/s 当前</span>' +
-      '<span class="state">输出 ' + fmtInt(sp ? sp.output : 0) + '</span></div>';
-    h += '<div class="cp-between" style="margin-top:6px;"><span class="cp-sub cp-muted">总平均速度（本次会话）</span><span class="cp-sub" style="font-weight:600;font-variant-numeric:tabular-nums;">' + (sp && sp.avg > 0 ? fmtRate(sp.avg) + ' tok/s' : '—') + '</span></div>';
-    h += '<div class="cp-hint">当前 = 60 秒滚动速度；总平均 = 本次会话累计输出 / 累计耗时（含工具等待）。</div>';
-    h += '<div class="cp-sub" style="margin-top:8px;">当前供应商：<b>' + esc(effName || '—') + '</b>' + (st.bindingProviderId ? ' <span class="cp-muted">（已绑定）</span>' : '') + '</div>';
-    h += '<div class="cp-sub cp-muted" style="margin-top:2px;">新对话默认：' + esc(providerNameOf(st, st.defaultProviderId || '__original__') || '—') + '</div>';
-    return h + '</div></div>';
+  function sparkline(sp, key) {
+    var values = sp.trend || [];
+    var avg = sp.avg > 0 ? sp.avg : 0;
+    var peak = Math.max(avg * 1.25, ...values, 0.01);
+    function y(rate) { return +(29 - 26 * rate / peak).toFixed(2); }
+    var chart = '';
+    var stroke = 'var(--cp-text-3)';
+    if (avg) {
+      // A vertical gradient with sharp stops splits even a single steep
+      // segment exactly where it crosses the two comparison thresholds.
+      var high = y(1.1 * avg), low = y(0.9 * avg);
+      chart = '<defs><linearGradient id="' + key + '" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="32">' +
+        '<stop offset="' + high / 32 + '" stop-color="var(--cp-ok)"/><stop offset="' + high / 32 + '" stop-color="var(--cp-accent)"/>' +
+        '<stop offset="' + low / 32 + '" stop-color="var(--cp-accent)"/><stop offset="' + low / 32 + '" stop-color="var(--cp-danger)"/>' +
+        '</linearGradient></defs><path class="cp-mean" d="M0 ' + y(avg) + 'H100"/>';
+      stroke = 'url(#' + key + ')';
+    }
+    if (values.length) {
+      var points = values.map(function (v, i) {
+        return (values.length === 1 ? 96 : +(3 + 93 * i / (values.length - 1)).toFixed(1)) + ',' + y(v);
+      });
+      var last = values[values.length - 1];
+      chart += '<polyline stroke="' + stroke + '" points="' + points.join(' ') + '"/>' +
+        '<circle class="cp-' + speedBand(last, avg) + '" cx="96" cy="' + y(last) + '" r="2.7" fill="currentColor"/>';
+    }
+    return '<svg class="cp-trend" aria-hidden="true" viewBox="0 0 100 32" preserveAspectRatio="none">' + chart + '</svg>';
+  }
+
+  function contextRing(sp) {
+    var known = sp.contextWindow > 0 && Number.isFinite(sp.contextLeft);
+    var pct = known ? +(100 * sp.contextLeft / sp.contextWindow).toFixed(1) : 0;
+    var label = known ? '上下文剩余 ' + pct + '%（' + fmtInt(sp.contextLeft) + ' / ' +
+      fmtInt(sp.contextWindow) + ' tokens）' : '暂无上下文用量';
+    var circle = '<circle cx="9" cy="9" r="7" pathLength="100" ';
+    return '<span class="cp-context" title="' + label + '" aria-label="' + label + '" role="img">' +
+      '<svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke-width="2.6" aria-hidden="true">' +
+      circle + 'stroke="var(--cp-border-strong)"' + (known ? '' : ' stroke-dasharray="10 10"') + '/>' +
+      (known ? circle + 'transform="rotate(-90 9 9)" stroke="currentColor" stroke-dasharray="' + pct + ' 100"/>' : '') +
+      '</svg></span>';
+  }
+
+  function speedRow(st, sp, scope) {
+    var current = sp.id === st.threadId;
+    var title = (current && (ui.threadTitle || st.threadTitle)) || sp.title || '对话 ' + shortId(sp.id) + '…' + sp.id.slice(-4);
+    var live = sp.running && sp.sampled !== false && Number.isFinite(sp.rate);
+    var rate = live ? fmtRate(sp.rate) : sp.running || sp.loading ? '…' : '—';
+    var avg = sp.avg > 0 ? fmtRate(sp.avg) : '—';
+    var band = live ? speedBand(sp.rate, sp.avg) : 'unknown';
+    var status = sp.loading ? '读取中…' : sp.running ? (live ? '生成中' : '等待采样') : sp.archived ? '已归档' : '空闲';
+    var output = sp.output != null ? '输出 ' + fmtInt(sp.output) : '';
+    var meta = sp.loading || (sp.running && !live) ? status : output;
+    var cache = Number.isFinite(sp.cacheHit) ? +(sp.cacheHit * 100).toFixed(1) + '%' : '—';
+    var cacheLabel = (sp.cacheLast ? '最近一次请求' : '本对话累计') + '缓存命中率 ' + cache;
+    var tip = title + ' · ' + sp.id + '\n' + status + ' · ' + rate + ' tok/s ' + bands[band].label +
+      ' · 总平均 ' + avg + ' tok/s\n虚线为本对话均速，点击定位到对话';
+    return '<button class="cp-speed-row" data-cp-action="open-thread" data-id="' + esc(sp.id) +
+      '" title="' + esc(tip) + '"' + (current ? ' aria-current="true"' : '') + '>' +
+      '<span class="cp-thread-info"><span class="cp-thread-title">' + (current ? tag('当前', 'accent') : '') +
+      '<span class="cp-name">' + esc(title) + '</span></span><span class="cp-thread-sub">' +
+      contextRing(sp) + '<span title="' + cacheLabel + '">缓存 ' + cache + '</span>' +
+      (meta ? '<span class="cp-output">· ' + esc(meta) + '</span>' : '') + '</span></span>' +
+      sparkline(sp, 'cp-line-' + scope + '-' + esc(sp.id)) +
+      '<span class="cp-rates">' + (!sp.running && !sp.loading ? '<span class="cp-idle">' + status :
+      '<span class="hud-speed cp-' + band + '">' + bands[band].symbol + ' ' + rate) +
+      '</span><span class="hud-avg">均 ' + avg + '</span></span></button>';
+  }
+
+  function liveRows(st, scope) {
+    var rows = '';
+    if (st.threadId) rows += speedRow(st, Object.assign({ id: st.threadId }, st.speed), scope);
+    for (var t of st.activeThreads || []) {
+      if (t.id !== st.threadId) rows += speedRow(st, Object.assign({ running: true }, t), scope);
+    }
+    return rows ? '<div class="cp-live-list">' + rows + '</div>' : '';
+  }
+
+  function totalHtml(st) {
+    var total = totalSpeed(st);
+    return '<div class="cp-total" title="' + esc(total.title) + '"><span>合计</span><strong>' + total.value +
+      '</strong><span>tok/s</span><span class="cp-count">' + total.count + ' 个生成中</span></div>';
+  }
+
+  function legendHtml() {
+    return '<div class="cp-legend"><span>虚线 · 对话均速</span><span class="cp-high">↑ 高于</span>' +
+      '<span class="cp-near">≈ ±10% 内</span><span class="cp-low">↓ 低于</span></div>';
+  }
+
+  function browseButton() {
+    return '<button class="cp-link" data-cp-action="browse">全部对话' + icon('arrow', 14) + '</button>';
   }
 
   function statsHtml(st) {
-    return (st.threadId ? conversationHtml(st) : '') + activeThreadsHtml(st);
+    var h = '<div class="cp-section"><div class="cp-between">' + totalHtml(st) + browseButton() + '</div>' +
+      liveRows(st, 'panel') + legendHtml() +
+      '<div class="cp-hint">当前速度取最近 60 秒的输出。总平均速度按本对话累计输出和任务耗时计算，含工具等待。</div>';
+    if (st.threadId) {
+      h += '<div class="cp-sub" style="margin-top:8px;">当前供应商：<b>' + esc(providerNameOf(st, effectiveProviderId(st)) || '—') +
+        '</b>' + (st.bindingProviderId ? ' <span class="cp-muted">（已绑定）</span>' : '') + '</div>' +
+        '<div class="cp-sub cp-muted">新对话默认：' + esc(providerNameOf(st, st.defaultProviderId || '__original__') || '—') + '</div>';
+    }
+    return h + '</div>';
   }
 
   function panelHtml(st, stats) {
@@ -588,9 +689,49 @@
     return h + '<div class="cp-footer">' + lines.map(function (x) { return '<div>' + x + '</div>'; }).join('') + '</div>';
   }
 
+  // Keep the list's scroll position and keyboard focus during speed updates.
+  function updateSpeeds(target, html) {
+    if (!target || target.__html === html) return;
+    var list = target.querySelector('.cp-live-list');
+    var focused = shadow.activeElement;
+    var selector = '';
+    if (focused && target.contains(focused) && focused.hasAttribute('data-cp-action')) {
+      selector = '[data-cp-action="' + focused.getAttribute('data-cp-action') + '"]';
+      if (focused.hasAttribute('data-id')) selector += '[data-id="' + focused.getAttribute('data-id') + '"]';
+    }
+    var top = list && list.scrollTop;
+    target.innerHTML = html;
+    target.__html = html;
+    if (top && (list = target.querySelector('.cp-live-list'))) list.scrollTop = top;
+    if (selector) target.querySelector(selector)?.focus({ preventScroll: true });
+  }
+
+  function renderBrowse(force) {
+    if (force) {
+      panel.innerHTML = '<div class="cp-header"><span class="cp-title">全部对话</span><div class="cp-row">' +
+        '<button class="cp-link" data-cp-action="settings">插件设置</button>' +
+        '<button class="cp-close" data-cp-action="close-panel" aria-label="关闭面板">' + icon('close', 18) + '</button></div></div>' +
+        '<div class="cp-body"><input type="text" maxlength="160" data-cp-field="search" placeholder="搜索对话标题或 ID" aria-label="搜索对话标题或 ID">' +
+        '<div id="cp-results"></div></div>';
+      panel.querySelector('[data-cp-field="search"]')?.focus();
+    }
+    var page = state.threadPage;
+    var content = '<div class="cp-hint">正在读取对话…</div>';
+    if (page && page.query === ui.browse.query && page.page === Math.min(ui.browse.page, page.pages - 1)) {
+      content = page.items.map(function (t) { return speedRow(state, t, 'browse'); }).join('') ||
+        '<div class="cp-empty-note">没有找到对话</div>';
+      content += '<div class="cp-between cp-pager"><span class="cp-sub">共 ' + page.total + ' 个对话</span>' +
+        '<div class="cp-row"><button data-cp-action="prev" class="cp-btn"' + (page.page ? '' : ' disabled') + '>上一页</button>' +
+        '<span class="cp-sub">' + (page.page + 1) + ' / ' + page.pages + '</span>' +
+        '<button data-cp-action="next" class="cp-btn"' + (page.page + 1 >= page.pages ? ' disabled' : '') + '>下一页</button></div></div>';
+    }
+    updateSpeeds(panel.querySelector('#cp-results'), totalHtml(state) + legendHtml() + content);
+  }
+
   function renderPanel(force) {
     if (!panel || panel.hidden) return;
     if (!state) return;
+    if (ui.browse) { renderBrowse(force); return; }
     var sig = JSON.stringify({
       threadId: state.threadId,
       pending: state.pending,
@@ -612,7 +753,7 @@
     if (!force && sig === ui.lastSig) {
       if (stats !== ui.lastStats) {
         var targetStats = panel.querySelector('#cp-stats');
-        if (targetStats) targetStats.innerHTML = stats;
+        updateSpeeds(targetStats, stats);
         ui.lastStats = stats;
       }
       return;
@@ -658,6 +799,7 @@
       ui.lastSig = '';
       renderPanel(true);
     } else {
+      ui.browse = null;
       ui.ccOpen = false;
     }
   }
@@ -674,7 +816,7 @@
     var sp = st.speed;
     var running = !!(sp && sp.running);
     var effId = effectiveProviderId(st);
-    var threadText = ui.threadTitle || '对话 ' + shortId(st.threadId);
+    var threadText = ui.threadTitle || st.threadTitle || '对话 ' + shortId(st.threadId);
     var providers = st.providers || [];
     var rows = '';
     for (var i = 0; i < providers.length; i++) {
@@ -683,10 +825,13 @@
       var host = p.host || p.baseUrl || '';
       var source = p.mergedCcSwitch ? '原配置 + CC Switch' : sourceLabel(p.source);
       var tip = current && st.pendingProviderId ? '取消待切换' : p.name + ' · ' + source + ' · ' + (p.baseUrl || host);
+      var quickOverride = p.model || p.reasoningEffort
+        ? ' · ' + [p.model, p.reasoningEffort].filter(Boolean).join(' / ')
+        : '';
       rows += '<button class="cp-quick-item' + (current ? ' current' : '') + '" role="menuitemradio" aria-checked="' + current +
         '" data-cp-quick-provider="' + esc(p.id) + '" title="' + esc(tip) + '">' +
         providerIcon(p) + '<span class="cp-quick-info"><span class="cp-quick-name">' + esc(p.name) + (st.pendingProviderId === p.id ? ' · 待切换' : '') + '</span>' +
-        '<span class="cp-quick-host">' + esc(host) + (p.mergedCcSwitch ? ' · 原配置' : '') + '</span></span>' +
+        '<span class="cp-quick-host">' + esc(host + quickOverride) + (p.mergedCcSwitch ? ' · 原配置' : '') + '</span></span>' +
         '<span class="cp-quick-radio">' + (current ? icon('check', 13) : '') + '</span></button>';
     }
     if (!rows) rows = '<div class="cp-quick-empty">暂无可用供应商，请打开详细面板添加。</div>';
@@ -730,7 +875,7 @@
     }
     ui.quickOpen = open === undefined ? !ui.quickOpen : !!open;
     quick.hidden = !ui.quickOpen;
-    hud.setAttribute('aria-expanded', String(ui.quickOpen));
+    hud.querySelector('.hud-provider')?.setAttribute('aria-expanded', String(ui.quickOpen));
     if (ui.quickOpen) {
       if (ui.panelOpen) togglePanel(false);
       quick.__html = '';
@@ -778,6 +923,24 @@
   }, true);
 
   // ---------- panel events ----------
+  function openThread(id) {
+    if (!UUID_RE.test(id) || saving || pendingConfirm) return;
+    toggleQuick(false);
+    togglePanel(false);
+    if (id === state.threadId && sameSelection(detectThread())) return;
+    // The desktop route also opens threads outside the virtualized sidebar.
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: window.location.origin, source: window,
+      data: { type: 'navigate-to-route', path: '/local/' + id + '?hostId=local',
+        threadSelection: { kind: 'local', hostId: 'local', conversationId: id } },
+    }));
+  }
+
+  function showAllThreads() {
+    ui.browse = { query: '', page: 0 };
+    togglePanel(true);
+  }
+
   function showToast(msg) {
     if (!msg) return;
     toast.textContent = msg;
@@ -793,6 +956,14 @@
     var id = target.getAttribute('data-id') || '';
     var st = state || {};
     if (action === 'close-panel') { togglePanel(false); return; }
+    if (action === 'browse') { showAllThreads(); return; }
+    if (action === 'settings') { ui.browse = null; renderPanel(true); return; }
+    if (action === 'open-thread') { openThread(id); return; }
+    if ((action === 'prev' || action === 'next') && ui.browse && st.threadPage) {
+      ui.browse.page = st.threadPage.page + (action === 'next' ? 1 : -1);
+      renderBrowse(false);
+      return;
+    }
     if (action === 'bind-thread') {
       if (!st.threadId) { showToast('请先打开一个对话'); return; }
       var isReset = !id;
@@ -805,7 +976,7 @@
     }
     if (action === 'new-provider') {
       ui.editing = 'new';
-      ui.draft = { name: '', baseUrl: '', apiKey: '' };
+      ui.draft = { name: '', baseUrl: '', apiKey: '', model: '', reasoningEffort: '' };
       renderPanel(true);
       return;
     }
@@ -819,25 +990,33 @@
       for (var i = 0; i < (st.providers || []).length; i++) if (st.providers[i].id === id) p = st.providers[i];
       if (!p) return;
       ui.editing = id;
-      ui.draft = { name: p.name || '', baseUrl: p.baseUrl || '', apiKey: '' };
+      ui.draft = { name: p.name || '', baseUrl: p.baseUrl || '', apiKey: '',
+        model: p.model || '', reasoningEffort: p.reasoningEffort || '' };
       renderPanel(true);
       return;
     }
-    if (action === 'cancel-edit') { ui.editing = null; ui.draft = { name: '', baseUrl: '', apiKey: '' }; renderPanel(true); return; }
+    if (action === 'cancel-edit') {
+      ui.editing = null;
+      ui.draft = { name: '', baseUrl: '', apiKey: '', model: '', reasoningEffort: '' };
+      renderPanel(true);
+      return;
+    }
     if (action === 'save-provider') {
       var d = ui.draft;
       if (!d.name.trim()) { showToast('请填写供应商名称'); return; }
       if (!d.baseUrl.trim()) { showToast('请填写 Base URL'); return; }
       if (ui.editing === 'new') {
         if (!d.apiKey.trim()) { showToast('请填写 API Key'); return; }
-        send({ type: 'addProvider', name: d.name.trim(), baseUrl: d.baseUrl.trim(), apiKey: d.apiKey.trim() });
+        send({ type: 'addProvider', name: d.name.trim(), baseUrl: d.baseUrl.trim(), apiKey: d.apiKey.trim(),
+          model: (d.model || '').trim(), reasoningEffort: d.reasoningEffort || '' });
       } else {
-        var patch = { name: d.name.trim(), baseUrl: d.baseUrl.trim() };
+        var patch = { name: d.name.trim(), baseUrl: d.baseUrl.trim(),
+          model: (d.model || '').trim(), reasoningEffort: d.reasoningEffort || '' };
         if (d.apiKey.trim()) patch.apiKey = d.apiKey.trim();
         send({ type: 'updateProvider', id: ui.editing, patch: patch });
       }
       ui.editing = null;
-      ui.draft = { name: '', baseUrl: '', apiKey: '' };
+      ui.draft = { name: '', baseUrl: '', apiKey: '', model: '', reasoningEffort: '' };
       renderPanel(true);
       return;
     }
@@ -866,7 +1045,11 @@
 
   panel.addEventListener('input', function (ev) {
     var field = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-cp-field');
-    if (field === 'name' || field === 'baseUrl' || field === 'apiKey') {
+    if (field === 'search') {
+      ui.browse = { query: ev.target.value, page: 0 };
+      renderBrowse(false);
+    }
+    if (field === 'name' || field === 'baseUrl' || field === 'apiKey' || field === 'model' || field === 'reasoningEffort') {
       ui.draft[field] = ev.target.value;
     }
   });
@@ -875,6 +1058,7 @@
     var t = ev.target;
     if (!t || !t.getAttribute) return;
     var field = t.getAttribute('data-cp-field');
+    if (field === 'model' || field === 'reasoningEffort') { ui.draft[field] = t.value; return; }
     if (field === 'cc-item') {
       var id = t.getAttribute('data-id');
       if (t.checked) ui.importChecked[id] = true; else delete ui.importChecked[id];
@@ -931,6 +1115,9 @@
       '<div class="cp-mini-card">' +
       '<div class="cp-name">' + esc(p.name) + '</div>' +
       '<div class="cp-sub">' + esc(p.host || p.baseUrl) + '</div>' +
+      ((p.model || p.reasoningEffort)
+        ? '<div class="cp-sub cp-muted">' + esc([p.model ? '模型: ' + p.model : '', p.reasoningEffort ? '思考强度: ' + p.reasoningEffort : ''].filter(Boolean).join(' · ')) + '</div>'
+        : '') +
       '<div class="cp-sub cp-muted">' + esc(keyLine) + '</div>' +
       '</div>' +
       '<div class="cp-modal-warn">' + esc(warnText) + '</div>' +
@@ -978,8 +1165,8 @@
 
   function applyHudPosition() {
     if (hudPos && typeof hudPos.left === 'number' && typeof hudPos.top === 'number') {
-      var maxLeft = Math.max(8, window.innerWidth - 180);
-      var maxTop = Math.max(8, window.innerHeight - 64);
+      var maxLeft = Math.max(8, window.innerWidth - hud.offsetWidth - 8);
+      var maxTop = Math.max(8, window.innerHeight - hud.offsetHeight - 8);
       var left = Math.min(Math.max(8, hudPos.left), maxLeft);
       var top = Math.min(Math.max(8, hudPos.top), maxTop);
       hud.style.left = left + 'px';
@@ -989,8 +1176,8 @@
     } else {
       hud.style.left = 'auto';
       hud.style.top = 'auto';
-      hud.style.right = '20px';
-      hud.style.bottom = '108px';
+      hud.style.right = 'min(20px, 4vw)';
+      hud.style.bottom = 'clamp(8px, 14vh, 108px)';
     }
   }
 
@@ -1001,18 +1188,26 @@
   }
 
   var drag = null;
-  hud.addEventListener('keydown', function (ev) {
-    if (ev.key !== 'Enter' && ev.key !== ' ') return;
-    ev.preventDefault();
-    ev.stopPropagation();
+  hud.addEventListener('click', function (ev) {
+    var button = ev.target.closest('[data-cp-action]');
+    if (!button) return;
+    var action = button.getAttribute('data-cp-action');
+    if (action === 'open-thread') { openThread(button.getAttribute('data-id')); return; }
+    if (action === 'browse') { showAllThreads(); return; }
+    if (action === 'fold') {
+      toggleQuick(false);
+      ui.folded = !ui.folded;
+      renderHud();
+      return;
+    }
     toggleQuick();
-    if (ui.quickOpen) {
+    if (ui.quickOpen && !ev.detail) {
       var selected = quick.querySelector('.current:enabled') || quick.querySelector('button:enabled');
       if (selected) selected.focus();
     }
   });
   hud.addEventListener('pointerdown', function (ev) {
-    if (ev.button !== 0) return;
+    if (ev.button !== 0 || ev.target?.closest('button')) return;
     var rect = hud.getBoundingClientRect();
     drag = { startX: ev.clientX, startY: ev.clientY, left: rect.left, top: rect.top, moved: false };
     try { hud.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
@@ -1040,55 +1235,41 @@
     if (moved) {
       try { localStorage.setItem('codexPlugin.hudPos', JSON.stringify(hudPos)); } catch (_) { /* ignore */ }
       if (ui.quickOpen) positionQuick();
-    } else {
+    } else if (ev.type !== 'pointercancel') {
       toggleQuick();
     }
   }
   hud.addEventListener('pointerup', endDrag);
   hud.addEventListener('pointercancel', endDrag);
   window.addEventListener('resize', function () {
-    if (hudPos) applyHudPosition();
+    applyHudPosition();
     if (ui.quickOpen) positionQuick();
   });
 
   function renderHud() {
     var st = state;
     if (!st) return;
+    var name = providerNameOf(st, effectiveProviderId(st)) || '—';
+    if (st.pendingProviderId) name += ' · 待切换 ' + providerNameOf(st, st.pendingProviderId);
+    if (st.pending) name = st.selectionError || '正在识别对话…';
+    var html = '<div class="hud-head" title="拖动可移动">' + totalHtml(st) +
+      '<button class="cp-close" data-cp-action="fold" aria-expanded="' + !ui.folded +
+      '" aria-label="' + (ui.folded ? '展开对话' : '收起对话') + '">' + icon('chevron', 15) + '</button></div>';
+    if (!ui.folded) {
+      html += liveRows(st, 'hud') + '<div class="hud-foot"><button class="hud-provider" data-cp-action="provider" ' +
+        'aria-haspopup="menu" aria-expanded="' + ui.quickOpen + '" title="' + esc(name) + '">' + icon('layers', 15) +
+        '<span>' + esc(name) + '</span>' + icon('chevron', 13) + '</button>' + browseButton() + '</div>';
+    }
+    updateSpeeds(hud, html);
     syncHudVisibility();
-    var sp = st.speed;
-    var running = !!(sp && sp.running);
-    var main = currentRate(sp);
-    var avg = sp && sp.avg > 0 ? fmtRate(sp.avg) : '—';
-    var effId = effectiveProviderId(st);
-    var effName = providerNameOf(st, effId) || '—';
-    var subParts = ['输出 ' + fmtInt(sp ? sp.output : 0)];
-    if (st.pendingProviderId) subParts.push('待切换 ' + providerNameOf(st, st.pendingProviderId));
-    var others = 0;
-    var list = st.activeThreads || [];
-    for (var i = 0; i < list.length; i++) if (list[i].id !== st.threadId) others++;
-    if (others > 0) subParts.push('其他 ' + others + ' 个生成中');
-    var sub = subParts.join(' · ');
-    var html = '<span class="cp-dot' + (running ? ' on' : '') + '"></span>' +
-      '<span class="hud-text"><span class="hud-top"><span class="hud-speed">' + esc(main) + '</span><span class="hud-unit">tok/s</span>' +
-      '<span class="hud-avg" title="本次会话总平均速度（含工具等待）">总平均 ' + esc(avg) + '</span></span>' +
-      '<span class="hud-provider">' + esc(effName) + '</span>' +
-      '<span class="hud-sub">' + esc(sub) + '</span></span>' + icon('chevron', 15);
-    if (!st.threadId) {
-      html = icon('layers', 16) + '<span class="hud-text"><span class="hud-provider">' + esc(effName) + '</span>' +
-        (others ? '<span class="hud-sub">其他 ' + others + ' 个生成中</span>' : '') + '</span>' + icon('chevron', 15);
-    }
-    if (st.pending) html = esc(st.selectionError || '正在识别对话…');
-    if (hud.__html !== html) {
-      hud.innerHTML = html;
-      hud.__html = html;
-    }
+    if (ui.quickOpen) positionQuick();
   }
 
   // ---------- state in / out ----------
   window.__codexPluginDrain = function () {
     var actions = outbox.splice(0, outbox.length);
     var info = detectThread();
-    var needsApply = !state || !!saving || !!actions.length || ui.threadTitle !== info.title;
+    var needsApply = !state || ui.refreshAfterPress || !!saving || !!actions.length || ui.threadTitle !== info.title;
     if (!entryEl || !entryEl.isConnected || !entryAnchor || entryAnchor.nextElementSibling !== entryEl ||
         !host.isConnected || !lightStyle.isConnected) ensureEntry();
     var theme = isDarkTheme() ? 'dark' : 'light';
@@ -1101,6 +1282,7 @@
     }
     ui.threadTitle = info.title;
     return { threadId: info.id, clientThreadId: info.clientThreadId || '', hasMessages: !!info.hasMessages,
+      browse: ui.browse,
       pending: !!info.pending, remote: !!info.remote, actions: actions, needsApply: needsApply,
       ccOpen: ui.panelOpen && ui.ccOpen && !info.pending,
       ccRevision: state && state.ccSwitch ? state.ccRevision : null };
@@ -1119,9 +1301,12 @@
     state = next;
     try {
       ensureEntry();
-      renderHud();
+      // A refresh between pointerdown and pointerup would detach the clicked
+      // button. Redraw on the next bridge tick, including the last idle tick.
+      ui.refreshAfterPress = !!layer.querySelector('#cp-hud button:active, #cp-stats button:active, #cp-results button:active');
+      if (!ui.refreshAfterPress) renderHud();
       renderQuick(false);
-      if (ui.panelOpen) renderPanel(false);
+      if (ui.panelOpen && !ui.refreshAfterPress) renderPanel(false);
       var notice = next.status && next.status.notice;
       if (notice && notice.at && notice.at !== ui.lastNoticeAt) {
         ui.lastNoticeAt = notice.at;

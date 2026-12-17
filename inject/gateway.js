@@ -2,12 +2,32 @@
 
 const http = require('http');
 const https = require('https');
-const { log } = require('./util');
+const { log, isPlainObject } = require('./util');
 
 const HOP_BY_HOP = new Set([
   'host', 'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade',
 ]);
+
+function rewriteRequestBody(body, provider) {
+  let parsed;
+  try { parsed = JSON.parse(body.toString('utf8')); } catch (_) { return null; }
+  if (!isPlainObject(parsed)) return null;
+  let changed = false;
+  if (provider.model && parsed.model !== provider.model) {
+    parsed.model = provider.model;
+    changed = true;
+  }
+  if (provider.reasoningEffort) {
+    const reasoning = isPlainObject(parsed.reasoning) ? { ...parsed.reasoning } : {};
+    if (reasoning.effort !== provider.reasoningEffort) {
+      reasoning.effort = provider.reasoningEffort;
+      parsed.reasoning = reasoning;
+      changed = true;
+    }
+  }
+  return changed ? Buffer.from(JSON.stringify(parsed), 'utf8') : null;
+}
 
 function sendJson(res, status, payload) {
   if (res.headersSent) { try { res.end(); } catch (_) { /* ignore */ } return; }
@@ -100,63 +120,67 @@ function createGateway(options) {
     headers['host'] = upstream.host;
 
     const lib = upstream.protocol === 'http:' ? http : https;
-    let upstreamReq;
-    try {
-      upstreamReq = lib.request({
-        protocol: upstream.protocol,
-        hostname: upstream.hostname.replace(/^\[|\]$/g, ''),
-        port: upstream.port || (upstream.protocol === 'http:' ? 80 : 443),
-        path: fullPath + query,
-        method: req.method,
-        headers,
-      });
-    } catch (err) {
-      // Node validates headers synchronously, before an error listener exists.
-      log('gateway invalid upstream options', providerId, err.code || '');
-      sendJson(res, 502, { error: { message: `供应商 ${provider.name} 的地址或请求头无效`, type: 'codex_plugin_error' } });
-      return;
-    }
-    upstreamReq.on('response', (upstreamRes) => {
-      const outHeaders = {};
-      for (const [k, v] of Object.entries(upstreamRes.headers)) {
-        if (HOP_BY_HOP.has(k.toLowerCase()) || v === undefined) continue;
-        outHeaders[k] = v;
-      }
+    let upstreamReq = null;
+    const openUpstream = () => {
       try {
-        res.writeHead(upstreamRes.statusCode || 502, outHeaders);
-      } catch (_) {
-        upstreamRes.destroy();
-        sendJson(res, 502, { error: { message: '上游响应头无效', type: 'codex_plugin_error' } });
-        return;
+        upstreamReq = lib.request({
+          protocol: upstream.protocol,
+          hostname: upstream.hostname.replace(/^\[|\]$/g, ''),
+          port: upstream.port || (upstream.protocol === 'http:' ? 80 : 443),
+          path: fullPath + query,
+          method: req.method,
+          headers,
+        });
+      } catch (err) {
+        // Node validates headers synchronously, before an error listener exists.
+        log('gateway invalid upstream options', providerId, err.code || '');
+        sendJson(res, 502, { error: { message: `供应商 ${provider.name} 的地址或请求头无效`, type: 'codex_plugin_error' } });
+        return false;
       }
-      res.flushHeaders();
-      if (res.socket) {
-        try { res.socket.setNoDelay(true); } catch (_) { /* ignore */ }
-      }
-      upstreamRes.on('data', (chunk) => {
-        // Write explicitly so every SSE frame goes out immediately.
-        if (!res.write(chunk)) upstreamRes.pause();
+      upstreamReq.on('response', (upstreamRes) => {
+        const outHeaders = {};
+        for (const [k, v] of Object.entries(upstreamRes.headers)) {
+          if (HOP_BY_HOP.has(k.toLowerCase()) || v === undefined) continue;
+          outHeaders[k] = v;
+        }
+        try {
+          res.writeHead(upstreamRes.statusCode || 502, outHeaders);
+        } catch (_) {
+          upstreamRes.destroy();
+          sendJson(res, 502, { error: { message: '上游响应头无效', type: 'codex_plugin_error' } });
+          return;
+        }
+        res.flushHeaders();
+        if (res.socket) {
+          try { res.socket.setNoDelay(true); } catch (_) { /* ignore */ }
+        }
+        upstreamRes.on('data', (chunk) => {
+          // Write explicitly so every SSE frame goes out immediately.
+          if (!res.write(chunk)) upstreamRes.pause();
+        });
+        res.on('drain', () => upstreamRes.resume());
+        upstreamRes.on('end', () => {
+          try { res.end(); } catch (_) { /* ignore */ }
+          log(`gateway ${req.method} ${suffix} thread=${threadId || '-'} provider=${providerId} status=${upstreamRes.statusCode} ${Date.now() - started}ms`);
+        });
+        upstreamRes.on('error', (err) => {
+          log(`gateway response error thread=${threadId || '-'} provider=${providerId}: ${err.message}`);
+          try { res.destroy(err); } catch (_) { /* ignore */ }
+        });
       });
-      res.on('drain', () => upstreamRes.resume());
-      upstreamRes.on('end', () => {
-        try { res.end(); } catch (_) { /* ignore */ }
-        log(`gateway ${req.method} ${suffix} thread=${threadId || '-'} provider=${providerId} status=${upstreamRes.statusCode} ${Date.now() - started}ms`);
+      upstreamReq.on('error', (err) => {
+        log(`gateway upstream error thread=${threadId || '-'} provider=${providerId} host=${upstream.host}: ${err.message}`);
+        if (!res.headersSent) {
+          sendJson(res, 502, { error: { message: `上游请求失败（${provider.name}）：${err.message}`, type: 'codex_plugin_error' } });
+        } else {
+          try { res.destroy(); } catch (_) { /* ignore */ }
+        }
       });
-      upstreamRes.on('error', (err) => {
-        log(`gateway response error thread=${threadId || '-'} provider=${providerId}: ${err.message}`);
-        try { res.destroy(err); } catch (_) { /* ignore */ }
-      });
-    });
-    upstreamReq.on('error', (err) => {
-      log(`gateway upstream error thread=${threadId || '-'} provider=${providerId} host=${upstream.host}: ${err.message}`);
-      if (!res.headersSent) {
-        sendJson(res, 502, { error: { message: `上游请求失败（${provider.name}）：${err.message}`, type: 'codex_plugin_error' } });
-      } else {
-        try { res.destroy(); } catch (_) { /* ignore */ }
-      }
-    });
-    req.on('aborted', () => { try { upstreamReq.destroy(); } catch (_) { /* ignore */ } });
-    res.on('close', () => { if (!res.writableEnded) { try { upstreamReq.destroy(); } catch (_) { /* ignore */ } } });
+      return true;
+    };
+    const hasOverrides = !!(provider.model || provider.reasoningEffort);
+    const rewriteBody = hasOverrides && !headers['content-encoding'] &&
+      !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
     if (threadId) {
       inFlight.set(threadId, (inFlight.get(threadId) || 0) + 1);
       res.once('close', () => {
@@ -165,8 +189,28 @@ function createGateway(options) {
         else inFlight.delete(threadId);
       });
     }
-    req.pipe(upstreamReq);
+    req.on('aborted', () => { if (upstreamReq) { try { upstreamReq.destroy(); } catch (_) { /* ignore */ } } });
+    res.on('close', () => {
+      if (!res.writableEnded && upstreamReq) { try { upstreamReq.destroy(); } catch (_) { /* ignore */ } }
+    });
     log(`gateway >> ${req.method} ${suffix} thread=${threadId || '-'} provider=${providerId} upstream=${upstream.protocol}//${upstream.host}${fullPath}`);
+    if (rewriteBody) {
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        if (res.destroyed) return;
+        const original = Buffer.concat(chunks);
+        const rewritten = rewriteRequestBody(original, provider);
+        const body = rewritten || original;
+        if (rewritten) headers['content-length'] = String(rewritten.length);
+        if (!openUpstream()) return;
+        upstreamReq.end(body);
+      });
+      req.on('error', () => { if (upstreamReq) { try { upstreamReq.destroy(); } catch (_) { /* ignore */ } } });
+      return;
+    }
+    if (!openUpstream()) return;
+    req.pipe(upstreamReq);
   }
 
   function start() {

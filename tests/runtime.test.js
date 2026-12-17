@@ -221,6 +221,16 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(ok.baseUrl, 'https://code.example');
     assert.strictEqual(ok.key, 'sk-cc');
     assert.strictEqual(ok.model, 'gpt-6.3');
+    assert.strictEqual(ok.reasoningEffort, '');
+
+    const effort = overlay.parseCcSwitchProvider(JSON.stringify({
+      config: 'model_provider = "custom"\nmodel = "deepseek-flash"\nmodel_reasoning_effort = "xhigh"\n' +
+        '[model_providers.custom]\nbase_url = "https://code.example"\nwire_api = "responses"\n',
+      auth: { OPENAI_API_KEY: 'sk-cc' },
+    }), {});
+    assert.strictEqual(effort.importable, true);
+    assert.strictEqual(effort.model, 'deepseek-flash');
+    assert.strictEqual(effort.reasoningEffort, 'xhigh');
 
     const official = overlay.parseCcSwitchProvider(JSON.stringify({ config: '', auth: { auth_mode: 'chatgpt', tokens: {} } }), {});
     assert.strictEqual(official.importable, false);
@@ -306,6 +316,41 @@ experimental_bearer_token = "sk-second"
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  await test('ccswitch: imports model and reasoning effort overrides and offers updates when they change', () => {
+    const dir = tmpDir('cc-overrides');
+    const store = new ProviderStore({ dataDir: dir });
+    const url = 'https://deepseek.example/v1';
+    const rowWith = (model, effort) => ({
+      id: 'ds', name: 'DeepSeek',
+      settings_config: JSON.stringify({
+        config: 'model_provider = "sub2api"\nmodel = "' + model + '"\nmodel_reasoning_effort = "' + effort + '"\n' +
+          '[model_providers.sub2api]\nbase_url = "' + url + '"\nwire_api = "responses"\n',
+        auth: { OPENAI_API_KEY: 'sk-ds' },
+      }),
+    });
+    const first = ccswitch.previewRows(store, [rowWith('deepseek-flash', 'xhigh')]);
+    assert.strictEqual(first.items[0].model, 'deepseek-flash');
+    assert.strictEqual(first.items[0].reasoningEffort, 'xhigh');
+    assert.strictEqual(ccswitch.publicPreview(first).items[0].reasoningEffort, 'xhigh');
+    assert.strictEqual(ccswitch.importItems(store, ['ds'], first.items).imported, 1);
+    const imported = store.getProvider('cc:ds');
+    assert.strictEqual(imported.model, 'deepseek-flash');
+    assert.strictEqual(imported.reasoningEffort, 'xhigh');
+
+    const same = ccswitch.previewRows(store, [rowWith('deepseek-flash', 'xhigh')]);
+    assert.strictEqual(same.items[0].changed, false);
+    assert.strictEqual(same.items[0].selectable, false);
+
+    const updated = ccswitch.previewRows(store, [rowWith('deepseek-pro', 'high')]);
+    assert.strictEqual(updated.items[0].changed, true);
+    assert.strictEqual(updated.items[0].selectable, true);
+    assert.strictEqual(store.getProvider('cc:ds').model, 'deepseek-flash', 'updates wait for confirmation');
+    assert.strictEqual(ccswitch.importItems(store, ['ds'], updated.items).imported, 1);
+    assert.strictEqual(store.getProvider('cc:ds').model, 'deepseek-pro');
+    assert.strictEqual(store.getProvider('cc:ds').reasoningEffort, 'high');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   await test('ccswitch: a batch encrypts once per field and a bad selection cannot partially commit', () => {
     const dir = tmpDir('cc-batch');
     try {
@@ -376,6 +421,39 @@ experimental_bearer_token = "sk-second"
     assert.ok(fs.readFileSync(path.join(dir2, 'providers.json'), 'utf8').includes('"key": "dpapi:'));
     fs.rmSync(dir2, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('store: model and reasoning effort overrides persist, update and clear', () => {
+    const dir = tmpDir('store-overrides');
+    try {
+      const store = new ProviderStore({ dataDir: dir });
+      const p = store.addProvider({ name: 'DeepSeek', baseUrl: 'https://ds.example', apiKey: 'sk-ds',
+        model: ' deepseek-flash ', reasoningEffort: ' xhigh ' });
+      assert.strictEqual(p.model, 'deepseek-flash');
+      assert.strictEqual(p.reasoningEffort, 'xhigh');
+      assert.strictEqual(store.sanitizeForUi()[0].model, 'deepseek-flash');
+      assert.strictEqual(store.sanitizeForUi()[0].reasoningEffort, 'xhigh');
+      assert.throws(() => store.addProvider({ name: 'bad', baseUrl: 'https://bad.example', apiKey: 'k', model: 'a\u0000b' }), /模型名称/);
+
+      const reloaded = new ProviderStore({ dataDir: dir });
+      assert.strictEqual(reloaded.getProvider(p.id).model, 'deepseek-flash');
+      assert.strictEqual(reloaded.getProvider(p.id).reasoningEffort, 'xhigh');
+      reloaded.updateProvider(p.id, { model: 'deepseek-pro' });
+      assert.strictEqual(reloaded.getProvider(p.id).model, 'deepseek-pro');
+      assert.strictEqual(reloaded.getProvider(p.id).reasoningEffort, 'xhigh', 'omitted fields stay unchanged');
+      reloaded.updateProvider(p.id, { model: '', reasoningEffort: '' });
+      assert.strictEqual(reloaded.getProvider(p.id).model, '');
+      assert.strictEqual(reloaded.getProvider(p.id).reasoningEffort, '');
+      assert.strictEqual(new ProviderStore({ dataDir: dir }).getProvider(p.id).model, '');
+      // Records saved before overrides existed load with empty values.
+      const legacy = JSON.parse(fs.readFileSync(path.join(dir, 'providers.json'), 'utf8'));
+      delete legacy.providers[0].model;
+      delete legacy.providers[0].reasoningEffort;
+      fs.writeFileSync(path.join(dir, 'providers.json'), JSON.stringify(legacy));
+      const restored = new ProviderStore({ dataDir: dir }).getProvider(p.id);
+      assert.strictEqual(restored.model, '');
+      assert.strictEqual(restored.reasoningEffort, '');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
   await test('router: thread id extraction and route resolution', () => {
@@ -493,6 +571,66 @@ experimental_bearer_token = "sk-second"
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  await test('gateway: provider model and reasoning effort overrides rewrite request bodies', async () => {
+    const received = [];
+    const upstream = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => body += c);
+      req.on('end', () => {
+        received.push({ url: req.url, auth: req.headers.authorization, length: req.headers['content-length'], body });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const port = upstream.address().port;
+    const dir = tmpDir('gw-overrides');
+    const store = new ProviderStore({ dataDir: dir });
+    const deepseek = store.addProvider({ name: 'DeepSeek', baseUrl: `http://127.0.0.1:${port}`, apiKey: 'key-ds',
+      model: 'deepseek-flash', reasoningEffort: 'xhigh' });
+    const plain = store.addProvider({ name: 'Plain', baseUrl: `http://127.0.0.1:${port}`, apiKey: 'key-plain' });
+    store.setRuntimeProviders({ id: '__original__', name: 'orig', kind: 'api_key', baseUrl: 'http://127.0.0.1:1', key: 'k' }, []);
+    const tDeep = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const tPlain = '11111111-2222-3333-4444-555555555555';
+    store.bindThread(tDeep, deepseek.id);
+    store.bindThread(tPlain, plain.id);
+    const free = http.createServer(); await new Promise((r) => free.listen(0, '127.0.0.1', r)); const gwPort = free.address().port; await new Promise((r) => free.close(r));
+    const gw = createGateway({ port: gwPort, token: 'tok', resolveRoute: (h) => router.resolveRoute(store, h) });
+    assert.strictEqual((await gw.start()).ok, true);
+    const call = (thread, body) => new Promise((resolve, reject) => {
+      const payload = typeof body === 'string' ? body : JSON.stringify(body);
+      const req = http.request({
+        host: '127.0.0.1', port: gwPort, path: '/tok/responses', method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload),
+          'x-codex-turn-metadata': JSON.stringify({ thread_id: thread }) },
+      }, (res) => { let out = ''; res.on('data', (c) => out += c); res.on('end', () => resolve({ status: res.statusCode, body: out })); });
+      req.on('error', reject);
+      req.end(payload);
+    });
+    const reqBody = { model: 'gpt-6.3-astra', input: 'hi', reasoning: { effort: 'medium', summary: 'auto' } };
+    assert.strictEqual((await call(tDeep, reqBody)).status, 200);
+    const first = JSON.parse(received[0].body);
+    assert.strictEqual(received[0].auth, 'Bearer key-ds');
+    assert.strictEqual(Number(received[0].length), Buffer.byteLength(received[0].body));
+    assert.strictEqual(first.model, 'deepseek-flash');
+    assert.deepStrictEqual(first.reasoning, { effort: 'xhigh', summary: 'auto' });
+    assert.strictEqual(first.input, 'hi');
+
+    assert.strictEqual((await call(tPlain, reqBody)).status, 200);
+    assert.deepStrictEqual(JSON.parse(received[1].body), reqBody, 'providers without overrides receive the body unchanged');
+    assert.strictEqual(received[1].auth, 'Bearer key-plain');
+
+    const nonJson = 'not json';
+    assert.strictEqual((await call(tDeep, nonJson)).status, 200);
+    assert.strictEqual(received[2].body, nonJson, 'non-JSON bodies forward unchanged');
+
+    await call(tDeep, { model: 'gpt-6.3-astra', input: 'hi' });
+    assert.deepStrictEqual(JSON.parse(received[3].body).reasoning, { effort: 'xhigh' });
+    await gw.stop();
+    await new Promise((r) => upstream.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   await test('router: switching an existing chat, resetting it and changing the new-chat default are independent', () => {
     const dir = tmpDir('router-default');
     const store = new ProviderStore({ dataDir: dir });
@@ -544,7 +682,7 @@ experimental_bearer_token = "sk-second"
     assert.ok(ui.includes('新对话默认') && ui.includes('已与原配置合并'), 'default and merge labels');
     assert.ok(css.includes(':where(#cp-layer) button') && css.includes('color: var(--cp-primary-fg)'), 'button reset must not override primary text color');
     assert.ok(plugin.includes('applyPendingSwitch'), 'backend defers a running turn');
-    // HUD click opens the compact provider switcher only; full panel is reachable from it and from the sidebar entry.
+    // Provider switching remains separate from conversation navigation.
     assert.ok(ui.includes('id: \'cp-quick\'') && css.includes('#cp-quick'), 'quick switch popover must exist');
     assert.ok(ui.includes('toggleQuick()') && ui.includes('open-panel') && ui.includes('详细面板'), 'HUD click -> quick popover -> detailed panel jump');
     assert.ok(ui.includes('data-cp-quick-provider') && ui.includes('openBindConfirm(st.threadId, pid, provider, false)'), 'quick switch uses confirm modal');
@@ -722,6 +860,7 @@ experimental_bearer_token = "sk-second"
     m.accept(ev('task_started', { turn_id: 'turn1' }, 0));
     assert.strictEqual(m.running, true);
     assert.strictEqual(m.sampled, false);
+    assert.deepStrictEqual(m.trend(t0), []);
     m.accept(ev('token_count', { info: { total_token_usage: { output_tokens: 100 }, last_token_usage: { output_tokens: 100 } } }, 10000));
     assert.strictEqual(m.output, 100);
     assert.strictEqual(m.sampled, true);
@@ -731,19 +870,122 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(m.output, 250);
     assert.ok(Math.abs(m.rate(t0 + 20000) - 12.5) < 0.001);
     assert.ok(Math.abs(m.average(t0 + 20000) - 12.5) < 0.001, 'overall average while running');
+    assert.deepStrictEqual(m.trend(t0 + 20000), [10, 8.333, 7.143, 6.25, 5.556, 12.5],
+      'historical points reflect only the batches received by then');
     m.accept(ev('task_complete', { turn_id: 'turn1' }, 25000));
     assert.strictEqual(m.running, false);
     assert.strictEqual(m.rate(t0 + 30000), 0);
+    assert.strictEqual(m.trend(t0 + 90000).at(-1), 10, 'preserve the last trend when idle');
     // Completed turn: 250 tokens over 25s -> overall average 10 tok/s.
     assert.ok(Math.abs(m.average(t0 + 30000) - 10) < 0.001);
     // Second turn adds 100 tokens over 10s -> overall 350 tokens / 35s = 10 tok/s.
     m.accept(ev('task_started', { turn_id: 'turn2' }, 40000));
     m.accept(ev('token_count', { turn_id: 'turn1', info: { last_token_usage: { output_tokens: 500 } } }, 42000));
     assert.strictEqual(m.sampled, false, 'delayed samples from another turn are ignored');
+    assert.deepStrictEqual(m.trend(t0 + 42000), []);
     m.accept(ev('token_count', { info: { total_token_usage: { output_tokens: 100 }, last_token_usage: { output_tokens: 100 } } }, 50000));
     assert.ok(Math.abs(m.average(t0 + 50000) - 10) < 0.001, 'average across turns');
     m.accept(ev('task_complete', { turn_id: 'turn2' }, 50000));
     assert.ok(Math.abs(m.average(t0 + 60000) - 10) < 0.001, 'average stable after completion');
+  });
+
+  await test('speed: separate context remaining, cache hits and rolling speed across usage events', () => {
+    const m = new TurnMeter('test');
+    const start = Date.now();
+    const accept = (s, info) => m.accept({
+      timestamp: new Date(start + s * 1000).toISOString(), type: 'event_msg',
+      payload: { type: info ? 'token_count' : 'task_started', info },
+    });
+    accept(0);
+    for (let i = 1; i <= 180; i++) {
+      accept(i, {
+        model_context_window: 10000,
+        last_token_usage: { total_tokens: 3000, input_tokens: 2990, cached_input_tokens: 0, output_tokens: 10 },
+        total_token_usage: { total_tokens: 200000, input_tokens: 180000, cached_input_tokens: 153000, output_tokens: i * 10 },
+      });
+    }
+    const sp = m.snapshot(start + 180000);
+    assert.strictEqual(sp.contextLeft, 7000);
+    assert.strictEqual(sp.cacheHit, 0.85);
+    assert.strictEqual(sp.cacheLast, false);
+    assert.deepStrictEqual(sp.trend, Array(31).fill(10));
+    assert.ok(m.intervals.length <= 120);
+    accept(181, { model_context_window: 100, last_token_usage: { total_tokens: 101, input_tokens: 99, cached_input_tokens: 0 } });
+    const full = m.snapshot(start + 181000);
+    assert.strictEqual(full.contextLeft, 0);
+    assert.strictEqual(full.cacheHit, 0);
+    assert.strictEqual(full.cacheLast, true);
+    accept(182, { model_context_window: 0, last_token_usage: { total_tokens: 0, input_tokens: 0, cached_input_tokens: 0 } });
+    const missing = m.snapshot(start + 182000);
+    assert.strictEqual(missing.contextLeft, undefined);
+    assert.strictEqual(missing.cacheHit, undefined);
+    const paused = m.snapshot(start + 240000);
+    assert.strictEqual(paused.rate, 0);
+    assert.strictEqual(paused.trend[0], 10);
+    assert.strictEqual(paused.trend.at(-1), 0);
+  });
+
+  await test('speed: searchable history pages, archived and compressed summaries without live watches', async () => {
+    const { ThreadHistory } = require('../inject/thread-history');
+    const { zstdCompressSync } = require('node:zlib');
+    const dir = tmpDir('thread-history');
+    const meter = new SpeedMeter(dir);
+    const history = new ThreadHistory(meter);
+    const now = Date.now();
+    const folder = meter._folders(now)[0];
+    const archive = path.join(dir, 'archived_sessions');
+    const ids = Array.from({ length: 12 }, (_, i) => '11111111-2222-3333-4444-' + String(i).padStart(12, '0'));
+    const events = (type, t, info) => JSON.stringify({
+      timestamp: new Date(now + t * 1000).toISOString(), type: 'event_msg', payload: { type, info },
+    }) + '\n';
+    try {
+      fs.mkdirSync(folder, { recursive: true });
+      fs.mkdirSync(archive);
+      fs.writeFileSync(path.join(dir, 'session_index.jsonl'), '{"id":"bad"}\n' +
+        JSON.stringify({ id: ids[0], thread_name: 'Original' }) + '\n' +
+        JSON.stringify({ id: ids[0], thread_name: 'Renamed' }) + '\n{');
+      ids.forEach((id, i) => {
+        const text = JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n' +
+          events('task_started', -500) + events('token_count', -490, { model_context_window: 500,
+            last_token_usage: { output_tokens: 100, total_tokens: 300, input_tokens: 200, cached_input_tokens: 120 },
+          }) + events('task_complete', -480);
+        const file = path.join(i ? folder : archive, 'rollout-test-' + id + '.jsonl');
+        if (!i) fs.writeFileSync(file + '.zst', zstdCompressSync(text));
+        else fs.writeFileSync(file, text);
+      });
+      history.refreshNames(now);
+      const live = { [ids[3]]: { running: true, rate: 20 } };
+      const request = (query, page = 0) => history.page({ query, page }, ids[3], live, now);
+      const filtered = request('RENAMED');
+      assert.strictEqual(filtered.total, 1);
+      assert.strictEqual(filtered.items[0].archived, true);
+      assert.strictEqual(filtered.items[0].loading, true);
+      assert.strictEqual(history.summaries.size, 1);
+      const wait = async () => {
+        for (let i = 0; history.loading && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 5));
+        assert.strictEqual(history.loading, 0);
+      };
+      await wait();
+      const summary = request(ids[0]).items[0];
+      assert.strictEqual(summary.avg, 5);
+      assert.strictEqual(summary.trend.at(-1), 5);
+      assert.strictEqual(summary.contextLeft, 200);
+      assert.strictEqual(summary.cacheHit, 0.6);
+      const first = request('');
+      assert.strictEqual(first.total, ids.length);
+      assert.strictEqual(first.items[0].id, ids[3]);
+      assert.strictEqual(first.items[0].running, true);
+      assert.strictEqual(first.pages, 2);
+      assert.ok(history.loading <= 2);
+      await wait();
+      const next = request('', 1);
+      assert.strictEqual(new Set([...first.items, ...next.items].map(x => x.id)).size, ids.length);
+      await wait();
+      assert.strictEqual(meter.watched.size, 0);
+      assert.strictEqual(meter.sessions.size, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   await test('speed: SpeedMeter reads rollout increments from disk', () => {
@@ -870,16 +1112,21 @@ experimental_bearer_token = "sk-second"
           return [];
         },
       });
-      const window = { addEventListener() {}, innerWidth: 1000, innerHeight: 800 };
+      const window = { addEventListener() {}, innerWidth: 1000, innerHeight: 800, location,
+        dispatchEvent(ev) { this.navigation = ev.data; } };
       require('vm').runInNewContext(fs.readFileSync(path.join(RT, 'ui.js'), 'utf8'), {
         window, document, location, NodeFilter: { SHOW_TEXT: 4 }, setInterval() {},
+        MessageEvent: class { constructor(type, init) { Object.assign(this, init); } },
         console: { error(...args) { throw new Error(args.join(' ')); } },
       });
       return { nodes, state, location, window, element };
     }
     const a = '12345678-1234-1234-1234-123456789abc';
     const b = '12345678-1234-1234-1234-123456789def';
-    const activeThreads = [{ id: a, rate: 32.6 }, { id: b, rate: 17.5 }];
+    const activeThreads = [
+      { id: a, rate: 32.6, avg: 28.4, trend: [20, 27, 32.6], contextWindow: 1000, contextLeft: 555, cacheHit: 0.765 },
+      { id: b, rate: 17.5, avg: 22, title: 'Other <script>', trend: [25, 24, 17.5] },
+    ];
     function render(view) {
       const result = view.window.__codexPluginDrain();
       const speed = activeThreads.find(x => x.id === result.threadId);
@@ -899,8 +1146,34 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(render(left).threadId, a);
       assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
       const hud = left.nodes['cp-hud'];
-      assert.match(hud.innerHTML, /32\.6.*总平均 28\.4.*Local.*1,826.*其他 1 个生成中/);
+      assert.match(hud.innerHTML, /合计.*50\.1.*2 个生成中/);
+      assert.strictEqual(hud.innerHTML.match(/class="cp-speed-row"/g).length, 2);
+      assert.strictEqual(hud.innerHTML.match(/class="cp-mean"/g).length, 2);
+      assert.strictEqual(hud.innerHTML.match(/<polyline /g).length, 2);
+      assert.strictEqual(hud.innerHTML.match(/aria-current="true"/g).length, 1);
+      assert.match(hud.innerHTML, /当前.*上下文剩余 55\.5%.*缓存 76\.5%.*输出 1,826.*cp-high">↑ 32\.6.*均 28\.4/);
+      assert.match(hud.innerHTML, /Other &lt;script&gt;.*cp-low">↓ 17\.5.*均 22\.0.*Local.*全部对话/);
     }
+    const click = (id, action = 'open-thread') => left.nodes['cp-hud'].click({ target: { closest: () =>
+      Object.assign(left.element(), { 'data-cp-action': action, 'data-id': id }) } });
+    click('invalid');
+    assert.strictEqual(left.window.navigation, undefined);
+    click(b);
+    assert.strictEqual(left.window.navigation.path, '/local/' + b + '?hostId=local');
+    assert.strictEqual(left.window.navigation.threadSelection.conversationId, b);
+    assert.strictEqual(left.window.__codexPluginDrain().actions.length, 0);
+    for (const avg of [17.5, 17.5 / 1.1, 17.5 / 0.9]) {
+      activeThreads[1].avg = avg;
+      render(left);
+      assert.match(left.nodes['cp-hud'].innerHTML, /cp-near">≈ 17\.5/);
+    }
+    click('', 'browse');
+    assert.strictEqual(left.window.__codexPluginDrain().browse.page, 0);
+    const panel = left.nodes['cp-panel'];
+    panel.input({ target: { getAttribute: () => 'search', value: 'Other' } });
+    assert.strictEqual(left.window.__codexPluginDrain().browse.query, 'Other');
+    panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'close-panel' }) } });
+    assert.strictEqual(left.window.__codexPluginDrain().browse, null);
     left.nodes['cp-hud'].pointerdown({ button: 0, preventDefault() {} });
     left.nodes['cp-hud'].pointerup({});
     assert.match(left.nodes['cp-quick'].innerHTML, /切换当前对话供应商/);

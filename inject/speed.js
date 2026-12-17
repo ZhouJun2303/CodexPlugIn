@@ -8,11 +8,34 @@ const { canonicalThreadId } = require('./thread-identity');
 const ACTIVE_MS = 10 * 60 * 1000;
 const RESCAN_MS = 30 * 1000;
 const BLOCK_SIZE = 4 * 1024 * 1024;
+const WINDOW_MS = 60000;
 
 function readTokens(usage) {
   if (!usage || typeof usage !== 'object') return null;
   const v = usage.output_tokens;
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+function usageStats(info) {
+  // Context is the last request's footprint. Summing requests counts shared
+  // prompts repeatedly, which is useful only for the cache hit ratio.
+  const window = info.model_context_window;
+  const used = info.last_token_usage?.total_tokens;
+  const stats = {};
+  if (Number.isFinite(window) && window > 0 && Number.isFinite(used) && used >= 0) {
+    stats.contextWindow = window;
+    stats.contextLeft = Math.max(0, window - used);
+  }
+  for (const usage of [info.total_token_usage, info.last_token_usage]) {
+    const input = usage?.input_tokens;
+    const cached = usage?.cached_input_tokens;
+    if (Number.isFinite(input) && input > 0 && Number.isFinite(cached) && cached >= 0 && cached <= input) {
+      stats.cacheHit = cached / input;
+      stats.cacheLast = usage !== info.total_token_usage;
+      break;
+    }
+  }
+  return stats;
 }
 
 class TurnMeter {
@@ -37,7 +60,7 @@ class TurnMeter {
     const end = Math.max(this.started, Number.isFinite(at) ? at : (this.lastEvent || this.started));
     this.completedTokens += this.output;
     this.completedMs += Math.max(0, end - this.started);
-    this.intervals = [];
+    this.ended = end;
     this.finalized = true;
   }
 
@@ -54,6 +77,7 @@ class TurnMeter {
         if (!this.finalized) this._finalize(this.lastEvent || at);
         this.intervals = [];
         this.started = at;
+        this.ended = 0;
         this.previous = at;
         this.running = true;
         this.sampled = false;
@@ -80,6 +104,7 @@ class TurnMeter {
         if (id && this.turnId && id !== this.turnId) return;
         const info = p.info;
         if (!info || typeof info !== 'object') break;
+        this.usage = usageStats(info);
         const total = readTokens(info.total_token_usage);
         const last = readTokens(info.last_token_usage);
         let delta;
@@ -88,6 +113,8 @@ class TurnMeter {
         else if (this.cumulative == null && total != null) delta = total;
         if (total != null) this.cumulative = total;
         if (!this.running || delta == null || !(delta > 0) || at < this.previous) break;
+        if (!this.sampled) this.firstSample = at;
+        this._trim(at);
         this.intervals.push({ from: this.previous, to: at, tokens: delta });
         this.output += delta;
         this.previous = at;
@@ -102,15 +129,53 @@ class TurnMeter {
 
   rate(now) {
     if (!this.running || !this.sampled) return 0;
-    const cutoff = now - 60000;
+    return this._rateAt(now);
+  }
+
+  _trim(now) {
+    // The leftmost point of a one-minute sparkline needs one earlier minute.
+    const cutoff = now - 2 * WINDOW_MS;
     while (this.intervals.length && this.intervals[0].to <= cutoff) this.intervals.shift();
+  }
+
+  _rateAt(now) {
+    const cutoff = now - WINDOW_MS;
     let tokens = 0;
     for (const iv of this.intervals) {
+      if (iv.to > now) break;
+      if (iv.to <= cutoff) continue;
       const fraction = iv.from >= cutoff ? 1 : (iv.to - cutoff) / (iv.to - iv.from);
       tokens += fraction * iv.tokens;
     }
-    const span = Math.min(60, Math.max(1, (now - this.started) / 1000));
+    const span = Math.min(WINDOW_MS / 1000, Math.max(1, (now - this.started) / 1000));
     return tokens / span;
+  }
+
+  // Replay only batches already reported at each point. This also works when
+  // opening a finished conversation for the first time, without a UI timer.
+  trend(now) {
+    if (!this.sampled) return [];
+    const end = this.finalized ? this.ended : now;
+    const start = Math.max(this.firstSample, end - WINDOW_MS);
+    if (end < start) return [];
+    const count = Math.ceil((end - start) / 2000);
+    return Array.from({ length: count + 1 }, (_, i) =>
+      +this._rateAt(count ? start + (end - start) * i / count : end).toFixed(3));
+  }
+
+  snapshot(now) {
+    const running = this.running && now - this.lastEvent <= ACTIVE_MS;
+    const at = running ? now : this.lastEvent;
+    return {
+      rate: running ? this.rate(at) : 0,
+      avg: this.average(at),
+      running,
+      sampled: this.sampled,
+      output: this.output,
+      lastEvent: this.lastEvent,
+      trend: this.trend(at),
+      ...this.usage,
+    };
   }
 
   // Overall average across every turn seen in this session so far:
@@ -135,6 +200,7 @@ class SpeedMeter {
     this.sessions = new Map();
     this.watched = new Map();
     this.index = new Map();
+    this.historyFiles = new Map();
     this.lastIndex = -Infinity;
     this.lastScan = -Infinity;
     this.folderWatchers = new Map();
@@ -160,12 +226,17 @@ class SpeedMeter {
         if (depth < 3 && e.isDirectory() && /^\d{2,4}$/.test(e.name)) {
           visit(path.join(dir, e.name), depth + 1);
         } else if (depth === 3 && e.isFile()) {
-          const m = /^rollout-.*-([0-9a-f-]{36})\.jsonl$/i.exec(e.name);
-          if (m) this.index.set(m[1].toLowerCase(), path.join(dir, e.name));
+          const m = /^rollout-.*-([0-9a-f-]{36})\.jsonl(\.zst)?$/i.exec(e.name);
+          const id = m && canonicalThreadId(m[1]);
+          if (!id) continue;
+          const file = path.join(dir, e.name);
+          if (!m[2]) this.index.set(id, file);
+          if (!m[2] || !this.index.has(id)) this.historyFiles.set(id, file);
         }
       }
     };
     this.index.clear();
+    this.historyFiles.clear();
     visit(path.join(this.codexHome, 'archived_sessions'), 3);
     visit(path.join(this.codexHome, 'sessions'), 0);
     this.lastIndex = now;
@@ -327,7 +398,7 @@ class SpeedMeter {
           const pos = chunk.indexOf(0x0a, start);
           const line = chunk.subarray(start, pos);
           start = pos + 1;
-          this._acceptLine(session, line);
+          this.acceptLine(session, line);
         }
       }
       session.offset = offset;
@@ -342,7 +413,7 @@ class SpeedMeter {
     }
   }
 
-  _acceptLine(session, line) {
+  acceptLine(session, line) {
     if (!line) return;
     if (!session.meter) {
       if (!line.includes('"session_meta"')) return;
@@ -374,14 +445,7 @@ class SpeedMeter {
       const m = session.meter;
       const active = m.running && now - m.lastEvent <= ACTIVE_MS;
       if (selected !== undefined && !active && session.id !== selected) continue;
-      out[session.id] = {
-        rate: active ? m.rate(now) : 0,
-        avg: m.average(now),
-        running: active,
-        sampled: m.sampled,
-        output: m.output,
-        lastEvent: m.lastEvent,
-      };
+      out[session.id] = m.snapshot(now);
     }
     return out;
   }
@@ -402,4 +466,4 @@ class SpeedMeter {
   }
 }
 
-module.exports = { TurnMeter, SpeedMeter };
+module.exports = { TurnMeter, SpeedMeter, BLOCK_SIZE };

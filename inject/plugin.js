@@ -23,6 +23,7 @@ const router = require('./router');
 const { ThreadIdentities, canonicalThreadId, clientThreadId } = require('./thread-identity');
 const { createGateway } = require('./gateway');
 const { SpeedMeter } = require('./speed');
+const { ThreadHistory } = require('./thread-history');
 const { installUiHooks } = require('./ui-inject');
 
 function profileDataDir(home) {
@@ -249,6 +250,7 @@ function start() {
   // ---------- speed meter ----------
 
   speed = new SpeedMeter(codexHome);
+  const history = new ThreadHistory(speed);
 
   function applyPendingSwitch(thread, routing = false) {
     const change = store?.pendingSwitches[thread];
@@ -276,7 +278,7 @@ function start() {
   function snapshot(selected = '') {
     const all = speed ? speed.snapshot(Date.now(), selected) : {};
     for (const id of gateway.activeThreads()) {
-      if (!all[id]?.running) all[id] = { ...all[id], running: true, sampled: false, rate: 0 };
+      if (!all[id]?.running) all[id] = { ...all[id], running: true, sampled: false, rate: 0, output: 0, trend: [] };
     }
     return all;
   }
@@ -292,6 +294,11 @@ function start() {
       }
     }
     const speeds = snapshot(threadId);
+    const now = Date.now();
+    if (threadId || entry.browse || Object.keys(speeds).length) history.refreshNames(now);
+    if (threadId && !speeds[threadId] && speed.historyFiles.has(threadId)) {
+      speeds[threadId] = history.summary(threadId, speed.historyFiles.get(threadId));
+    }
     let binding = '';
     let pendingProviderId = '';
     let defaultProviderId = ORIGINAL_ID;
@@ -307,11 +314,13 @@ function start() {
     const speedFor = threadId && speeds[threadId] ? speeds[threadId] : null;
     const activeThreads = Object.entries(speeds)
       .filter(([, v]) => v.running)
-      .map(([id, v]) => ({ id, rate: v.rate, sampled: v.sampled }));
+      .map(([id, v]) => ({ id, title: history.names.get(id), ...v }));
     return {
       v: 2,
       pending: !!entry.pending,
       threadId,
+      threadTitle: history.names.get(threadId),
+      threadPage: entry.browse ? history.page(entry.browse, threadId, speeds, now) : undefined,
       clientThreadId: entry.clientThreadId || '',
       clientDraft: !!entry.clientDraft,
       selectionError: entry.selectionError || '',
@@ -339,6 +348,7 @@ function start() {
   }
 
   function handleDrain(drained, entry) {
+    entry.browse = drained.browse;
     entry.ccOpen = !!drained.ccOpen;
     entry.ccRevision = drained.ccRevision;
     const actions = Array.isArray(drained.actions) ? drained.actions : [];
@@ -428,7 +438,8 @@ function start() {
         break;
       }
       case 'addProvider': {
-        const p = s.addProvider({ name: action.name, baseUrl: action.baseUrl, apiKey: action.apiKey, headers: action.headers, query: action.query });
+        const p = s.addProvider({ name: action.name, baseUrl: action.baseUrl, apiKey: action.apiKey,
+          model: action.model, reasoningEffort: action.reasoningEffort, headers: action.headers, query: action.query });
         state.ccPreview = null;
         setNotice(`已添加供应商「${p.name}」`);
         break;

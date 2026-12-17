@@ -23,6 +23,12 @@ function validateProviderInput(input, options) {
   const apiKey = String((input && input.apiKey) || '').trim();
   if (requireKey && !apiKey) throw new Error('请填写 API Key');
   if (/[\x00-\x1f\x7f]/.test(apiKey)) throw new Error('API Key 包含无效字符');
+  const cleanOptional = (value, label) => {
+    const text = String(value == null ? '' : value).trim();
+    if (text.length > 200) throw new Error(label + '过长');
+    if (/[\x00-\x1f\x7f]/.test(text)) throw new Error(label + '包含无效字符');
+    return text;
+  };
   const cleanMap = (obj) => {
     const out = {};
     if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
@@ -35,7 +41,9 @@ function validateProviderInput(input, options) {
     }
     return out;
   };
-  return { name, baseUrl, apiKey, headers: cleanMap(input && input.headers), query: cleanMap(input && input.query) };
+  return { name, baseUrl, apiKey, model: cleanOptional(input && input.model, '模型名称'),
+    reasoningEffort: cleanOptional(input && input.reasoningEffort, '思考强度'),
+    headers: cleanMap(input && input.headers), query: cleanMap(input && input.query) };
 }
 
 function maskKey(key) {
@@ -83,6 +91,8 @@ class ProviderStore {
             source: typeof item.source === 'string' ? item.source : 'manual',
             baseUrl: typeof item.baseUrl === 'string' ? item.baseUrl : '',
             key,
+            model: typeof item.model === 'string' ? item.model : '',
+            reasoningEffort: typeof item.reasoningEffort === 'string' ? item.reasoningEffort : '',
             headers: util.isPlainObject(options.headers) ? options.headers : {},
             query: util.isPlainObject(options.query) ? options.query : {},
           });
@@ -148,6 +158,8 @@ class ProviderStore {
       source: p.source,
       baseUrl: p.baseUrl,
       key: this._encryptKey(p.key),
+      model: p.model || '',
+      reasoningEffort: p.reasoningEffort || '',
       encryptedOptions: this._encryptKey(JSON.stringify({ headers: p.headers || {}, query: p.query || {} })),
     }));
     util.writeJsonAtomic(this.providersFile, { version: 2, defaultProviderId, providers: out });
@@ -191,6 +203,8 @@ class ProviderStore {
       source: 'manual',
       baseUrl: v.baseUrl,
       key: v.apiKey,
+      model: v.model,
+      reasoningEffort: v.reasoningEffort,
       headers: v.headers,
       query: v.query,
     };
@@ -205,6 +219,8 @@ class ProviderStore {
       name: patch && patch.name !== undefined ? patch.name : provider.name,
       baseUrl: patch && patch.baseUrl !== undefined ? patch.baseUrl : provider.baseUrl,
       apiKey: patch && typeof patch.apiKey === 'string' && patch.apiKey.trim() ? patch.apiKey : provider.key,
+      model: patch && patch.model !== undefined ? patch.model : provider.model,
+      reasoningEffort: patch && patch.reasoningEffort !== undefined ? patch.reasoningEffort : provider.reasoningEffort,
       headers: patch && patch.headers !== undefined ? patch.headers : provider.headers,
       query: patch && patch.query !== undefined ? patch.query : provider.query,
     };
@@ -217,7 +233,8 @@ class ProviderStore {
 
   _stageProvider(next, previous, v) {
     if (this.isBusy(previous.id)) throw new Error('供应商正在使用中');
-    const p = { ...previous, name: v.name, baseUrl: v.baseUrl, key: v.apiKey, headers: v.headers, query: v.query };
+    const p = { ...previous, name: v.name, baseUrl: v.baseUrl, key: v.apiKey,
+      model: v.model, reasoningEffort: v.reasoningEffort, headers: v.headers, query: v.query };
     const index = next.findIndex((item) => item.id === p.id);
     if (index < 0) next.push(p); else next[index] = p;
     return p;
@@ -302,6 +319,8 @@ class ProviderStore {
         baseUrl: p.baseUrl,
         host,
         wireApi: p.wireApi || '',
+        model: p.model || '',
+        reasoningEffort: p.reasoningEffort || '',
         maskedKey: masked,
         isOriginal: p.id === ORIGINAL_ID,
         isDefault: p.id === this.defaultProviderId,

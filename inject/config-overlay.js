@@ -165,6 +165,7 @@ function parseCcSwitchProvider(settingsConfig, envMap) {
   const baseUrl = def && typeof def.base_url === 'string' ? def.base_url.trim() : '';
   const wireApi = def ? (normalizeWireApi(def.wire_api) || 'responses') : '';
   const model = typeof config.model === 'string' ? config.model.trim() : '';
+  const reasoningEffort = typeof config.model_reasoning_effort === 'string' ? config.model_reasoning_effort.trim() : '';
   const authKey = typeof auth.OPENAI_API_KEY === 'string' ? auth.OPENAI_API_KEY.trim() : '';
   const hasChatGptAuth = typeof auth.auth_mode === 'string' && auth.auth_mode.toLowerCase().includes('chatgpt');
   if (!baseUrl) {
@@ -183,6 +184,7 @@ function parseCcSwitchProvider(settingsConfig, envMap) {
     baseUrl,
     wireApi,
     model,
+    reasoningEffort,
     key,
     headers: stringMap(def.http_headers),
     query: stringMap(def.query_params),

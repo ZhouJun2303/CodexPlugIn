@@ -23,6 +23,19 @@ function normalizedHeaders(headers) {
   return Object.fromEntries(Object.entries(headers || {}).map(([k, v]) => [k.toLowerCase(), v]));
 }
 
+function normalizedOverrides(provider) {
+  return {
+    model: typeof provider?.model === 'string' ? provider.model.trim() : '',
+    reasoningEffort: typeof provider?.reasoningEffort === 'string' ? provider.reasoningEffort.trim() : '',
+  };
+}
+
+function sameOverrides(provider, item) {
+  const a = normalizedOverrides(provider);
+  const b = normalizedOverrides(item);
+  return a.model === b.model && a.reasoningEffort === b.reasoningEffort;
+}
+
 // Compare the actual request settings in the main process. Never match on
 // the hostname, display name or masked key alone.
 function sameProvider(provider, item) {
@@ -69,13 +82,14 @@ function previewRows(store, rows) {
     const match = parsed.importable && providers.find((p) => sameProvider(p, parsed));
     const matchesOriginal = !!match && match.id === ORIGINAL_ID;
     const changed = !!existing && !!parsed.importable &&
-      (!sameProvider(existing, parsed) || (!matchesOriginal && existing.name !== name));
+      (!sameProvider(existing, parsed) || !sameOverrides(existing, parsed) || (!matchesOriginal && existing.name !== name));
     items.push({
       id,
       persistentId,
       name,
       baseUrl: parsed.baseUrl || '',
       model: parsed.model || '',
+      reasoningEffort: parsed.reasoningEffort || '',
       wireApi: parsed.wireApi || '',
       importable: !!parsed.importable,
       reason: parsed.reason || '',
@@ -103,6 +117,7 @@ function publicPreview(result) {
       name: it.name,
       baseUrl: it.baseUrl,
       model: it.model,
+      reasoningEffort: it.reasoningEffort,
       wireApi: it.wireApi,
       importable: it.importable,
       reason: it.reason,
@@ -152,6 +167,8 @@ function importItems(store, ids, items) {
       name: item.name,
       baseUrl: item.baseUrl,
       apiKey: item.key,
+      model: item.model,
+      reasoningEffort: item.reasoningEffort,
       headers: item.headers,
       query: item.query,
       source: 'ccswitch:' + item.id,
