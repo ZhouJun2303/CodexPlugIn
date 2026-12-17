@@ -22,16 +22,19 @@ function installUiHooks(options) {
     } catch { return false; }
   }
 
-  function inject(wc) {
+  async function inject(wc) {
     if (!wc || wc.isDestroyed()) return;
     if (!trusted(wc)) return;
     let source;
     try { source = getUiScript(); } catch (e) { log('read ui script failed', e.message); return; }
-    wc.executeJavaScript(source, false).then(() => {
+    try {
+      await wc.executeJavaScript(source, false);
       log('ui injected into window', wc.id);
-    }).catch((e) => {
+      return true;
+    } catch (e) {
       log('ui inject failed', wc.id, (e && e.message) || String(e));
-    });
+      return false;
+    }
   }
 
   async function tick() {
@@ -51,7 +54,9 @@ function installUiHooks(options) {
         if (!drained || !trusted(wc)) return;
         const state = buildState(entry);
         const arg = JSON.stringify(state);
+        if (!drained.needsApply && !drained.actions?.length && arg === entry.lastState) return;
         await wc.executeJavaScript(`window.__codexPluginApply && window.__codexPluginApply(${arg})`, false);
+        entry.lastState = arg;
       } catch (_) {
         // Page navigating/closed; next event or tick handles it.
       } finally {
@@ -69,15 +74,20 @@ function installUiHooks(options) {
         if (!['window', 'browserView'].includes(type)) return;
         const entry = { id: wc.id, wc, threadId: '', busy: false };
         attached.set(wc.id, entry);
-        wc.on('dom-ready', () => { if (attached.has(wc.id)) inject(wc); });
-        wc.on('did-finish-load', () => { if (attached.has(wc.id)) inject(wc); });
+        wc.on('dom-ready', () => {
+          entry.lastState = null;
+          if (attached.has(wc.id)) entry.injection = inject(wc);
+        });
+        wc.on('did-finish-load', async () => {
+          if (!(await entry.injection) && attached.has(wc.id)) entry.injection = inject(wc);
+        });
         wc.on('destroyed', () => { attached.delete(wc.id); log('window detached', wc.id); });
         log('window attached', wc.id, type);
       } catch (e) {
         log('attach window failed', e.message);
       }
     });
-    timer = setInterval(() => { tick().catch((e) => log('ui tick failed', e.message)); }, 500);
+    timer = setInterval(() => tick().catch((e) => log('ui tick failed', e.message)), 500);
     if (timer.unref) timer.unref();
   }
 

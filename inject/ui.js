@@ -104,7 +104,7 @@
   // ---------- sidebar entry ----------
   var entryEl = null;
   var entryBadge = null;
-  var entryLabel = null;
+  var entryAnchor = null;
 
   function findPluginsItem() {
     var root = document.querySelector('[data-sidebar-navigation-root]') || document;
@@ -184,8 +184,10 @@
     try {
       mountLayer();
       if (!lightStyle.isConnected) (document.head || document.documentElement).appendChild(lightStyle);
-      var plugins = findPluginsItem();
+      var plugins = entryEl && entryEl.isConnected && entryAnchor && entryAnchor.nextElementSibling === entryEl
+        ? entryAnchor : findPluginsItem();
       if (!plugins) return;
+      entryAnchor = plugins;
       if (!entryEl) {
         var built = buildEntry(plugins);
         entryEl = built.node;
@@ -244,6 +246,7 @@
   function detectThread() {
     // A client-new-thread UUID is a UI identity, not a request/rollout ID.
     var pending = { id: '', pending: true };
+    var remote = { id: '', pending: true, remote: true };
     var draft = { id: '', title: '' };
     var result = { id: '', clientThreadId: '', title: '' };
     function add(key) {
@@ -253,8 +256,13 @@
       return true;
     }
     try {
+      // Even the silent loading state has a hidden marker. The old composer
+      // and sidebar selection can still be mounted during this transition.
+      if (document.querySelector('[data-thread-opening-pending]')) return pending;
       var route = String(location.pathname || '') + String(location.hash || '');
       var match = /(?:^|[/#])local\/([^/?#]+)/i.exec(route);
+      var hostParam = /[?&]hostId=([^&#]+)/.exec(String(location.search || '') + String(location.hash || ''));
+      if (hostParam && decodeURIComponent(hostParam[1]) !== 'local') return remote;
       var isDraft = /(?:^|[/#])(?:local\/)?(?:new|home|draft|new-conversation|panel-new-conversation)\/?(?:[?#]|$)/i.test(route);
       if (match && !isDraft && !add(threadKey(decodeURIComponent(match[1])))) return pending;
 
@@ -277,19 +285,31 @@
         if (!key) { if (raw) unknown = true; continue; }
         if (!add(key)) return pending;
       }
-      if ((homeVisible || isDraft) && !history && !result.id && (!match || isDraft)) return draft;
-      if (document.querySelector('[data-thread-opening-pending]')) return pending;
+      if (unknown) return pending;
+      if ((homeVisible || isDraft) && !history && !result.id && (!match || isDraft)) {
+        return result.clientThreadId ? result : draft;
+      }
       if (isDraft && (result.id || history)) return pending;
 
-      var rows = document.querySelectorAll('[data-app-action-sidebar-thread-id]');
+      // Only active/selected rows and rows matching the visible composer can
+      // contribute. Avoid reading every attribute of every virtualized row.
+      var filters = ['[data-app-action-sidebar-thread-active="true"]', '[aria-current="page"]', '[data-active="true"]',
+        '[data-app-action-sidebar-thread-selected="true"]', '[aria-selected="true"]', '[data-selected="true"]'];
+      for (var identity of [result.id, result.clientThreadId]) {
+        if (!identity) continue;
+        filters.push('[data-app-action-sidebar-thread-id$="' + identity + '" i]', '[data-sidebar-archive-thread-id$="' + identity + '" i]');
+      }
+      var rows = document.querySelectorAll('[data-app-action-sidebar-thread-id]:is(' + filters.join(',') + ')');
       var active = new Map(), selected = new Map();
       for (var row of rows) {
         var kind = row.getAttribute('data-app-action-sidebar-thread-kind');
+        var hostId = row.getAttribute('data-app-action-sidebar-thread-host-id');
         var isActive = row.getAttribute('data-app-action-sidebar-thread-active') === 'true' ||
           row.getAttribute('aria-current') === 'page' || row.getAttribute('data-active') === 'true';
         var rowKey = threadKey(row.getAttribute('data-app-action-sidebar-thread-id'));
         var archived = threadKey(row.getAttribute('data-sidebar-archive-thread-id'));
-        if ((kind && kind !== 'local') || (!rowKey && !archived)) {
+        if ((hostId && hostId !== 'local') || (kind && kind !== 'local') || (!rowKey && !archived)) {
+          if (isActive && hostId && hostId !== 'local') return remote;
           if (isActive) unknown = true;
           continue;
         }
@@ -326,7 +346,7 @@
     if (!state || state.pending || info.pending) return false;
     if (info.clientThreadId && info.clientThreadId !== state.clientThreadId) return false;
     if (info.id) return info.id === state.threadId;
-    return info.clientThreadId ? !!state.threadId || (state.clientDraft && !info.hasMessages) : !state.threadId;
+    return info.clientThreadId ? !!state.threadId || (state.clientDraft && !info.hasMessages) : !state.threadId && !state.clientThreadId;
   }
 
   // ---------- panel rendering ----------
@@ -402,7 +422,7 @@
     if (!isDefault) {
       actions.push('<button class="cp-btn' + (st.threadId ? '' : ' primary') + '" data-cp-action="set-default-provider" data-id="' + esc(p.id) + '" title="之后新建的对话默认使用该供应商">设为新对话默认</button>');
     }
-    if (!p.isOriginal) {
+    if (!p.isOriginal && p.source !== 'config') {
       actions.push('<button class="cp-btn" data-cp-action="edit-provider" data-id="' + esc(p.id) + '">编辑</button>');
       actions.push('<button class="cp-btn danger" data-cp-action="delete-provider" data-id="' + esc(p.id) + '">删除</button>');
     }
@@ -731,7 +751,7 @@
     var pid = target.getAttribute('data-cp-quick-provider');
     if (!pid) return;
     var st = state || {};
-    if (pid === st.pendingProviderId || (effectiveProviderId(st) === pid && !st.pendingProviderId)) return;
+    if (effectiveProviderId(st) === pid ? !st.pendingProviderId : pid === st.pendingProviderId) return;
     var provider = findProvider(st, pid);
     if (!provider) { showToast('目标供应商不存在'); return; }
     toggleQuick(false);
@@ -1068,6 +1088,11 @@
   window.__codexPluginDrain = function () {
     var actions = outbox.splice(0, outbox.length);
     var info = detectThread();
+    var needsApply = !state || !!saving || !!actions.length || ui.threadTitle !== info.title;
+    if (!entryEl || !entryEl.isConnected || !entryAnchor || entryAnchor.nextElementSibling !== entryEl ||
+        !host.isConnected || !lightStyle.isConnected) ensureEntry();
+    var theme = isDarkTheme() ? 'dark' : 'light';
+    if (layer.getAttribute('data-theme') !== theme) layer.setAttribute('data-theme', theme);
     if (saving === 'queued') saving = 'sent';
     if (!sameSelection(info)) {
       actions = actions.filter(function (a) {
@@ -1076,7 +1101,7 @@
     }
     ui.threadTitle = info.title;
     return { threadId: info.id, clientThreadId: info.clientThreadId || '', hasMessages: !!info.hasMessages,
-      pending: !!info.pending, actions: actions,
+      pending: !!info.pending, remote: !!info.remote, actions: actions, needsApply: needsApply,
       ccOpen: ui.panelOpen && ui.ccOpen && !info.pending,
       ccRevision: state && state.ccSwitch ? state.ccRevision : null };
   };
@@ -1093,8 +1118,6 @@
     else if (!next.ccSwitch && state && next.ccRevision === state.ccRevision) next.ccSwitch = state.ccSwitch;
     state = next;
     try {
-      mountLayer();
-      layer.setAttribute('data-theme', isDarkTheme() ? 'dark' : 'light');
       ensureEntry();
       renderHud();
       renderQuick(false);
@@ -1109,17 +1132,7 @@
     }
   };
 
-  // ---------- observers ----------
-  var ensureScheduled = false;
-  function scheduleEnsure() {
-    if (ensureScheduled) return;
-    ensureScheduled = true;
-    setTimeout(function () { ensureScheduled = false; ensureEntry(); }, 60);
-  }
-  try {
-    new MutationObserver(scheduleEnsure).observe(document.documentElement, { childList: true, subtree: true });
-  } catch (_) { /* ignore */ }
-  setInterval(function () { ensureEntry(); }, 1500);
+  // The existing bridge tick repairs a remounted sidebar. Observing the entire
+  // document here would also react to every streaming message.
   ensureEntry();
-  mountLayer();
 })();

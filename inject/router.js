@@ -30,7 +30,8 @@ function extractRequest(headers, identities) {
   const candidates = explicit.length ? explicit : [h.session_id ?? h['session-id']];
   let thread = '';
   for (const value of candidates) {
-    const id = canonicalThreadId(value) || (clientThreadId(value) && identities?.lookup(value));
+    // A draft may have been persisted since the last renderer tick.
+    const id = canonicalThreadId(value) || (clientThreadId(value) && identities?.lookup(value, true));
     if (!id || (thread && id !== thread)) return { threadId: '' };
     thread = id;
   }

@@ -41,7 +41,7 @@ function preview(store, dbPath) {
   try {
     // better-sqlite3 ships inside app.asar (node_modules/better-sqlite3).
     const Database = require('better-sqlite3');
-    const db = new Database(file, { readonly: true, fileMustExist: true });
+    const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 100 });
     try {
       rows = db.prepare("SELECT id, name, settings_config FROM providers WHERE app_type='codex' ORDER BY COALESCE(sort_index,999999), created_at").all();
     } finally {
@@ -131,21 +131,23 @@ function providerView(store, ccPreview, threadId) {
       p.mergedCcSwitch = true;
     }
   }
-  return { providers, defaultProviderId, bindingProviderId: displayId(store.getBinding(threadId)) };
+  return { providers, defaultProviderId, bindingProviderId: displayId(store.getBinding(threadId)),
+    pendingProviderId: displayId(store.pendingSwitches[threadId]?.providerId || '') };
 }
 
 function importItems(store, ids, items) {
   const wanted = new Set((ids || []).map(String));
-  let imported = 0;
+  const batch = [];
+  const staged = new Map(store.providers.map(p => [p.id, p]));
   let skipped = 0;
   for (const item of items) {
     if (!wanted.has(item.id)) continue;
     // A previous selection in the same batch may already have added this provider.
-    if (!item.selectable || (!item.changed && store.providers.some((p) => sameProvider(p, item)))) {
+    if (!item.selectable || (!item.changed && [...staged.values()].some((p) => sameProvider(p, item)))) {
       skipped++;
       continue;
     }
-    store.upsertImported({
+    batch.push({
       id: item.persistentId,
       name: item.name,
       baseUrl: item.baseUrl,
@@ -154,9 +156,11 @@ function importItems(store, ids, items) {
       query: item.query,
       source: 'ccswitch:' + item.id,
     });
-    imported++;
+    staged.set(item.persistentId, { ...item, kind: 'api_key' });
   }
-  return { imported, skipped };
+  // Validate the entire selection before encrypting and replacing the file once.
+  store.upsertImportedBatch(batch);
+  return { imported: batch.length, skipped };
 }
 
 function importSelected(store, ids, dbPath) {

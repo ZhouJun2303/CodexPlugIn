@@ -289,6 +289,10 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(view.defaultProviderId, '__original__');
     assert.strictEqual(store.defaultProviderId, 'cc:one');
     assert.strictEqual(router.resolveRoute(store, { session_id: thread }).providerId, 'cc:one');
+    store.bindThread(thread, '__original__');
+    store.bindThread(thread, 'cc:one', 'turn-1');
+    assert.strictEqual(ccswitch.providerView(store, null, thread).pendingProviderId, '__original__');
+    store.bindThread(thread, 'cc:one');
 
     // A changed CC Switch key must be offered as an update, never silently applied.
     const update = ccswitch.previewRows(store, [ccRow('one', url, 'key-b')]);
@@ -300,6 +304,29 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(store.getProvider('cc:one').key, 'key-b');
     assert.strictEqual(original.key, 'key-a');
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('ccswitch: a batch encrypts once per field and a bad selection cannot partially commit', () => {
+    const dir = tmpDir('cc-batch');
+    try {
+      let encryptions = 0;
+      const safeStorage = {
+        isEncryptionAvailable: () => true,
+        encryptString: text => { encryptions++; return Buffer.from(text); },
+        decryptString: bytes => bytes.toString(),
+      };
+      const store = new ProviderStore({ dataDir: dir, safeStorage });
+      const rows = Array.from({ length: 20 }, (_, i) => ccRow(String(i), 'https://p' + i + '.example', 'key-' + i));
+      const { items } = ccswitch.previewRows(store, rows);
+      const ids = rows.map(row => row.id);
+      const invalid = [...items.slice(0, -1), { ...items.at(-1), baseUrl: 'not a url' }];
+      assert.throws(() => ccswitch.importItems(store, ids, invalid), /http/);
+      assert.strictEqual(store.providers.length, 0);
+      assert.strictEqual(fs.existsSync(store.providersFile), false);
+      assert.deepStrictEqual(ccswitch.importItems(store, ids, items), { imported: 20, skipped: 0 });
+      assert.strictEqual(encryptions, 40);
+      assert.deepStrictEqual(new ProviderStore({ dataDir: dir, safeStorage }).providers, store.providers);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
   await test('util: stale temp resource paths in config are repaired', () => {
@@ -447,6 +474,12 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual((await fetch(url, { method: 'POST', body: '{}' })).status, 409);
     assert.strictEqual((await call(threadA, { 'x-codex-thread-id': threadB })).status, 409);
     assert.strictEqual(seen.length, 2, 'unattributed and conflicting requests never reach either provider');
+    orig.headers['x-extra'] = 'bad\nprivate-value';
+    const invalid = await call(threadA);
+    assert.strictEqual(invalid.status, 502);
+    assert.doesNotMatch(invalid.body, /private-value/);
+    assert.strictEqual(seen.length, 2);
+    assert.strictEqual((await call(threadB)).status, 200, 'invalid upstream headers must not take down other conversations');
 
     const bad = await new Promise((resolve) => {
       const req = http.request({ host: '127.0.0.1', port: gwPort, path: '/wrong/responses', method: 'POST' }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
@@ -705,6 +738,8 @@ experimental_bearer_token = "sk-second"
     assert.ok(Math.abs(m.average(t0 + 30000) - 10) < 0.001);
     // Second turn adds 100 tokens over 10s -> overall 350 tokens / 35s = 10 tok/s.
     m.accept(ev('task_started', { turn_id: 'turn2' }, 40000));
+    m.accept(ev('token_count', { turn_id: 'turn1', info: { last_token_usage: { output_tokens: 500 } } }, 42000));
+    assert.strictEqual(m.sampled, false, 'delayed samples from another turn are ignored');
     m.accept(ev('token_count', { info: { total_token_usage: { output_tokens: 100 }, last_token_usage: { output_tokens: 100 } } }, 50000));
     assert.ok(Math.abs(m.average(t0 + 50000) - 10) < 0.001, 'average across turns');
     m.accept(ev('task_complete', { turn_id: 'turn2' }, 50000));
@@ -748,6 +783,57 @@ experimental_bearer_token = "sk-second"
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  await test('speed: skip cold rollouts, handle resume and release idle watches', () => {
+    const dir = tmpDir('speed-idle');
+    const meter = new SpeedMeter(dir);
+    const now = Date.now();
+    const folder = meter._folders(now)[0];
+    const thread = '11111111-2222-3333-4444-555555555555';
+    const file = path.join(folder, 'rollout-test-' + thread + '.jsonl');
+    const event = (type, t, extra = {}) => JSON.stringify({
+      timestamp: new Date(t).toISOString(), type: 'event_msg', payload: { type, ...extra },
+    }) + '\n';
+    const originalRead = fs.readSync, originalStat = fs.statSync;
+    let bytes = 0, stats = 0;
+    try {
+      fs.mkdirSync(folder, { recursive: true });
+      const old = now - 3600000;
+      fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n' +
+        event('task_started', old - 5000) + event('token_count', old, { info: { last_token_usage: { output_tokens: 120 } } }) +
+        event('task_complete', old));
+      fs.utimesSync(file, old / 1000, old / 1000);
+      fs.readSync = (...args) => { const n = originalRead(...args); bytes += n; return n; };
+      fs.statSync = (name, ...args) => { if (name === file) stats++; return originalStat(name, ...args); };
+      meter.start(60000);
+      for (let i = 1; i <= 10; i++) meter.poll(now + i * 1000);
+      assert.strictEqual(bytes, 0);
+      assert.strictEqual(stats, 1);
+      meter.watch(thread, now + 10000);
+      assert.strictEqual(meter.snapshot(now + 10000)[thread].avg, 24);
+      assert.strictEqual(meter.lastIndex, -Infinity, 'recent thread lookup does not walk the entire history');
+      const started = event('task_started', now + 11000, { turn_id: 'resume' });
+      const partial = event('token_count', now + 12000, { info: { last_token_usage: { output_tokens: 40 } } });
+      fs.appendFileSync(file, started + partial.slice(0, -1));
+      meter.poll(now + 12000);
+      assert.strictEqual(meter.snapshot(now + 12000)[thread].running, true);
+      bytes = 0;
+      meter.poll(now + 13000);
+      assert.strictEqual(bytes, 0, 'unchanged partial lines are not reread');
+      fs.appendFileSync(file, '\n' + event('task_complete', now + 14000));
+      assert.strictEqual(meter.refresh(thread, now + 14000).output, 40);
+      meter.poll(now + 700000);
+      assert.strictEqual(meter.watched.size, 0);
+      assert.strictEqual(meter.sessions.size, 0);
+      meter.stop();
+      assert.strictEqual(meter.folderWatchers.size, 0);
+    } finally {
+      fs.readSync = originalRead;
+      fs.statSync = originalStat;
+      meter.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   await test('ui: total sidebar speed, per-window HUD speed, drafts and ambiguous selection', () => {
     function renderer() {
       const nodes = {};
@@ -773,6 +859,7 @@ experimental_bearer_token = "sk-second"
       const document = Object.assign(element(), {
         createElement: element, documentElement: element(), createTextNode() {}, createTreeWalker: () => ({ nextNode: () => null }),
         querySelector(q) {
+          if (q.includes('data-thread-opening-pending') && state.loading) return { hidden: true };
           if (q.includes('data-composer-placement="home"') && state.home) return element();
           return q.includes('data-local-conversation-user-anchor') && state.existing ? {} : null;
         },
@@ -829,6 +916,11 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(render(left).threadId, '');
     assert.strictEqual(render(left).pending, false);
     assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
+    left.state.loading = true;
+    assert.strictEqual(render(left).pending, true, 'silent loading takes precedence over the old home composer');
+    left.state.loading = false;
+    left.state.composer[0]['data-above-composer-conversation-id'] = 'client-new-thread:' + b;
+    assert.strictEqual(render(left).clientThreadId, 'client-new-thread:' + b, 'home drafts must retain their identity');
     left.state.home = false;
     for (const key of ['new-conversation', 'panel-new-conversation']) {
       left.state.composer = [Object.assign(left.element(), { 'data-above-composer-conversation-id': key })];
@@ -843,6 +935,13 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(alias.clientThreadId, client);
     left.state.rows[0]['data-sidebar-archive-thread-id'] = a;
     assert.strictEqual(render(left).threadId, a);
+    left.state.rows[0]['data-app-action-sidebar-thread-host-id'] = 'ssh:remote';
+    assert.strictEqual(render(left).pending, true, 'nonlocal hosts can also have kind=local');
+    left.state.rows[0]['data-app-action-sidebar-thread-host-id'] = 'local';
+    right.location.search = '?hostId=remote';
+    assert.strictEqual(render(right).pending, true);
+    right.location.search = '?hostId=local';
+    assert.strictEqual(render(right).threadId, b);
     left.state.composer = [Object.assign(left.element(), {
       'data-above-composer-conversation-id': a, getClientRects: () => [], closest: () => left.element(),
     })];
@@ -1077,10 +1176,20 @@ experimental_bearer_token = "sk-second"
         '"\nexperimental_bearer_token = "key-' + (i ? 'B' : 'A') + '"\n').join(''));
       const db = new DatabaseSync(path.join(home, '.codex-global-state.sqlite'));
       try {
-        db.exec('CREATE TABLE settings (key TEXT, value TEXT)');
-        const insert = db.prepare('INSERT INTO settings VALUES (?, ?)');
+        db.exec('PRAGMA journal_mode=WAL; CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,key)) WITHOUT ROWID');
+        const insert = db.prepare("INSERT INTO settings VALUES ('atom', ?, ?)");
         insert.run('draft-thread-identities-v1', JSON.stringify({ 'new-conversation': draft }));
+        const aliases = new ThreadIdentities(home);
+        let reads = 0;
+        const refresh = aliases.refresh.bind(aliases);
+        aliases.refresh = () => { reads++; refresh(); };
+        assert.strictEqual(aliases.lookup(client), '');
+        aliases.lastCheck = -Infinity;
+        assert.strictEqual(aliases.lookup(client), '');
+        assert.strictEqual(reads, 1, 'a stable draft does not keep reopening SQLite');
         insert.run('thread-client-id-v1:local%3A' + thread, JSON.stringify(client));
+        assert.strictEqual(router.extractThreadId({ session_id: client }, aliases), thread, 'first request sees the newly persisted mapping');
+        assert.strictEqual(reads, 2);
         assert.strictEqual(new ThreadIdentities(home).lookup(client), thread);
         insert.run('client-thread-bindings-v1', JSON.stringify({ [client]: other }));
         assert.strictEqual(new ThreadIdentities(home).lookup(client), null, 'conflicting maps fail closed');
@@ -1282,6 +1391,44 @@ experimental_bearer_token = "sk-second"
         wc.emit('dom-ready');
       }
       assert.deepStrictEqual(calls, ['app://-/index.html']);
+    } finally { hooks.stop(); }
+  });
+
+  await test('ui: inject once per load, skip identical idle pushes and acknowledge actions', async () => {
+    const { installUiHooks } = require('../inject/ui-inject');
+    const EventEmitter = require('node:events');
+    const app = new EventEmitter();
+    let tick, scripts = 0, applies = 0;
+    const drained = { threadId: '', actions: [] };
+    const wc = Object.assign(new EventEmitter(), {
+      id: 1, getType: () => 'window', getURL: () => 'app://-/index.html', isDestroyed: () => false,
+      async executeJavaScript(source) {
+        if (source === 'demo') scripts++;
+        else if (source.includes('__codexPluginDrain')) return drained;
+        else if (source.includes('__codexPluginApply')) applies++;
+      },
+    });
+    const hooks = installUiHooks({ app, log() {}, getUiScript: () => 'demo', onDrain() {}, buildState: () => ({ v: 2 }) });
+    const original = global.setInterval;
+    try {
+      global.setInterval = fn => { tick = fn; return {}; };
+      hooks.install();
+    } finally { global.setInterval = original; }
+    try {
+      app.emit('web-contents-created', null, wc);
+      wc.emit('dom-ready');
+      wc.emit('did-finish-load');
+      for (let i = 0; i < 5; i++) await tick();
+      assert.strictEqual(scripts, 1);
+      assert.strictEqual(applies, 1);
+      drained.actions = [{ type: 'setPrefs' }];
+      await tick();
+      assert.strictEqual(applies, 2);
+      drained.actions = [];
+      wc.emit('dom-ready');
+      await tick();
+      assert.strictEqual(scripts, 2);
+      assert.strictEqual(applies, 3);
     } finally { hooks.stop(); }
   });
 

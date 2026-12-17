@@ -209,22 +209,28 @@ class ProviderStore {
       query: patch && patch.query !== undefined ? patch.query : provider.query,
     };
     const v = validateProviderInput(merged, { requireKey: true });
-    return this._replace(provider, v);
+    const next = this.providers.slice();
+    const updated = this._stageProvider(next, provider, v);
+    this.saveProviders(next);
+    return updated;
   }
 
-  _replace(previous, v) {
+  _stageProvider(next, previous, v) {
     if (this.isBusy(previous.id)) throw new Error('供应商正在使用中');
     const p = { ...previous, name: v.name, baseUrl: v.baseUrl, key: v.apiKey, headers: v.headers, query: v.query };
-    const next = this.providers.slice();
     const index = next.findIndex((item) => item.id === p.id);
     if (index < 0) next.push(p); else next[index] = p;
-    this.saveProviders(next);
     return p;
   }
 
-  upsertImported(input) {
-    const v = validateProviderInput(input, { requireKey: true });
-    return this._replace({ id: input.id, kind: 'api_key', source: input.source || 'ccswitch' }, v);
+  upsertImportedBatch(inputs) {
+    if (!inputs.length) return;
+    const next = this.providers.slice();
+    for (const input of inputs) {
+      const v = validateProviderInput(input, { requireKey: true });
+      this._stageProvider(next, { id: input.id, kind: 'api_key', source: input.source || 'ccswitch' }, v);
+    }
+    this.saveProviders(next);
   }
 
   deleteProvider(id) {

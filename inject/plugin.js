@@ -273,10 +273,10 @@ function start() {
     state.ccRevision++;
   }
 
-  function snapshot() {
-    const all = speed ? speed.snapshot() : {};
+  function snapshot(selected = '') {
+    const all = speed ? speed.snapshot(Date.now(), selected) : {};
     for (const id of gateway.activeThreads()) {
-      all[id] = { ...all[id], running: true };
+      if (!all[id]?.running) all[id] = { ...all[id], running: true, sampled: false, rate: 0 };
     }
     return all;
   }
@@ -291,14 +291,16 @@ function start() {
         entry.switchError = err.message;
       }
     }
-    const speeds = snapshot();
+    const speeds = snapshot(threadId);
     let binding = '';
+    let pendingProviderId = '';
     let defaultProviderId = ORIGINAL_ID;
     let providers = [];
     if (store) {
       if (entry.ccOpen && !state.ccPreview) cachePreview(ccswitch.preview(store));
       const view = ccswitch.providerView(store, state.ccPreview, threadId);
       binding = view.bindingProviderId;
+      pendingProviderId = view.pendingProviderId;
       defaultProviderId = view.defaultProviderId;
       providers = view.providers;
     }
@@ -309,13 +311,12 @@ function start() {
     return {
       v: 2,
       pending: !!entry.pending,
-      ts: Date.now(),
       threadId,
       clientThreadId: entry.clientThreadId || '',
       clientDraft: !!entry.clientDraft,
       selectionError: entry.selectionError || '',
       bindingProviderId: binding || '',
-      pendingProviderId: store?.pendingSwitches[threadId]?.providerId || '',
+      pendingProviderId,
       defaultProviderId,
       providers,
       speed: speedFor,
@@ -345,7 +346,7 @@ function start() {
     const direct = canonicalThreadId(entry.threadId);
     entry.clientThreadId = client;
     entry.clientDraft = false;
-    entry.selectionError = '';
+    entry.selectionError = drained.remote ? '仅支持切换本机对话的供应商' : '';
     if ((drained.clientThreadId && !client) || (entry.threadId && !direct)) entry.pending = true;
     entry.threadId = direct;
     if (client && !entry.pending) {
@@ -398,7 +399,10 @@ function start() {
         }
         const previous = s.pendingSwitches[thread];
         const priorProvider = s.getBinding(thread) || s.defaultProviderId;
-        s.bindThread(thread, providerId, busy ? meter.turnId : '');
+        // A merged CC Switch copy is displayed as the original. Cancelling
+        // a pending switch must retain the actual provider stored for this chat.
+        const cancel = previous && providerId === ccswitch.providerView(s, state.ccPreview, thread).bindingProviderId;
+        s.bindThread(thread, cancel ? priorProvider : providerId, busy ? meter.turnId : '');
         if (s.pendingSwitches[thread]) {
           setNotice('已保存，本轮结束或停止后切换到「' + providerName(s.pendingSwitches[thread].providerId) + '」');
           break;

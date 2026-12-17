@@ -42,6 +42,16 @@ class ThreadIdentities {
     this.aliases = new Map();
     this.drafts = new Set();
     this.lastRead = -Infinity;
+    this.lastCheck = -Infinity;
+  }
+
+  // Codex may commit to the WAL without touching the main database file.
+  // An idle draft should not reopen SQLite and parse every binding twice a second.
+  fingerprint() {
+    return [this.file, this.file + '-wal'].map(file => {
+      const stat = fs.statSync(file, { throwIfNoEntry: false });
+      return stat ? [stat.ino, stat.size, stat.mtimeMs].join(':') : '-';
+    }).join('/');
   }
 
   // Mirror Codex's client-thread-bindings-v1 lookup and its reverse-key
@@ -85,9 +95,17 @@ class ThreadIdentities {
     const key = clientThreadId(client);
     if (!key) return '';
     const now = Date.now();
-    if (force || now - this.lastRead >= (this.aliases.get(key) ? 30000 : 400)) {
-      this.lastRead = now;
-      try { this.refresh(); this.failed = false; } catch (err) {
+    if (force || (now - this.lastCheck >= 400 && (!this.aliases.get(key) || this.failed || now - this.lastRead >= 30000))) {
+      this.lastCheck = now;
+      try {
+        const stamp = this.fingerprint();
+        if (force || this.failed || stamp !== this.stamp || now - this.lastRead >= 30000) {
+          this.refresh();
+          this.stamp = stamp;
+          this.lastRead = now;
+          this.failed = false;
+        }
+      } catch (err) {
         if (!this.failed) log('thread identity lookup failed', err.code || err.message);
         this.failed = true;
       }

@@ -5,6 +5,10 @@ const path = require('path');
 const { log } = require('./util');
 const { canonicalThreadId } = require('./thread-identity');
 
+const ACTIVE_MS = 10 * 60 * 1000;
+const RESCAN_MS = 30 * 1000;
+const BLOCK_SIZE = 4 * 1024 * 1024;
+
 function readTokens(usage) {
   if (!usage || typeof usage !== 'object') return null;
   const v = usage.output_tokens;
@@ -33,6 +37,7 @@ class TurnMeter {
     const end = Math.max(this.started, Number.isFinite(at) ? at : (this.lastEvent || this.started));
     this.completedTokens += this.output;
     this.completedMs += Math.max(0, end - this.started);
+    this.intervals = [];
     this.finalized = true;
   }
 
@@ -72,6 +77,7 @@ class TurnMeter {
         }
         break;
       case 'token_count': {
+        if (id && this.turnId && id !== this.turnId) return;
         const info = p.info;
         if (!info || typeof info !== 'object') break;
         const total = readTokens(info.total_token_usage);
@@ -130,6 +136,9 @@ class SpeedMeter {
     this.watched = new Map();
     this.index = new Map();
     this.lastIndex = -Infinity;
+    this.lastScan = -Infinity;
+    this.folderWatchers = new Map();
+    this.changed = new Set();
     this.timer = null;
   }
 
@@ -165,12 +174,13 @@ class SpeedMeter {
 
   // Rollouts stay in the creation date folder when an old thread is resumed.
   watch(id, now = Date.now()) {
-    if (!id || this.watched.has(id)) return;
-    for (const [file, session] of this.sessions) {
-      if (session.id === id) { this.watched.set(id, file); return; }
+    if (!id) return;
+    let file = this.watched.get(id);
+    if (file) {
+      this.sessions.get(file).lastWatch = now;
+      return;
     }
-    if (now - this.lastIndex >= 30000) this.indexThreads(now);
-    let file = this.index.get(id);
+    file = this.index.get(id);
     // The first request can precede the next poll and the 30s history index.
     if (!file) {
       for (const dir of this._folders(now)) {
@@ -180,9 +190,17 @@ class SpeedMeter {
         if (name) { file = path.join(dir, name); break; }
       }
     }
+    if (!file && now - this.lastIndex >= RESCAN_MS) {
+      this.indexThreads(now);
+      file = this.index.get(id);
+    }
     if (!file) return;
     this._readFile(file, now);
-    if (this.sessions.get(file)?.id === id) this.watched.set(id, file);
+    const session = this.sessions.get(file);
+    if (session?.id === id) {
+      session.lastWatch = now;
+      this.watched.set(id, file);
+    }
   }
 
   // A stop or a new turn can land between the periodic poll and confirmation.
@@ -198,76 +216,127 @@ class SpeedMeter {
     return this.sessions.get(this.watched.get(id))?.owner || id;
   }
 
+  _watchFolder(folder) {
+    if (!this.timer || this.folderWatchers.has(folder)) return;
+    try {
+      const watcher = fs.watch(folder, { persistent: false }, (_, name) => {
+        if (!name) this.lastScan = -Infinity;
+        else if (/^rollout-[^/\\]+\.jsonl$/i.test(name)) this.changed.add(path.join(folder, name));
+      });
+      watcher.on('error', () => {
+        watcher.close();
+        this.folderWatchers.delete(folder);
+        this.lastScan = -Infinity;
+      });
+      this.folderWatchers.set(folder, watcher);
+    } catch { /* Periodic scans cover unavailable watchers. */ }
+  }
+
   poll(now = Date.now()) {
-    const seen = new Set();
-    for (const folder of this._folders(now)) {
-      let names;
-      try { names = fs.readdirSync(folder); } catch (_) { continue; }
-      for (const name of names) {
-        if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) continue;
-        const full = path.join(folder, name);
-        seen.add(full);
-        try { this._readFile(full, now); } catch (e) { log('speed read error', name, e.message); }
+    const folders = this._folders(now);
+    for (const [folder, watcher] of this.folderWatchers) {
+      if (!folders.includes(folder)) {
+        watcher.close();
+        this.folderWatchers.delete(folder);
       }
     }
-    for (const [id, full] of this.watched) {
-      if (seen.has(full)) continue;
-      if (!fs.existsSync(full)) { this.watched.delete(id); continue; }
-      seen.add(full);
-      try { this._readFile(full, now); } catch (e) { log('history read error', e.message); }
+    const files = this.changed;
+    this.changed = new Set();
+    const rescan = now - this.lastScan >= RESCAN_MS;
+    if (rescan) this.lastScan = now;
+    for (const folder of folders) {
+      if (!rescan && this.folderWatchers.has(folder)) continue;
+      let names;
+      try { names = fs.readdirSync(folder); } catch (_) { continue; }
+      this._watchFolder(folder);
+      for (const name of names) {
+        const match = /^rollout-.*-([0-9a-f-]{36})\.jsonl$/i.exec(name);
+        if (!match) continue;
+        const full = path.join(folder, name);
+        const id = match[1].toLowerCase();
+        if (rescan || this.index.get(id) !== full) files.add(full);
+        this.index.set(id, full);
+      }
     }
     for (const [full, session] of this.sessions) {
-      if (!seen.has(full) && now - session.lastSeen > 3600000) this.sessions.delete(full);
+      const active = session.meter?.running && now - session.meter.lastEvent <= ACTIVE_MS;
+      if (active || now - session.lastWatch < ACTIVE_MS || now - session.lastChange < RESCAN_MS) {
+        files.add(full);
+      } else if (now - session.lastChange >= ACTIVE_MS) {
+        this._forget(full);
+      }
+    }
+    for (const full of files) {
+      try { this._readFile(full, now, true); } catch (e) { log('speed read error', path.basename(full), e.message); }
     }
   }
 
-  _readFile(full, now) {
+  _forget(full) {
+    const id = this.sessions.get(full)?.id;
+    if (this.watched.get(id) === full) this.watched.delete(id);
+    this.sessions.delete(full);
+  }
+
+  _readFile(full, now, background = false) {
     let stat;
-    try { stat = fs.statSync(full); } catch (_) { return; }
+    try { stat = fs.statSync(full); } catch (e) {
+      if (e.code === 'ENOENT') {
+        this._forget(full);
+        const id = path.basename(full, '.jsonl').slice(-36).toLowerCase();
+        if (this.index.get(id) === full) this.index.delete(id);
+      }
+      return;
+    }
     let session = this.sessions.get(full);
+    const watchedId = session && this.watched.get(session.id) === full ? session.id : '';
+    const lastWatch = session?.lastWatch ?? -Infinity;
+    if (session && (stat.size < session.size || stat.ino !== session.ino ||
+        (stat.size === session.size && stat.mtimeMs !== session.mtime))) {
+      this._forget(full);
+      session = null;
+    }
     if (!session) {
-      session = { offset: 0, id: '', meter: null, lastSeen: now };
+      // Only an explicit selection or request needs a stale rollout's history.
+      if (background && !watchedId && now - stat.mtimeMs > ACTIVE_MS) return;
+      session = { offset: 0, id: '', meter: null, ino: stat.ino, lastWatch: -Infinity };
       this.sessions.set(full, session);
     }
-    session.lastSeen = now;
-    if (stat.size < session.offset) {
-      session.offset = 0;
-      session.skipLine = false;
-      session.id = '';
-      session.owner = '';
-      session.meter = null;
-    }
-    if (stat.size === session.offset) return;
+    if (stat.size === session.size && stat.mtimeMs === session.mtime) return;
+    session.lastChange = now;
     const fd = fs.openSync(full, 'r');
     try {
       let offset = session.offset;
       while (offset < stat.size) {
-        const length = Math.min(stat.size - offset, 4 * 1024 * 1024);
-        const buf = Buffer.alloc(length);
+        const length = Math.min(stat.size - offset, BLOCK_SIZE);
+        const buf = Buffer.allocUnsafe(length);
         const read = fs.readSync(fd, buf, 0, length, offset);
         if (read <= 0) break;
         const chunk = buf.subarray(0, read);
         const lastNewline = chunk.lastIndexOf(0x0a);
         if (lastNewline < 0) {
           // A huge attachment must not block all later token_count records.
-          if (read < 4 * 1024 * 1024) break;
+          if (read < BLOCK_SIZE) break;
           offset += read;
           session.skipLine = true;
           continue;
         }
-        const text = chunk.subarray(0, lastNewline + 1).toString('utf8');
         offset += lastNewline + 1;
-        let start = session.skipLine ? text.indexOf('\n') + 1 : 0;
+        let start = session.skipLine ? chunk.indexOf(0x0a) + 1 : 0;
         session.skipLine = false;
-        for (;;) {
-          const pos = text.indexOf('\n', start);
-          if (pos < 0) break;
-          const line = text.slice(start, pos).replace(/\r$/, '');
+        while (start <= lastNewline) {
+          const pos = chunk.indexOf(0x0a, start);
+          const line = chunk.subarray(start, pos);
           start = pos + 1;
           this._acceptLine(session, line);
         }
       }
       session.offset = offset;
+      session.size = stat.size;
+      session.mtime = stat.mtimeMs;
+      if (watchedId && session.id === watchedId) {
+        session.lastWatch = lastWatch;
+        this.watched.set(watchedId, full);
+      }
     } finally {
       fs.closeSync(fd);
     }
@@ -298,12 +367,13 @@ class SpeedMeter {
     try { session.meter.accept(JSON.parse(line)); } catch (_) { /* ignore malformed line */ }
   }
 
-  snapshot(now = Date.now()) {
+  snapshot(now = Date.now(), selected) {
     const out = {};
     for (const session of this.sessions.values()) {
       if (!session.meter || !session.id) continue;
       const m = session.meter;
-      const active = m.running && now - m.lastEvent <= 600000;
+      const active = m.running && now - m.lastEvent <= ACTIVE_MS;
+      if (selected !== undefined && !active && session.id !== selected) continue;
       out[session.id] = {
         rate: active ? m.rate(now) : 0,
         avg: m.average(now),
@@ -318,13 +388,17 @@ class SpeedMeter {
 
   start(intervalMs = 1000) {
     if (this.timer) return;
-    this.poll();
     this.timer = setInterval(() => { try { this.poll(); } catch (e) { log('speed poll error', e.message); } }, intervalMs);
     if (this.timer.unref) this.timer.unref();
+    this.lastScan = -Infinity;
+    this.poll();
   }
 
   stop() {
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    for (const watcher of this.folderWatchers.values()) watcher.close();
+    this.folderWatchers.clear();
+    this.changed.clear();
   }
 }
 

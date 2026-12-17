@@ -100,14 +100,23 @@ function createGateway(options) {
     headers['host'] = upstream.host;
 
     const lib = upstream.protocol === 'http:' ? http : https;
-    const upstreamReq = lib.request({
-      protocol: upstream.protocol,
-      hostname: upstream.hostname,
-      port: upstream.port || (upstream.protocol === 'http:' ? 80 : 443),
-      path: fullPath + query,
-      method: req.method,
-      headers,
-    }, (upstreamRes) => {
+    let upstreamReq;
+    try {
+      upstreamReq = lib.request({
+        protocol: upstream.protocol,
+        hostname: upstream.hostname.replace(/^\[|\]$/g, ''),
+        port: upstream.port || (upstream.protocol === 'http:' ? 80 : 443),
+        path: fullPath + query,
+        method: req.method,
+        headers,
+      });
+    } catch (err) {
+      // Node validates headers synchronously, before an error listener exists.
+      log('gateway invalid upstream options', providerId, err.code || '');
+      sendJson(res, 502, { error: { message: `供应商 ${provider.name} 的地址或请求头无效`, type: 'codex_plugin_error' } });
+      return;
+    }
+    upstreamReq.on('response', (upstreamRes) => {
       const outHeaders = {};
       for (const [k, v] of Object.entries(upstreamRes.headers)) {
         if (HOP_BY_HOP.has(k.toLowerCase()) || v === undefined) continue;
@@ -116,7 +125,9 @@ function createGateway(options) {
       try {
         res.writeHead(upstreamRes.statusCode || 502, outHeaders);
       } catch (_) {
-        res.writeHead(upstreamRes.statusCode || 502, outHeaders);
+        upstreamRes.destroy();
+        sendJson(res, 502, { error: { message: '上游响应头无效', type: 'codex_plugin_error' } });
+        return;
       }
       res.flushHeaders();
       if (res.socket) {
