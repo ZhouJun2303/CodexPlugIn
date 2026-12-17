@@ -405,10 +405,27 @@ public partial class MainWindow : Window
                 int remaining = await Task.Run(() => CodexProcesses.CloseAllGracefully(10000, known));
                 if (remaining > 0)
                 {
-                    SetBusy(false, "");
                     AppendLog($"无法让 Codex 正常退出（仍有 {remaining} 个进程）。");
-                    MessageBox.Show(this, "无法让 Codex 正常退出。请手动退出 Codex 后重试。", ToolInfo.Name, MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
+                    var force = MessageBox.Show(this,
+                        $"无法让 Codex 正常退出（仍有 {remaining} 个进程）。\n\n是否强制结束这些 Codex 进程？\n强制结束可能导致 Codex 中未保存的内容丢失。",
+                        ToolInfo.Name, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+                    if (force != MessageBoxResult.Yes)
+                    {
+                        SetBusy(false, "");
+                        AppendLog("已取消强制结束 Codex，操作已中止。");
+                        return;
+                    }
+                    AppendLog("正在强制结束 Codex 进程…");
+                    remaining = await Task.Run(() => CodexProcesses.KillAllAndWait(3000, known));
+                    if (remaining > 0)
+                    {
+                        SetBusy(false, "");
+                        AppendLog($"强制结束 Codex 后仍有 {remaining} 个进程。");
+                        MessageBox.Show(this, $"强制结束 Codex 后仍有 {remaining} 个进程。请打开任务管理器手动结束 ChatGPT 进程后重试。",
+                            ToolInfo.Name, MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
+                    AppendLog("已强制结束 Codex 进程。");
                 }
                 AppendLog("Codex 已退出。");
                 await Task.Delay(500);

@@ -393,9 +393,7 @@ public static class Cli
                 if (remaining > 0 && forceClose)
                 {
                     WriteLine($"仍有 {remaining} 个 Codex 进程未退出，按 --force-close 强制结束。");
-                    CodexProcesses.KillAll(known);
-                    Thread.Sleep(1200);
-                    remaining = CodexProcesses.FindAppProcesses(known).Count(p => { try { return !p.HasExited; } catch { return false; } });
+                    remaining = CodexProcesses.KillAllAndWait(3000, known);
                 }
                 if (remaining > 0)
                 {

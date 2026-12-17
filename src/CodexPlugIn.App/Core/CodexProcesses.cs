@@ -115,6 +115,19 @@ public static class CodexProcesses
         }
     }
 
+    /// <summary>Force-kills every Codex process and waits up to timeoutMs for them to exit. Returns remaining process count.</summary>
+    public static int KillAllAndWait(int timeoutMs = 3000, IEnumerable<string>? knownExePaths = null)
+    {
+        KillAll(knownExePaths);
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            int alive = CountAlive(knownExePaths);
+            if (alive == 0 || sw.ElapsedMilliseconds >= timeoutMs) return alive;
+            Thread.Sleep(200);
+        }
+    }
+
     private static int CountAlive(IEnumerable<string>? knownExePaths = null)
     {
         var procs = FindAppProcesses(knownExePaths);
