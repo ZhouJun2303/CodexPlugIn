@@ -166,7 +166,8 @@ class ProviderStore {
     return stored;
   }
 
-  saveProviders(providers = this.providers, defaultProviderId = this.defaultProviderId) {
+  saveProviders(providers = this.providers, defaultProviderId = this.defaultProviderId,
+      originalOverrides = this.originalOverrides) {
     const out = providers.map((p) => ({
       id: p.id,
       name: p.name,
@@ -178,8 +179,8 @@ class ProviderStore {
       encryptedOptions: this._encryptKey(JSON.stringify({ headers: p.headers || {}, query: p.query || {} })),
     }));
     const payload = { version: 2, defaultProviderId, providers: out };
-    if (this.originalOverrides.model || this.originalOverrides.reasoningEffort) {
-      payload.originalOverrides = this.originalOverrides;
+    if (originalOverrides.model || originalOverrides.reasoningEffort) {
+      payload.originalOverrides = originalOverrides;
     }
     util.writeJsonAtomic(this.providersFile, payload);
     this.providers = providers;
@@ -215,9 +216,9 @@ class ProviderStore {
       reasoningEffort: patch && patch.reasoningEffort !== undefined ? patch.reasoningEffort : this.originalOverrides.reasoningEffort,
     };
     const v = validateOverrides(merged);
+    this.saveProviders(this.providers, this.defaultProviderId, v);
     this.originalOverrides = v;
     this.runtimeProviders = this.runtimeProviders.map((p) => p.id === ORIGINAL_ID ? { ...p, ...v } : p);
-    this.saveProviders();
     return this.getProvider(ORIGINAL_ID) || { id: ORIGINAL_ID, ...v };
   }
 

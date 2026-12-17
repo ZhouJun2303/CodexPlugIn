@@ -67,6 +67,7 @@ function start() {
   };
   const seenThreads = new Set();
   const retiredTurns = new Map();
+  const requestProfiles = new Map();
 
   let store = null;
   let storeReadyError = '';
@@ -244,7 +245,23 @@ function start() {
     });
   }
 
-  gateway = createGateway({ port, token, resolveRoute });
+  gateway = createGateway({
+    port,
+    token,
+    resolveRoute,
+    onRequestStart(info) {
+      if (!info || !UUID_RE.test(info.threadId)) return;
+      if (speed) speed.noteRequest(info);
+      requestProfiles.set(info.threadId, {
+        providerId: info.providerId,
+        model: String(info.model || '').slice(0, 200),
+        reasoningEffort: String(info.reasoningEffort || '').slice(0, 200),
+      });
+    },
+    onRequestMetric(info) {
+      if (speed) speed.acceptRequest(info);
+    },
+  });
   const listening = gateway.start();
 
   // ---------- speed meter ----------
@@ -278,9 +295,17 @@ function start() {
   function snapshot(selected = '') {
     const all = speed ? speed.snapshot(Date.now(), selected) : {};
     for (const id of gateway.activeThreads()) {
-      if (!all[id]?.running) all[id] = { ...all[id], running: true, sampled: false, rate: 0, output: 0, trend: [] };
+      if (!all[id]?.running) all[id] = { sampled: false, rate: 0, output: 0, trend: [], ...all[id], running: true };
     }
     return all;
+  }
+
+  function withRequestProfile(id, stats) {
+    const profile = requestProfiles.get(id);
+    if (!profile) return stats;
+    const providerId = store && store.getBinding(id);
+    if (providerId && providerId !== profile.providerId) return stats;
+    return { ...stats, model: profile.model, reasoningEffort: profile.reasoningEffort };
   }
 
   function buildState(entry) {
@@ -311,10 +336,10 @@ function start() {
       defaultProviderId = view.defaultProviderId;
       providers = view.providers;
     }
-    const speedFor = threadId && speeds[threadId] ? speeds[threadId] : null;
+    const speedFor = threadId ? withRequestProfile(threadId, speeds[threadId] || {}) : null;
     const activeThreads = Object.entries(speeds)
       .filter(([, v]) => v.running)
-      .map(([id, v]) => ({ id, title: history.names.get(id), ...v }));
+      .map(([id, v]) => ({ id, title: history.names.get(id), ...withRequestProfile(id, v) }));
     return {
       v: 2,
       pending: !!entry.pending,

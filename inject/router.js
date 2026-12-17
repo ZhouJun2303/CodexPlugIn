@@ -53,7 +53,7 @@ function resolveRoute(store, headers, request, identities, resolveOwner) {
   const provider = store.getProvider(providerId);
   if (!provider) throw Object.assign(new Error('绑定的供应商不可用，请重新选择'), { status: 502 });
   if (threadId && !binding) store.bindThread(threadId, providerId);
-  return { threadId, providerId, provider };
+  return { threadId, turnId, providerId, provider };
 }
 
 module.exports = { canonicalThreadId, decodeTurnMetadata, extractThreadId, resolveRoute };

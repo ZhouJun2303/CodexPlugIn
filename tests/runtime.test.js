@@ -20,7 +20,7 @@ const ccswitch = require(path.join(RT, 'ccswitch'));
 const { ProviderStore } = require(path.join(RT, 'provider-store'));
 const router = require(path.join(RT, 'router'));
 const { createGateway } = require(path.join(RT, 'gateway'));
-const { TurnMeter, SpeedMeter } = require(path.join(RT, 'speed'));
+const { TurnMeter, RequestMeter, SpeedMeter } = require(path.join(RT, 'speed'));
 
 let passed = 0;
 const failures = [];
@@ -414,6 +414,32 @@ experimental_bearer_token = "sk-second"
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
+  await test('store: original overrides publish only after persistence succeeds', () => {
+    const dir = tmpDir('original-override-atomic');
+    const util = require('../inject/util');
+    const previous = util.dpapiProtect;
+    const safeStorage = {
+      isEncryptionAvailable: () => true,
+      encryptString: (text) => Buffer.from(text),
+      decryptString: (bytes) => bytes.toString(),
+    };
+    try {
+      const store = new ProviderStore({ dataDir: dir, safeStorage });
+      store.setRuntimeProviders({ id: '__original__', name: 'orig', kind: 'api_key',
+        baseUrl: 'https://original.example', key: 'original-key' }, []);
+      store.addProvider({ name: 'Relay', baseUrl: 'https://relay.example', apiKey: 'secret' });
+      store.safeStorage = null;
+      util.dpapiProtect = () => null;
+      assert.throws(() => store.updateProvider('__original__', { model: 'deepseek-flash' }), /系统加密不可用/);
+      assert.strictEqual(store.getProvider('__original__').model, '', 'failed persistence must not change live routing');
+      const saved = JSON.parse(fs.readFileSync(store.providersFile, 'utf8'));
+      assert.strictEqual(saved.originalOverrides, undefined);
+    } finally {
+      util.dpapiProtect = previous;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   await test('ccswitch: a batch encrypts once per field and a bad selection cannot partially commit', () => {
     const dir = tmpDir('cc-batch');
     try {
@@ -539,8 +565,9 @@ experimental_bearer_token = "sk-second"
     const other = store.addProvider({ name: 'Other', baseUrl: 'https://other', apiKey: 'k1' });
     store.setRuntimeProviders(orig, []);
     const thread = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-    let r = router.resolveRoute(store, { session_id: thread });
+    let r = router.resolveRoute(store, { 'x-codex-turn-metadata': JSON.stringify({ thread_id: thread, turn_id: 'turn-a' }) });
     assert.strictEqual(r.providerId, '__original__');
+    assert.strictEqual(r.turnId, 'turn-a');
     store.bindThread(thread, other.id);
     r = router.resolveRoute(store, { session_id: thread });
     assert.strictEqual(r.providerId, other.id);
@@ -636,13 +663,23 @@ experimental_bearer_token = "sk-second"
 
   await test('gateway: provider model and reasoning effort overrides rewrite request bodies', async () => {
     const received = [];
+    const starts = [];
+    const metrics = [];
     const upstream = http.createServer((req, res) => {
       let body = '';
       req.on('data', (c) => body += c);
       req.on('end', () => {
         received.push({ url: req.url, auth: req.headers.authorization, length: req.headers['content-length'], body });
+        let parsed;
+        try { parsed = JSON.parse(body); } catch (_) { parsed = null; }
+        if (parsed && parsed.stream === true) {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.end('event: response.completed\ndata: ' + JSON.stringify({ type: 'response.completed',
+            response: { usage: { output_tokens: 84 } } }) + '\n\ndata: [DONE]\n\n');
+          return;
+        }
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end('{"ok":true}');
+        res.end('{"ok":true,"usage":{"output_tokens":42}}');
       });
     });
     await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
@@ -658,7 +695,8 @@ experimental_bearer_token = "sk-second"
     store.bindThread(tDeep, deepseek.id);
     store.bindThread(tPlain, plain.id);
     const free = http.createServer(); await new Promise((r) => free.listen(0, '127.0.0.1', r)); const gwPort = free.address().port; await new Promise((r) => free.close(r));
-    const gw = createGateway({ port: gwPort, token: 'tok', resolveRoute: (h) => router.resolveRoute(store, h) });
+    const gw = createGateway({ port: gwPort, token: 'tok', resolveRoute: (h) => router.resolveRoute(store, h),
+      onRequestStart: (info) => starts.push(info), onRequestMetric: (info) => metrics.push(info) });
     assert.strictEqual((await gw.start()).ok, true);
     const call = (thread, body) => new Promise((resolve, reject) => {
       const payload = typeof body === 'string' ? body : JSON.stringify(body);
@@ -678,10 +716,16 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(first.model, 'deepseek-flash');
     assert.deepStrictEqual(first.reasoning, { effort: 'xhigh', summary: 'auto' });
     assert.strictEqual(first.input, 'hi');
+    assert.strictEqual(starts[0].model, 'deepseek-flash');
+    assert.strictEqual(starts[0].reasoningEffort, 'xhigh');
+    assert.strictEqual(metrics[0].outputTokens, 42);
+    assert.ok(metrics[0].ended >= metrics[0].started);
 
     assert.strictEqual((await call(tPlain, reqBody)).status, 200);
     assert.deepStrictEqual(JSON.parse(received[1].body), reqBody, 'providers without overrides receive the body unchanged');
     assert.strictEqual(received[1].auth, 'Bearer key-plain');
+    assert.strictEqual(starts[1].model, 'gpt-6.3-astra');
+    assert.strictEqual(starts[1].reasoningEffort, 'medium');
 
     const nonJson = 'not json';
     assert.strictEqual((await call(tDeep, nonJson)).status, 200);
@@ -689,6 +733,8 @@ experimental_bearer_token = "sk-second"
 
     await call(tDeep, { model: 'gpt-6.3-astra', input: 'hi' });
     assert.deepStrictEqual(JSON.parse(received[3].body).reasoning, { effort: 'xhigh' });
+    await call(tPlain, { ...reqBody, stream: true });
+    assert.strictEqual(metrics.at(-1).outputTokens, 84, 'streamed response.completed usage is measured');
     await gw.stop();
     await new Promise((r) => upstream.close(r));
     fs.rmSync(dir, { recursive: true, force: true });
@@ -940,6 +986,141 @@ experimental_bearer_token = "sk-second"
     }
   });
 
+  await test('gateway: streams DeepSeek text, detects request models and leaves literal DSML untouched', async () => {
+    const received = [];
+    let releaseNormal = null;
+    let forcedRelease = false;
+    const dsml = '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="exec">' +
+      '<｜｜DSML｜｜ parameter name="input" string="true">echo restored</｜｜DSML｜｜ parameter>' +
+      '</｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>';
+    const fenced = '格式示例：\n```xml\n' + dsml + '\n```';
+    const unknown = dsml.replace(/name="exec"/, 'name="missing"');
+    const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    const message = (text) => ({ type: 'message', id: 'm', status: 'completed', role: 'assistant',
+      phase: 'final_answer', content: [{ type: 'output_text', annotations: [], logprobs: [], text }] });
+    const writeStream = (res, text, split = false) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(event('response.created', { sequence_number: 0,
+        response: { id: 'r', object: 'response', status: 'in_progress', output: [] } }));
+      res.write(event('response.output_item.added', { sequence_number: 1, output_index: 0,
+        item: { type: 'message', id: 'm', status: 'in_progress', role: 'assistant', content: [] } }));
+      res.write(event('response.content_part.added', { sequence_number: 2, output_index: 0, item_id: 'm',
+        content_index: 0, part: { type: 'output_text', annotations: [], logprobs: [], text: '' } }));
+      const pieces = split ? [text.slice(0, text.indexOf('DSML') - 2), text.slice(text.indexOf('DSML') - 2)] : [text];
+      let sequence = 3;
+      for (const piece of pieces) res.write(event('response.output_text.delta', { sequence_number: sequence++,
+        output_index: 0, item_id: 'm', content_index: 0, delta: piece }));
+      const finish = () => {
+        res.write(event('response.output_text.done', { sequence_number: sequence++, output_index: 0,
+          item_id: 'm', content_index: 0, text }));
+        res.write(event('response.content_part.done', { sequence_number: sequence++, output_index: 0,
+          item_id: 'm', content_index: 0, part: { type: 'output_text', annotations: [], logprobs: [], text } }));
+        res.write(event('response.output_item.done', { sequence_number: sequence++, output_index: 0, item: message(text) }));
+        res.end(event('response.completed', { sequence_number: sequence,
+          response: { id: 'r', object: 'response', status: 'completed', output: [message(text)] } }) +
+          'data: [DONE]\n\n');
+      };
+      return finish;
+    };
+    const upstream = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => body += chunk);
+      req.on('end', () => {
+        const parsed = JSON.parse(body);
+        received.push(parsed);
+        if (parsed.input === 'normal') {
+          releaseNormal = writeStream(res, 'first token');
+          setTimeout(() => {
+            if (!releaseNormal) return;
+            forcedRelease = true;
+            const finish = releaseNormal;
+            releaseNormal = null;
+            finish();
+          }, 200);
+          return;
+        }
+        if (parsed.input === 'repair') {
+          writeStream(res, 'preamble\n\n' + dsml, true)();
+          return;
+        }
+        if (parsed.input === 'literal-stream') {
+          writeStream(res, fenced)();
+          return;
+        }
+        const text = parsed.input === 'unknown' ? unknown : fenced;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'r', output: [message(text)] }));
+      });
+    });
+    await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = upstream.address().port;
+    const provider = { id: 'p', name: '通用中转', kind: 'api_key',
+      baseUrl: `http://127.0.0.1:${upstreamPort}`, key: 'key', model: '', reasoningEffort: '' };
+    const thread = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const free = http.createServer(); await new Promise((resolve) => free.listen(0, '127.0.0.1', resolve));
+    const port = free.address().port; await new Promise((resolve) => free.close(resolve));
+    const gateway = createGateway({ port, token: 'tok',
+      resolveRoute: () => ({ provider, threadId: thread, providerId: provider.id }) });
+    assert.strictEqual((await gateway.start()).ok, true);
+    const call = (input, stream = true, onChunk) => new Promise((resolve, reject) => {
+      const payload = JSON.stringify({ model: 'deepseek-flash', input, stream,
+        tools: [{ type: 'custom', name: 'exec', format: { type: 'text' } }] });
+      const request = http.request({ host: '127.0.0.1', port, path: '/tok/responses', method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } }, (response) => {
+        let output = '';
+        response.on('data', (chunk) => {
+          output += chunk;
+          if (onChunk) onChunk(output);
+        });
+        response.on('end', () => resolve({ status: response.statusCode, body: output }));
+      });
+      request.on('error', reject);
+      request.end(payload);
+    });
+    try {
+      const normal = await call('normal', true, (output) => {
+        if (!releaseNormal || !output.includes('first token')) return;
+        const finish = releaseNormal;
+        releaseNormal = null;
+        finish();
+      });
+      assert.strictEqual(normal.status, 200);
+      assert.strictEqual(forcedRelease, false, 'normal text must arrive before the upstream response completes');
+      assert.ok(normal.body.includes('first token'));
+      const normalDelta = normal.body.split('\n\n').map((block) => block.split('\n')
+        .find((line) => line.startsWith('data: '))).filter(Boolean).map((line) => line.slice(6))
+        .filter((data) => data !== '[DONE]').map(JSON.parse)
+        .find((data) => data.type === 'response.output_text.delta');
+      assert.strictEqual(Object.hasOwn(normalDelta, 'text'), false, 'synthetic deltas must keep the Responses schema');
+
+      const repaired = await call('repair');
+      assert.strictEqual(repaired.status, 200);
+      assert.ok(!repaired.body.includes('DSML'),
+        'request model detection must enable DSML repair for generic relays\n' + repaired.body);
+      assert.ok(repaired.body.includes('custom_tool_call'));
+      assert.ok(repaired.body.includes('echo restored'));
+      assert.ok(repaired.body.includes('preamble'));
+      assert.ok(repaired.body.indexOf('custom_tool_call') < repaired.body.indexOf('data: [DONE]'));
+
+      for (const input of ['literal', 'unknown']) {
+        const result = await call(input, false);
+        const parsed = JSON.parse(result.body);
+        assert.strictEqual(parsed.output.length, 1);
+        assert.strictEqual(parsed.output[0].type, 'message');
+        assert.ok(parsed.output[0].content[0].text.includes('DSML'),
+          'literal or undeclared DSML must remain assistant text');
+      }
+      const literalStream = await call('literal-stream');
+      assert.ok(literalStream.body.includes('DSML'));
+      assert.ok(!literalStream.body.includes('custom_tool_call'));
+      assert.strictEqual(received.every((request) => request.model === 'deepseek-flash'), true);
+    } finally {
+      if (releaseNormal) releaseNormal();
+      await gateway.stop();
+      await new Promise((resolve) => upstream.close(resolve));
+    }
+  });
+
   await test('router: switching an existing chat, resetting it and changing the new-chat default are independent', () => {
     const dir = tmpDir('router-default');
     const store = new ProviderStore({ dataDir: dir });
@@ -995,7 +1176,10 @@ experimental_bearer_token = "sk-second"
     assert.ok(ui.includes('id: \'cp-quick\'') && css.includes('#cp-quick'), 'quick switch popover must exist');
     assert.ok(ui.includes('toggleQuick()') && ui.includes('open-panel') && ui.includes('详细面板'), 'HUD click -> quick popover -> detailed panel jump');
     assert.ok(ui.includes('data-cp-quick-provider') && ui.includes('openBindConfirm(st.threadId, pid, provider, false)'), 'quick switch uses confirm modal');
-    assert.ok(ui.includes('总平均速度') && ui.includes('hud-avg') && ui.includes('sp.avg'), 'HUD/panel show current and overall average speed');
+    assert.ok(ui.includes('请求耗时') && ui.includes('hud-avg') && ui.includes('sp.avg'), 'HUD/panel show current and request average speed');
+    assert.ok(ui.includes('已用上下文') && ui.includes('requestProfileHtml'), 'HUD shows used context and actual request profile');
+    assert.ok(css.includes('.cp-rates.cp-high .hud-avg'), 'current and average request speeds share the speed band color');
+    assert.ok(plugin.includes('onRequestMetric') && plugin.includes('requestProfiles'), 'runtime forwards measured requests and actual models to the UI');
   });
 
   await test('ui: confirm a new-chat default before a thread exists, bind only existing threads', () => {
@@ -1196,6 +1380,23 @@ experimental_bearer_token = "sk-second"
     assert.ok(Math.abs(m.average(t0 + 50000) - 10) < 0.001, 'average across turns');
     m.accept(ev('task_complete', { turn_id: 'turn2' }, 50000));
     assert.ok(Math.abs(m.average(t0 + 60000) - 10) < 0.001, 'average stable after completion');
+  });
+
+  await test('speed: request samples exclude tool waits and reset the per-turn trend', () => {
+    const m = new RequestMeter('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+    m.note('turn-1', 1000);
+    assert.strictEqual(m.accept({ turnId: 'turn-1', started: 1000, ended: 3000, outputTokens: 40 }), true);
+    // A 30 second tool call happens here. It is outside both request intervals.
+    assert.strictEqual(m.accept({ turnId: 'turn-1', started: 33000, ended: 37000, outputTokens: 120 }), true);
+    let snap = m.snapshot();
+    assert.strictEqual(snap.rate, 30);
+    assert.strictEqual(snap.avg, 160 / 6);
+    assert.deepStrictEqual(snap.trend, [20, 30]);
+    m.note('turn-2', 40000);
+    snap = m.snapshot();
+    assert.strictEqual(snap.sampled, false);
+    assert.deepStrictEqual(snap.trend, []);
+    assert.strictEqual(snap.avg, 160 / 6, 'conversation request average survives a new turn');
   });
 
   await test('speed: separate context remaining, cache hits and rolling speed across usage events', () => {
@@ -1433,7 +1634,8 @@ experimental_bearer_token = "sk-second"
     const a = '12345678-1234-1234-1234-123456789abc';
     const b = '12345678-1234-1234-1234-123456789def';
     const activeThreads = [
-      { id: a, rate: 32.6, avg: 28.4, trend: [20, 27, 32.6], contextWindow: 1000, contextLeft: 555, cacheHit: 0.765 },
+      { id: a, rate: 32.6, avg: 28.4, trend: [20, 27, 32.6], contextWindow: 1000, contextLeft: 555, cacheHit: 0.765,
+        model: 'gpt-6.3-astra', reasoningEffort: 'high' },
       { id: b, rate: 17.5, avg: 22, title: 'Other <script>', trend: [25, 24, 17.5] },
     ];
     function render(view) {
@@ -1460,7 +1662,7 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(hud.innerHTML.match(/class="cp-mean"/g).length, 2);
       assert.strictEqual(hud.innerHTML.match(/<polyline /g).length, 2);
       assert.strictEqual(hud.innerHTML.match(/aria-current="true"/g).length, 1);
-      assert.match(hud.innerHTML, /当前.*上下文剩余 55\.5%.*缓存 76\.5%.*输出 1,826.*cp-high">↑ 32\.6.*均 28\.4/);
+      assert.match(hud.innerHTML, /当前.*已用上下文 44\.5%（445 \/ 1,000 tokens）.*缓存 76\.5%.*输出 1,826.*模型 gpt-6\.3-astra · 思考 high.*cp-rates cp-high.*cp-high">↑ 32\.6.*均 28\.4/);
       assert.match(hud.innerHTML, /Other &lt;script&gt;.*cp-low">↓ 17\.5.*均 22\.0.*Local.*插件设置/);
       assert.doesNotMatch(hud.innerHTML, /全部对话/);
     }
@@ -1862,7 +2064,7 @@ experimental_bearer_token = "sk-second"
     const app = new (require('events').EventEmitter)();
     app.whenReady = async () => {};
     const realRequire = require('module').createRequire(path.join(RT, 'plugin.js'));
-    let hooks, notify, debounce, route, previews = 0;
+    let hooks, notify, debounce, route, gatewayOptions, previews = 0;
     const proc = Object.assign(new (require('events').EventEmitter)(), { env: {}, pid: process.pid, versions: {} });
     const context = {
       __dirname: RT, module: { exports: {} }, process: proc, clearTimeout() {},
@@ -1874,6 +2076,7 @@ experimental_bearer_token = "sk-second"
           return { on() { return this; }, close() {} };
         } };
         if (name === './gateway') return { createGateway(opts) {
+          gatewayOptions = opts;
           route = opts.resolveRoute;
           return { start: async () => ({ ok: true, port: 49552 }), stop() {}, activeThreads: () => [] };
         } };
@@ -1921,6 +2124,14 @@ experimental_bearer_token = "sk-second"
       await new Promise(resolve => setImmediate(resolve));
       const status = tick('').status;
       assert.ok(status.overlayOk, status.overlayError);
+      gatewayOptions.onRequestStart({ threadId: visible, turnId: 'turn-visible', providerId: '__original__',
+        started: 1000, model: 'gpt-6.3-astra', reasoningEffort: 'high' });
+      gatewayOptions.onRequestMetric({ threadId: visible, turnId: 'turn-visible', providerId: '__original__',
+        started: 1000, ended: 3000, outputTokens: 50 });
+      const actual = tick(visible).speed;
+      assert.strictEqual(actual.model, 'gpt-6.3-astra');
+      assert.strictEqual(actual.reasoningEffort, 'high');
+      assert.strictEqual(actual.rate, 25);
       const initial = fs.readFileSync(config, 'utf8');
       assert.match(initial, /:49552\//);
       const edited = initial.replace('["start"]', '["new"]');

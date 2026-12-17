@@ -535,7 +535,7 @@
     return html;
   }
 
-  // Each conversation is measured against its own cumulative average.
+  // Each conversation is measured against its own completed-request average.
   var bands = {
     high: { symbol: '↑', label: '高于均速' },
     near: { symbol: '≈', label: '接近均速' },
@@ -578,8 +578,9 @@
 
   function contextRing(sp) {
     var known = sp.contextWindow > 0 && Number.isFinite(sp.contextLeft);
-    var pct = known ? +(100 * sp.contextLeft / sp.contextWindow).toFixed(1) : 0;
-    var label = known ? '上下文剩余 ' + pct + '%（' + fmtInt(sp.contextLeft) + ' / ' +
+    var used = known ? Math.min(sp.contextWindow, Math.max(0, sp.contextWindow - sp.contextLeft)) : 0;
+    var pct = known ? +(100 * used / sp.contextWindow).toFixed(1) : 0;
+    var label = known ? '已用上下文 ' + pct + '%（' + fmtInt(used) + ' / ' +
       fmtInt(sp.contextWindow) + ' tokens）' : '暂无上下文用量';
     var circle = '<circle cx="9" cy="9" r="7" pathLength="100" ';
     return '<span class="cp-context" title="' + label + '" aria-label="' + label + '" role="img">' +
@@ -587,6 +588,17 @@
       circle + 'stroke="var(--cp-border-strong)"' + (known ? '' : ' stroke-dasharray="10 10"') + '/>' +
       (known ? circle + 'transform="rotate(-90 9 9)" stroke="currentColor" stroke-dasharray="' + pct + ' 100"/>' : '') +
       '</svg></span>';
+  }
+
+  function requestProfileHtml(sp) {
+    var model = String(sp.model || '').trim();
+    var effort = String(sp.reasoningEffort || '').trim();
+    if (!model && !effort) return '';
+    var parts = [];
+    if (model) parts.push('模型 ' + model);
+    parts.push('思考 ' + (effort || '默认'));
+    var label = parts.join(' · ');
+    return '<span class="cp-request-profile" title="当前实际请求 · ' + esc(label) + '">' + esc(label) + '</span>';
   }
 
   function speedRow(st, sp, scope) {
@@ -602,15 +614,16 @@
     var cache = Number.isFinite(sp.cacheHit) ? +(sp.cacheHit * 100).toFixed(1) + '%' : '—';
     var cacheLabel = (sp.cacheLast ? '最近一次请求' : '本对话累计') + '缓存命中率 ' + cache;
     var tip = title + ' · ' + sp.id + '\n' + status + ' · ' + rate + ' tok/s ' + bands[band].label +
-      ' · 总平均 ' + avg + ' tok/s\n虚线为本对话均速，点击定位到对话';
+      ' · 请求均速 ' + avg + ' tok/s\n虚线为本对话请求均速，点击定位到对话';
     return '<button class="cp-speed-row" data-cp-action="open-thread" data-id="' + esc(sp.id) +
       '" title="' + esc(tip) + '"' + (current ? ' aria-current="true"' : '') + '>' +
       '<span class="cp-thread-info"><span class="cp-thread-title">' + (current ? tag('当前', 'accent') : '') +
       '<span class="cp-name">' + esc(title) + '</span></span><span class="cp-thread-sub">' +
       contextRing(sp) + '<span title="' + cacheLabel + '">缓存 ' + cache + '</span>' +
-      (meta ? '<span class="cp-output">· ' + esc(meta) + '</span>' : '') + '</span></span>' +
+      (meta ? '<span class="cp-output">· ' + esc(meta) + '</span>' : '') + '</span>' +
+      requestProfileHtml(sp) + '</span>' +
       sparkline(sp, 'cp-line-' + scope + '-' + esc(sp.id)) +
-      '<span class="cp-rates">' + (!sp.running && !sp.loading ? '<span class="cp-idle">' + status :
+      '<span class="cp-rates cp-' + band + '">' + (!sp.running && !sp.loading ? '<span class="cp-idle">' + status :
       '<span class="hud-speed cp-' + band + '">' + bands[band].symbol + ' ' + rate) +
       '</span><span class="hud-avg">均 ' + avg + '</span></span></button>';
   }
@@ -631,7 +644,7 @@
   }
 
   function legendHtml() {
-    return '<div class="cp-legend"><span>虚线 · 对话均速</span><span class="cp-high">↑ 高于</span>' +
+    return '<div class="cp-legend"><span>虚线 · 请求均速</span><span class="cp-high">↑ 高于</span>' +
       '<span class="cp-near">≈ ±10% 内</span><span class="cp-low">↓ 低于</span></div>';
   }
 
@@ -646,7 +659,7 @@
   function statsHtml(st) {
     var h = '<div class="cp-section">' + totalHtml(st) +
       liveRows(st, 'panel') + legendHtml() +
-      '<div class="cp-hint">当前速度取最近 60 秒的输出。总平均速度按本对话累计输出和任务耗时计算，含工具等待。</div>';
+      '<div class="cp-hint">速度按每次模型请求返回的输出 token 与请求耗时计算，工具执行和请求之间的等待不计入。</div>';
     if (st.threadId) {
       h += '<div class="cp-sub" style="margin-top:8px;">当前供应商：<b>' + esc(providerNameOf(st, effectiveProviderId(st)) || '—') +
         '</b>' + (st.bindingProviderId ? ' <span class="cp-muted">（已绑定）</span>' : '') + '</div>' +

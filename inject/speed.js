@@ -9,6 +9,7 @@ const ACTIVE_MS = 10 * 60 * 1000;
 const RESCAN_MS = 30 * 1000;
 const BLOCK_SIZE = 4 * 1024 * 1024;
 const WINDOW_MS = 60000;
+const MAX_REQUEST_POINTS = 31;
 
 function readTokens(usage) {
   if (!usage || typeof usage !== 'object') return null;
@@ -192,6 +193,57 @@ class TurnMeter {
   }
 }
 
+// Model requests are timed at the local gateway. Each completed request adds
+// one output-token sample, so tool execution between requests never enters the
+// speed denominator.
+class RequestMeter {
+  constructor(threadId) {
+    this.threadId = threadId;
+    this.turnId = '';
+    this.points = [];
+    this.totalTokens = 0;
+    this.totalMs = 0;
+    this.lastEvent = 0;
+  }
+
+  note(turnId, at) {
+    const nextTurn = typeof turnId === 'string' ? turnId : '';
+    if (nextTurn && nextTurn !== this.turnId) {
+      this.turnId = nextTurn;
+      this.points = [];
+    }
+    if (Number.isFinite(at)) this.lastEvent = Math.max(this.lastEvent, at);
+  }
+
+  accept(sample) {
+    const started = Number(sample && sample.started);
+    const ended = Number(sample && sample.ended);
+    const tokens = Number(sample && sample.outputTokens);
+    if (!Number.isFinite(started) || !Number.isFinite(ended) || ended <= started ||
+        !Number.isFinite(tokens) || tokens < 0) return false;
+    this.note(sample.turnId, ended);
+    const elapsed = ended - started;
+    const rate = tokens / (elapsed / 1000);
+    this.points.push({ at: ended, rate });
+    if (this.points.length > MAX_REQUEST_POINTS) this.points.splice(0, this.points.length - MAX_REQUEST_POINTS);
+    this.totalTokens += tokens;
+    this.totalMs += elapsed;
+    return true;
+  }
+
+  snapshot() {
+    const rates = this.points.map((p) => +p.rate.toFixed(3));
+    return {
+      rate: rates.length ? rates[rates.length - 1] : 0,
+      avg: this.totalMs > 0 ? this.totalTokens / (this.totalMs / 1000) : 0,
+      sampled: rates.length > 0,
+      trend: rates,
+      lastEvent: this.lastEvent,
+      speedSource: 'requests',
+    };
+  }
+}
+
 function pad2(v) { return String(v).padStart(2, '0'); }
 
 class SpeedMeter {
@@ -205,7 +257,36 @@ class SpeedMeter {
     this.lastScan = -Infinity;
     this.folderWatchers = new Map();
     this.changed = new Set();
+    this.requestMeters = new Map();
     this.timer = null;
+  }
+
+  _requestMeter(id) {
+    const threadId = canonicalThreadId(id);
+    if (!threadId) return null;
+    let meter = this.requestMeters.get(threadId);
+    if (!meter) {
+      meter = new RequestMeter(threadId);
+      this.requestMeters.set(threadId, meter);
+    }
+    return meter;
+  }
+
+  noteRequest(sample) {
+    const meter = this._requestMeter(sample && sample.threadId);
+    if (meter) meter.note(sample.turnId, Number(sample.started) || Date.now());
+  }
+
+  acceptRequest(sample) {
+    const meter = this._requestMeter(sample && sample.threadId);
+    return !!(meter && meter.accept(sample));
+  }
+
+  _withRequestSpeed(id, base) {
+    const meter = this.requestMeters.get(id);
+    if (!meter) return base;
+    const request = meter.snapshot();
+    return { ...base, ...request, lastEvent: Math.max(Number(base.lastEvent) || 0, request.lastEvent) };
   }
 
   _folders(now) {
@@ -445,7 +526,12 @@ class SpeedMeter {
       const m = session.meter;
       const active = m.running && now - m.lastEvent <= ACTIVE_MS;
       if (selected !== undefined && !active && session.id !== selected) continue;
-      out[session.id] = m.snapshot(now);
+      out[session.id] = this._withRequestSpeed(session.id, m.snapshot(now));
+    }
+    for (const [id, meter] of this.requestMeters) {
+      if (out[id]) continue;
+      if (selected !== undefined && id !== selected && now - meter.lastEvent > ACTIVE_MS) continue;
+      out[id] = this._withRequestSpeed(id, { running: false, output: 0 });
     }
     return out;
   }
@@ -466,4 +552,4 @@ class SpeedMeter {
   }
 }
 
-module.exports = { TurnMeter, SpeedMeter, BLOCK_SIZE };
+module.exports = { TurnMeter, RequestMeter, SpeedMeter, BLOCK_SIZE };

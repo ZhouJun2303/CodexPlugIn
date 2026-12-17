@@ -13,9 +13,9 @@ const HOP_BY_HOP = new Set([
 
 const DSML_BAR = '[｜|]{1,4}';
 const DSML_CALLS_RE = new RegExp(`<${DSML_BAR}\\s*DSML\\s*${DSML_BAR}\\s*calls>([\\s\\S]*?)<\\/${DSML_BAR}\\s*DSML\\s*${DSML_BAR}\\s*calls>`, 'gi');
+const DSML_OPEN_RE = new RegExp(`<${DSML_BAR}\\s*DSML\\s*${DSML_BAR}\\s*calls>`, 'i');
 const DSML_INVOKE_RE = new RegExp(`<${DSML_BAR}\\s*DSML\\s*${DSML_BAR}\\s*invoke\\s+([^>]*)>([\\s\\S]*?)<\\/${DSML_BAR}\\s*DSML\\s*${DSML_BAR}\\s*invoke>`, 'gi');
 const DSML_PARAM_RE = new RegExp(`<${DSML_BAR}\\s*DSML\\s*${DSML_BAR}\\s*parameter\\s+([^>]*)>([\\s\\S]*?)<\\/${DSML_BAR}\\s*DSML\\s*${DSML_BAR}\\s*parameter>`, 'gi');
-const DSML_TAG_RE = new RegExp(`<\\/?${DSML_BAR}\\s*DSML\\s*${DSML_BAR}[^>]*>`, 'gi');
 
 function parseAttrs(text) {
   const out = {};
@@ -25,22 +25,42 @@ function parseAttrs(text) {
   return out;
 }
 
-// DeepSeek sometimes leaks its DSML tool-call markup as plain assistant text
-// instead of letting the relay translate it into Responses tool-call items.
-function parseDsmlMessage(text) {
-  if (typeof text !== 'string' || !/DSML/i.test(text)) return { text, calls: [] };
+function isInsideMarkdownFence(text, index) {
+  let marker = '';
+  let width = 0;
+  for (const line of text.slice(0, index).split(/\r?\n/)) {
+    const match = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+    if (!match) continue;
+    const current = match[1][0];
+    if (!marker) {
+      marker = current;
+      width = match[1].length;
+    } else if (current === marker && match[1].length >= width) {
+      marker = '';
+      width = 0;
+    }
+  }
+  return !!marker;
+}
+
+function parseDsmlCalls(inner, tools) {
+  if (!(tools instanceof Map) || !tools.size) return null;
   const calls = [];
   DSML_INVOKE_RE.lastIndex = 0;
   let m;
-  while ((m = DSML_INVOKE_RE.exec(text))) {
+  let invokeEnd = 0;
+  while ((m = DSML_INVOKE_RE.exec(inner))) {
+    if (inner.slice(invokeEnd, m.index).trim()) return null;
     const attrs = parseAttrs(m[1]);
-    if (!attrs.name) continue;
+    if (!attrs.name || !tools.has(attrs.name)) return null;
     const params = [];
     DSML_PARAM_RE.lastIndex = 0;
     let pm;
+    let paramEnd = 0;
     while ((pm = DSML_PARAM_RE.exec(m[2]))) {
+      if (m[2].slice(paramEnd, pm.index).trim()) return null;
       const pa = parseAttrs(pm[1]);
-      if (!pa.name) continue;
+      if (!pa.name) return null;
       const raw = pm[2];
       let value;
       if (pa.string === 'true') value = raw;
@@ -48,19 +68,38 @@ function parseDsmlMessage(text) {
         try { value = JSON.parse(raw.trim()); } catch (_) { value = raw; }
       }
       params.push({ name: pa.name, value });
+      paramEnd = DSML_PARAM_RE.lastIndex;
     }
+    if (m[2].slice(paramEnd).trim()) return null;
     calls.push({ name: attrs.name, params });
+    invokeEnd = DSML_INVOKE_RE.lastIndex;
   }
-  let clean = text.replace(DSML_INVOKE_RE, '').replace(DSML_CALLS_RE, '').replace(DSML_TAG_RE, '');
-  clean = clean.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  return { text: clean, calls };
+  if (!calls.length || inner.slice(invokeEnd).trim()) return null;
+  return calls;
+}
+
+// DeepSeek sometimes leaks a final DSML protocol block as assistant text.
+// Convert only a complete terminal block outside Markdown fences, and only
+// when every invoked tool was declared in this request.
+function parseTerminalDsmlMessage(text, tools) {
+  if (typeof text !== 'string' || !/DSML/i.test(text)) return null;
+  DSML_CALLS_RE.lastIndex = 0;
+  let match;
+  let current;
+  while ((current = DSML_CALLS_RE.exec(text))) {
+    if (!text.slice(DSML_CALLS_RE.lastIndex).trim()) match = current;
+  }
+  if (!match || isInsideMarkdownFence(text, match.index)) return null;
+  const calls = parseDsmlCalls(match[1], tools);
+  if (!calls) return null;
+  const rawText = text.slice(0, match.index);
+  return { text: rawText.trimEnd(), rawText, calls };
 }
 
 function dsmlCallToTool(call, tools) {
   const def = tools instanceof Map ? tools.get(call.name) : null;
-  const onlyInput = call.params.length === 1 && call.params[0].name === 'input' &&
-    typeof call.params[0].value === 'string';
-  if ((def && def.type === 'custom') || (!def && onlyInput)) {
+  if (!def) return null;
+  if (def.type === 'custom') {
     const inputParam = call.params.find((p) => p.name === 'input');
     let input = '';
     if (inputParam) input = typeof inputParam.value === 'string' ? inputParam.value : JSON.stringify(inputParam.value);
@@ -72,29 +111,20 @@ function dsmlCallToTool(call, tools) {
   return { kind: 'function', name: call.name, arguments: JSON.stringify(args) };
 }
 
-function cleanMessageItem(item, text) {
-  return {
-    type: 'message', id: item.id, status: 'completed', role: item.role || 'assistant',
-    phase: item.phase || 'final_answer',
-    content: [{ type: 'output_text', annotations: [], logprobs: [], text }],
-  };
-}
-
-function buildMessageEvents(id, outputIndex, text) {
-  return [
-    { type: 'response.output_item.added', data: { type: 'response.output_item.added', output_index: outputIndex,
-      item: { type: 'message', id, status: 'in_progress', content: [], phase: 'final_answer', role: 'assistant' } } },
-    { type: 'response.content_part.added', data: { type: 'response.content_part.added', content_index: 0, item_id: id,
-      output_index: outputIndex, part: { type: 'output_text', annotations: [], logprobs: [], text: '' } } },
-    { type: 'response.output_text.delta', data: { type: 'response.output_text.delta', content_index: 0, delta: text,
-      item_id: id, logprobs: [], output_index: outputIndex } },
-    { type: 'response.output_text.done', data: { type: 'response.output_text.done', content_index: 0, item_id: id,
-      logprobs: [], output_index: outputIndex, text } },
-    { type: 'response.content_part.done', data: { type: 'response.content_part.done', content_index: 0, item_id: id,
-      output_index: outputIndex, part: { type: 'output_text', annotations: [], logprobs: [], text } } },
-    { type: 'response.output_item.done', data: { type: 'response.output_item.done', output_index: outputIndex,
-      item: cleanMessageItem({ id, role: 'assistant', phase: 'final_answer' }, text) } },
-  ];
+function rewriteMessageItem(item, text) {
+  const content = [];
+  let replaced = false;
+  for (const part of Array.isArray(item && item.content) ? item.content : []) {
+    if (part && part.type === 'output_text') {
+      if (!replaced) content.push({ ...part, text });
+      replaced = true;
+    } else {
+      content.push(part);
+    }
+  }
+  if (!replaced) content.unshift({ type: 'output_text', annotations: [], logprobs: [], text });
+  return { ...item, type: 'message', status: 'completed', role: item.role || 'assistant',
+    phase: item.phase || 'final_answer', content };
 }
 
 function buildToolEvents(call, outputIndex) {
@@ -141,8 +171,9 @@ class SseRepair {
     this.write = options.write;
     this.log = options.log || (() => {});
     this.pending = '';
-    this.buffer = [];
-    this.lastSeq = 0;
+    this.messages = new Map();
+    this.sequence = -1;
+    this.maxOutputIndex = -1;
     this.sawDone = false;
     this.repaired = 0;
   }
@@ -171,35 +202,194 @@ class SseRepair {
       if (line.startsWith('event:')) eventName = line.slice(6).trim();
       else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
     }
-    if (!dataLines.length) return;
+    if (!dataLines.length) { this.write(block + '\n\n'); return; }
     const rawData = dataLines.join('\n');
     if (rawData === '[DONE]') { this.sawDone = true; return; }
     let data;
     try { data = JSON.parse(rawData); } catch (_) {
-      this.buffer.push({ raw: block });
+      this.write(block + '\n\n');
       return;
     }
-    if (!isPlainObject(data)) { this.buffer.push({ raw: block }); return; }
+    if (!isPlainObject(data)) { this.write(block + '\n\n'); return; }
     const type = typeof data.type === 'string' && data.type ? data.type : eventName;
-    if (!type) { this.buffer.push({ raw: block }); return; }
-    if (this.isLive(type, data)) {
-      if (typeof data.sequence_number === 'number' && data.sequence_number > this.lastSeq) {
-        this.lastSeq = data.sequence_number;
+    if (!type) { this.write(block + '\n\n'); return; }
+    this.handleEvent(type, data);
+  }
+
+  emit(type, data) {
+    this.write(encodeSse(type, { ...data, type, sequence_number: ++this.sequence }));
+  }
+
+  stateFor(id, data) {
+    if (!id) return null;
+    let state = this.messages.get(id);
+    if (!state) {
+      state = { id, outputIndex: data && data.output_index, fullText: '', pendingText: '',
+        emittedLength: 0, prelude: [], preludeEmitted: false, suspicious: false,
+        finalized: false, conversion: null, toolsEmitted: false, lastDelta: null };
+      this.messages.set(id, state);
+    }
+    if (typeof data?.output_index === 'number') state.outputIndex = data.output_index;
+    return state;
+  }
+
+  flushPrelude(state) {
+    if (!state || state.preludeEmitted) return;
+    state.preludeEmitted = true;
+    for (const event of state.prelude) this.emit(event.type, event.data);
+    state.prelude = [];
+  }
+
+  emitText(state, template, text) {
+    if (!text) return;
+    this.flushPrelude(state);
+    const event = { ...template, item_id: state.id, output_index: state.outputIndex, delta: text };
+    delete event.text;
+    delete event.part;
+    delete event.item;
+    this.emit('response.output_text.delta', event);
+    state.emittedLength += text.length;
+  }
+
+  handleTextDelta(data) {
+    const state = this.stateFor(data.item_id, data);
+    if (!state) { this.emit('response.output_text.delta', data); return; }
+    const delta = typeof data.delta === 'string' ? data.delta : '';
+    state.lastDelta = data;
+    state.fullText += delta;
+    state.pendingText += delta;
+    if (state.suspicious) return;
+
+    while (state.pendingText) {
+      const match = DSML_OPEN_RE.exec(state.pendingText);
+      if (match) {
+        const absolute = state.fullText.length - state.pendingText.length + match.index;
+        if (isInsideMarkdownFence(state.fullText, absolute)) {
+          const end = match.index + match[0].length;
+          this.emitText(state, data, state.pendingText.slice(0, end));
+          state.pendingText = state.pendingText.slice(end);
+          continue;
+        }
+        let start = match.index;
+        while (start > 0 && /\s/.test(state.pendingText[start - 1])) start--;
+        this.emitText(state, data, state.pendingText.slice(0, start));
+        state.pendingText = state.pendingText.slice(start);
+        state.suspicious = true;
+        return;
       }
-      this.write(encodeSse(data.type || type, data));
-    } else {
-      this.buffer.push({ type, data });
+
+      const lastOpen = state.pendingText.lastIndexOf('<');
+      if (lastOpen < 0) {
+        this.emitText(state, data, state.pendingText);
+        state.pendingText = '';
+        return;
+      }
+      const suffix = state.pendingText.slice(lastOpen);
+      if (suffix.length > 128 || !couldBeginDsml(suffix)) {
+        this.emitText(state, data, state.pendingText);
+        state.pendingText = '';
+        return;
+      }
+      this.emitText(state, data, state.pendingText.slice(0, lastOpen));
+      state.pendingText = suffix;
+      return;
     }
   }
 
-  isLive(type, data) {
-    if (type === 'response.created' || type === 'response.in_progress' || type === 'response.queued') return true;
-    if (type.startsWith('response.reasoning')) return true;
-    if ((type === 'response.output_item.added' || type === 'response.output_item.done') &&
-        data.item && data.item.type === 'reasoning') return true;
-    if ((type === 'response.content_part.added' || type === 'response.content_part.done') &&
-        data.part && data.part.type === 'reasoning_text') return true;
-    return false;
+  finalizeState(state, text, template) {
+    if (!state || state.finalized) return state && state.conversion;
+    if (typeof text === 'string') state.fullText = text;
+    const parsed = parseTerminalDsmlMessage(state.fullText, this.tools);
+    if (parsed) {
+      const parsedText = parsed.text.length >= state.emittedLength ? parsed.text : parsed.rawText;
+      const calls = parsed.calls.map((call) => dsmlCallToTool(call, this.tools));
+      if (parsedText.length >= state.emittedLength && calls.every(Boolean)) {
+        state.conversion = { text: parsedText, calls };
+      }
+    }
+    const finalText = state.conversion ? state.conversion.text : state.fullText;
+    const remaining = finalText.slice(state.emittedLength);
+    this.emitText(state, template || state.lastDelta || {}, remaining);
+    if (!state.conversion) this.flushPrelude(state);
+    state.pendingText = '';
+    state.finalized = true;
+    return state.conversion;
+  }
+
+  emitConvertedTools(output) {
+    for (const state of this.messages.values()) {
+      if (!state.conversion || state.toolsEmitted) continue;
+      state.toolsEmitted = true;
+      for (const call of state.conversion.calls) {
+        const built = buildToolEvents(call, output.length);
+        for (const event of built.events) this.emit(event.type, event.data);
+        output.push(built.finalItem);
+        this.repaired++;
+      }
+    }
+  }
+
+  handleTerminal(type, data) {
+    const response = isPlainObject(data.response) ? { ...data.response } : null;
+    if (!response || !Array.isArray(response.output)) { this.emit(type, data); return; }
+    const output = [];
+    for (const item of response.output) {
+      if (!item || item.type !== 'message' || !item.id) { output.push(item); continue; }
+      const state = this.stateFor(item.id, {});
+      const text = Array.isArray(item.content)
+        ? item.content.map((part) => part && typeof part.text === 'string' ? part.text : '').join('')
+        : '';
+      const conversion = this.finalizeState(state, text, {});
+      if (!conversion) output.push(item);
+      else if (conversion.text) output.push(rewriteMessageItem(item, conversion.text));
+    }
+    this.emitConvertedTools(output);
+    response.output = output;
+    this.emit(type, { ...data, response });
+  }
+
+  handleEvent(type, data) {
+    if (typeof data.output_index === 'number') this.maxOutputIndex = Math.max(this.maxOutputIndex, data.output_index);
+    if (type === 'response.output_item.added' && data.item?.type === 'message' && data.item.id) {
+      const state = this.stateFor(data.item.id, data);
+      state.prelude.push({ type, data });
+      return;
+    }
+    if (type === 'response.content_part.added' && data.part?.type === 'output_text' && data.item_id) {
+      const state = this.stateFor(data.item_id, data);
+      if (state.preludeEmitted) this.emit(type, data);
+      else state.prelude.push({ type, data });
+      return;
+    }
+    if (type === 'response.output_text.delta') { this.handleTextDelta(data); return; }
+    if (type === 'response.output_text.done' && data.item_id) {
+      const state = this.stateFor(data.item_id, data);
+      const conversion = this.finalizeState(state, typeof data.text === 'string' ? data.text : undefined, data);
+      if (!conversion || conversion.text) this.emit(type, conversion ? { ...data, text: conversion.text } : data);
+      return;
+    }
+    if (type === 'response.content_part.done' && data.part?.type === 'output_text' && data.item_id) {
+      const state = this.stateFor(data.item_id, data);
+      const conversion = this.finalizeState(state, typeof data.part.text === 'string' ? data.part.text : undefined, data);
+      if (!conversion || conversion.text) this.emit(type, conversion
+        ? { ...data, part: { ...data.part, text: conversion.text } } : data);
+      return;
+    }
+    if (type === 'response.output_item.done' && data.item?.type === 'message' && data.item.id) {
+      const state = this.stateFor(data.item.id, data);
+      const text = Array.isArray(data.item.content)
+        ? data.item.content.map((part) => part && typeof part.text === 'string' ? part.text : '').join('')
+        : undefined;
+      const conversion = this.finalizeState(state, text, data);
+      if (!conversion || conversion.text) this.emit(type, conversion
+        ? { ...data, item: rewriteMessageItem(data.item, conversion.text) } : data);
+      return;
+    }
+    if (type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') {
+      this.handleTerminal(type, data);
+      return;
+    }
+    this.emit(type, data);
   }
 
   finish() {
@@ -209,124 +399,44 @@ class SseRepair {
       this.handleBlock(rest);
     }
     this.pending = '';
-    const events = this.buffer;
-    this.buffer = [];
-    if (!events.length) {
-      if (this.sawDone) this.write('data: [DONE]\n\n');
-      return;
-    }
     try {
-      const out = this.convert(events);
-      for (const chunk of out) this.write(chunk);
+      for (const state of this.messages.values()) this.finalizeState(state, undefined, {});
+      const fallback = Array(this.maxOutputIndex + 1);
+      this.emitConvertedTools(fallback);
     } catch (e) {
       this.log('deepseek stream repair failed', e.message);
-      for (const ev of events) this.write(ev.raw !== undefined ? ev.raw + '\n\n' :
-        encodeSse(ev.type, ev.data));
     }
     if (this.sawDone) this.write('data: [DONE]\n\n');
   }
+}
 
-  convert(events) {
-    const messages = new Map();
-    for (const ev of events) {
-      if (ev.raw !== undefined) continue;
-      const d = ev.data;
-      if (ev.type === 'response.output_item.added' && d.item && d.item.type === 'message' && d.item.id) {
-        messages.set(d.item.id, { id: d.item.id, outputIndex: d.output_index, text: '' });
-      } else if (ev.type === 'response.output_text.delta' && d.item_id) {
-        if (!messages.has(d.item_id)) messages.set(d.item_id, { id: d.item_id, outputIndex: d.output_index, text: '' });
-        messages.get(d.item_id).text += d.delta || '';
-      } else if (ev.type === 'response.output_text.done' && d.item_id && typeof d.text === 'string') {
-        if (!messages.has(d.item_id)) messages.set(d.item_id, { id: d.item_id, outputIndex: d.output_index, text: '' });
-        messages.get(d.item_id).text = d.text;
+function couldBeginDsml(text) {
+  if (!text || text[0] !== '<') return false;
+  let index = 1;
+  let bars = 0;
+  while (index < text.length && bars < 4 && (text[index] === '｜' || text[index] === '|')) { index++; bars++; }
+  if (index === text.length) return true;
+  if (!bars) return false;
+  while (index < text.length && /\s/.test(text[index])) index++;
+  if (index === text.length) return true;
+  for (const word of ['DSML', '', 'calls']) {
+    if (word) {
+      for (let i = 0; i < word.length; i++, index++) {
+        if (index === text.length) return true;
+        if (text[index].toLowerCase() !== word[i].toLowerCase()) return false;
       }
+      while (index < text.length && /\s/.test(text[index])) index++;
+      if (index === text.length) return true;
+    } else {
+      bars = 0;
+      while (index < text.length && bars < 4 && (text[index] === '｜' || text[index] === '|')) { index++; bars++; }
+      if (index === text.length) return true;
+      if (!bars) return false;
+      while (index < text.length && /\s/.test(text[index])) index++;
+      if (index === text.length) return true;
     }
-    const converted = new Map();
-    for (const [id, m] of messages) {
-      const parsed = parseDsmlMessage(m.text);
-      if (parsed.calls.length || parsed.text !== m.text) {
-        converted.set(id, { id, outputIndex: m.outputIndex, text: parsed.text,
-          calls: parsed.calls.map((c) => dsmlCallToTool(c, this.tools)) });
-      }
-    }
-
-    const out = [];
-    let seq = this.lastSeq;
-    const emit = (type, data) => {
-      const copy = { ...data, type };
-      copy.sequence_number = ++seq;
-      out.push(encodeSse(type, copy));
-    };
-    const replay = (ev) => {
-      if (ev.raw !== undefined) { out.push(ev.raw + '\n\n'); return; }
-      emit(ev.type, ev.data);
-    };
-
-    if (!converted.size) {
-      for (const ev of events) replay(ev);
-      this.lastSeq = seq;
-      return out;
-    }
-
-    let nextIndex = 1;
-    for (const ev of events) {
-      if (ev.raw !== undefined) continue;
-      if (typeof ev.data.output_index === 'number') nextIndex = Math.max(nextIndex, ev.data.output_index + 1);
-      const output = ev.data.response && Array.isArray(ev.data.response.output) ? ev.data.response.output : null;
-      if (output) nextIndex = Math.max(nextIndex, output.length);
-    }
-    const rebuilt = new Map();
-    for (const [id, m] of converted) {
-      const list = [];
-      if (m.text) list.push(...buildMessageEvents(id, m.outputIndex, m.text));
-      let toolIndex = m.text ? nextIndex : m.outputIndex;
-      if (!m.text) nextIndex = Math.max(nextIndex, toolIndex);
-      m.toolItems = [];
-      for (const call of m.calls) {
-        const built = buildToolEvents(call, toolIndex);
-        m.toolItems.push(built.finalItem);
-        list.push(...built.events);
-        toolIndex++;
-        nextIndex = Math.max(nextIndex, toolIndex);
-        this.repaired++;
-      }
-      rebuilt.set(id, list);
-    }
-
-    const inserted = new Set();
-    for (const ev of events) {
-      if (ev.raw !== undefined) { replay(ev); continue; }
-      const d = ev.data;
-      const itemId = d.item_id || (d.item && d.item.id);
-      if (itemId && converted.has(itemId)) {
-        if (!inserted.has(itemId)) {
-          inserted.add(itemId);
-          for (const item of rebuilt.get(itemId)) emit(item.type, item.data);
-        }
-        continue;
-      }
-      if ((ev.type === 'response.completed' || ev.type === 'response.incomplete' || ev.type === 'response.failed') &&
-          d.response && Array.isArray(d.response.output)) {
-        const response = { ...d.response };
-        const output = [];
-        for (const item of response.output) {
-          if (item && item.type === 'message' && converted.has(item.id)) {
-            const m = converted.get(item.id);
-            if (m.text) output.push(cleanMessageItem(item, m.text));
-            for (const toolItem of m.toolItems || []) output.push(toolItem);
-          } else {
-            output.push(item);
-          }
-        }
-        response.output = output;
-        emit(ev.type, { ...d, response });
-        continue;
-      }
-      emit(ev.type, d);
-    }
-    this.lastSeq = seq;
-    return out;
   }
+  return text[index] === '>' && index + 1 === text.length;
 }
 
 function parseRequestMeta(body) {
@@ -341,7 +451,10 @@ function parseRequestMeta(body) {
       }
     }
   }
-  return { model: typeof parsed.model === 'string' ? parsed.model : '', stream: parsed.stream !== false, tools };
+  const reasoningEffort = isPlainObject(parsed.reasoning) && typeof parsed.reasoning.effort === 'string'
+    ? parsed.reasoning.effort : '';
+  return { model: typeof parsed.model === 'string' ? parsed.model : '', reasoningEffort,
+    stream: parsed.stream !== false, tools };
 }
 
 function repairJsonResponse(body, tools) {
@@ -354,12 +467,14 @@ function repairJsonResponse(body, tools) {
   for (const item of parsed.output) {
     if (isPlainObject(item) && item.type === 'message' && Array.isArray(item.content)) {
       const text = item.content.map((p) => (p && typeof p.text === 'string') ? p.text : '').join('');
-      const result = parseDsmlMessage(text);
-      if (result.calls.length || result.text !== text) {
+      const result = parseTerminalDsmlMessage(text, tools);
+      if (result) {
         changed = true;
-        if (result.text) out.push(cleanMessageItem(item, result.text));
+        if (result.text) out.push(rewriteMessageItem(item, result.text));
         for (const call of result.calls) {
-          const built = buildToolEvents(dsmlCallToTool(call, tools), nextIndex++);
+          const converted = dsmlCallToTool(call, tools);
+          if (!converted) continue;
+          const built = buildToolEvents(converted, nextIndex++);
           out.push(built.finalItem);
         }
         continue;
@@ -507,6 +622,70 @@ function rewriteRequestBody(body, provider, deepseek) {
   return changed ? Buffer.from(JSON.stringify(parsed), 'utf8') : null;
 }
 
+function outputTokensFrom(value) {
+  if (!isPlainObject(value)) return null;
+  const response = isPlainObject(value.response) ? value.response : value;
+  const usage = isPlainObject(response.usage) ? response.usage : null;
+  const tokens = usage && usage.output_tokens;
+  return Number.isFinite(tokens) && tokens >= 0 ? tokens : null;
+}
+
+class ResponseUsageObserver {
+  constructor(isSse) {
+    this.isSse = isSse;
+    this.tokens = null;
+    this.size = 0;
+    this.chunks = [];
+    this.pending = '';
+    this.data = [];
+    this.decoder = isSse ? new StringDecoder('utf8') : null;
+  }
+
+  _event() {
+    if (!this.data.length || this.tokens !== null) { this.data = []; return; }
+    const text = this.data.join('\n');
+    this.data = [];
+    if (!text || text === '[DONE]') return;
+    try { this.tokens = outputTokensFrom(JSON.parse(text)); } catch (_) { /* ignore partial or non-JSON events */ }
+  }
+
+  _text(text, final) {
+    this.pending += text;
+    let newline;
+    while ((newline = this.pending.indexOf('\n')) >= 0) {
+      let line = this.pending.slice(0, newline);
+      this.pending = this.pending.slice(newline + 1);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      if (!line) this._event();
+      else if (line.startsWith('data:')) this.data.push(line.slice(5).replace(/^ /, ''));
+    }
+    if (final) {
+      if (this.pending.startsWith('data:')) this.data.push(this.pending.slice(5).replace(/^ /, ''));
+      this.pending = '';
+      this._event();
+    }
+  }
+
+  feed(chunk) {
+    if (this.tokens !== null) return;
+    if (this.isSse) {
+      this._text(this.decoder.write(chunk), false);
+      return;
+    }
+    this.size += chunk.length;
+    if (this.size <= 8 * 1024 * 1024) this.chunks.push(chunk);
+    else this.chunks = [];
+  }
+
+  finish() {
+    if (this.isSse) this._text(this.decoder.end(), true);
+    else if (this.chunks.length) {
+      try { this.tokens = outputTokensFrom(JSON.parse(Buffer.concat(this.chunks).toString('utf8'))); } catch (_) { /* ignore */ }
+    }
+    return this.tokens;
+  }
+}
+
 function sendJson(res, status, payload) {
   if (res.headersSent) { try { res.end(); } catch (_) { /* ignore */ } return; }
   const body = Buffer.from(JSON.stringify(payload));
@@ -521,6 +700,8 @@ function createGateway(options) {
   const port = options.port;
   const token = options.token;
   const resolveRoute = options.resolveRoute;
+  const onRequestStart = typeof options.onRequestStart === 'function' ? options.onRequestStart : null;
+  const onRequestMetric = typeof options.onRequestMetric === 'function' ? options.onRequestMetric : null;
   const prefix = '/' + token;
   let server = null;
   let listening = false;
@@ -551,7 +732,7 @@ function createGateway(options) {
       sendJson(res, e.status || 400, { error: { message: e.message, type: 'codex_plugin_error' } });
       return;
     }
-    const { provider, threadId, providerId } = route;
+    const { provider, threadId, providerId, turnId } = route;
     let upstream;
     try { upstream = new URL(provider.baseUrl); } catch (_) {
       sendJson(res, 502, { error: { message: `供应商 ${provider.name} 的服务地址无效`, type: 'codex_plugin_error' } });
@@ -600,7 +781,13 @@ function createGateway(options) {
     const lib = upstream.protocol === 'http:' ? http : https;
     let upstreamReq = null;
     let requestMeta = null;
+    let effectiveMeta = null;
+    let upstreamStarted = 0;
     let repairMode = /deepseek/i.test([provider.name, provider.model].filter(Boolean).join(' '));
+    const notify = (callback, value) => {
+      if (!callback) return;
+      try { callback(value); } catch (e) { log('gateway observer error', e.message); }
+    };
     const attachStreamError = () => {
       upstreamReq.on('error', (err) => {
         log(`gateway upstream error thread=${threadId || '-'} provider=${providerId} host=${upstream.host}: ${err.message}`);
@@ -613,6 +800,7 @@ function createGateway(options) {
     };
     const openUpstream = () => {
       try {
+        upstreamStarted = Date.now();
         upstreamReq = lib.request({
           protocol: upstream.protocol,
           hostname: upstream.hostname.replace(/^\[|\]$/g, ''),
@@ -627,6 +815,11 @@ function createGateway(options) {
         sendJson(res, 502, { error: { message: `供应商 ${provider.name} 的地址或请求头无效`, type: 'codex_plugin_error' } });
         return false;
       }
+      if (mayContainModel && threadId) {
+        notify(onRequestStart, { threadId, turnId, providerId, started: upstreamStarted,
+          model: effectiveMeta?.model || provider.model || '',
+          reasoningEffort: effectiveMeta?.reasoningEffort || provider.reasoningEffort || '' });
+      }
       upstreamReq.on('response', (upstreamRes) => {
         const outHeaders = {};
         for (const [k, v] of Object.entries(upstreamRes.headers)) {
@@ -637,6 +830,15 @@ function createGateway(options) {
         const contentType = String(outHeaders['content-type'] || '').toLowerCase();
         const isSse = contentType.includes('text/event-stream');
         const isJson = contentType.includes('application/json');
+        const usage = statusCode === 200 && (isSse || isJson) ? new ResponseUsageObserver(isSse) : null;
+        const observe = (chunk) => { if (usage) usage.feed(chunk); };
+        const reportMetric = () => {
+          if (!usage || !threadId) return;
+          const outputTokens = usage.finish();
+          if (outputTokens === null) return;
+          notify(onRequestMetric, { threadId, turnId, providerId, started: upstreamStarted,
+            ended: Math.max(Date.now(), upstreamStarted + 1), outputTokens });
+        };
         const canRepair = repairMode && statusCode === 200 && !outHeaders['content-encoding'];
         const startHeaders = () => {
           try {
@@ -659,13 +861,15 @@ function createGateway(options) {
             tools: requestMeta && requestMeta.tools ? requestMeta.tools : new Map(),
             write: (chunk) => {
               if (res.destroyed) return;
-              try { res.write(chunk); } catch (_) { /* ignore */ }
+              try { if (!res.write(chunk)) upstreamRes.pause(); } catch (_) { /* ignore */ }
             },
             log: (...args) => log('gateway deepseek repair', ...args),
           });
           const decoder = new StringDecoder('utf8');
-          upstreamRes.on('data', (chunk) => repair.feed(decoder.write(chunk)));
+          res.on('drain', () => upstreamRes.resume());
+          upstreamRes.on('data', (chunk) => { observe(chunk); repair.feed(decoder.write(chunk)); });
           upstreamRes.on('end', () => {
+            reportMetric();
             try { repair.feed(decoder.end()); } catch (_) { /* ignore */ }
             repair.finish();
             if (repair.repaired) {
@@ -682,8 +886,9 @@ function createGateway(options) {
         }
         if (canRepair && isJson && !isSse) {
           const chunks = [];
-          upstreamRes.on('data', (chunk) => chunks.push(chunk));
+          upstreamRes.on('data', (chunk) => { observe(chunk); chunks.push(chunk); });
           upstreamRes.on('end', () => {
+            reportMetric();
             let body = Buffer.concat(chunks);
             try {
               const fixed = repairJsonResponse(body,
@@ -708,11 +913,13 @@ function createGateway(options) {
         }
         if (!startHeaders()) return;
         upstreamRes.on('data', (chunk) => {
+          observe(chunk);
           // Write explicitly so every SSE frame goes out immediately.
           if (!res.write(chunk)) upstreamRes.pause();
         });
         res.on('drain', () => upstreamRes.resume());
         upstreamRes.on('end', () => {
+          reportMetric();
           try { res.end(); } catch (_) { /* ignore */ }
           log(`gateway ${req.method} ${suffix} thread=${threadId || '-'} provider=${providerId} status=${statusCode} ${Date.now() - started}ms`);
         });
@@ -725,7 +932,9 @@ function createGateway(options) {
       return true;
     };
     const hasOverrides = !!(provider.model || provider.reasoningEffort);
-    const rewriteBody = (hasOverrides || repairMode) && !headers['content-encoding'] &&
+    const mayContainModel = /^\/(?:v1\/)?responses\/?$/.test(suffix) &&
+      String(headers['content-type'] || '').toLowerCase().includes('application/json');
+    const rewriteBody = (hasOverrides || repairMode || mayContainModel) && !headers['content-encoding'] &&
       !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
     if (threadId) {
       inFlight.set(threadId, (inFlight.get(threadId) || 0) + 1);
@@ -747,11 +956,13 @@ function createGateway(options) {
         if (res.destroyed) return;
         const original = Buffer.concat(chunks);
         requestMeta = parseRequestMeta(original);
-        if (requestMeta && /deepseek/i.test([provider.name, provider.model, requestMeta.model].filter(Boolean).join(' '))) {
-          repairMode = true;
+        if (requestMeta) {
+          const effectiveModel = provider.model || requestMeta.model;
+          repairMode = /deepseek/i.test([provider.name, effectiveModel].filter(Boolean).join(' '));
         }
         const rewritten = rewriteRequestBody(original, provider, repairMode);
         const body = rewritten || original;
+        effectiveMeta = parseRequestMeta(body);
         if (rewritten) headers['content-length'] = String(rewritten.length);
         if (!openUpstream()) return;
         upstreamReq.end(body);
