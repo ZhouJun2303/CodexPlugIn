@@ -45,6 +45,31 @@ function isInsideMarkdownFence(text, index) {
   return !!marker;
 }
 
+// Codex exposes the shell only as tools.exec_command() inside the custom tool
+// exec. DeepSeek often emits that shell as its own DSML invoke. Rewrite it
+// when this request declares exactly one custom exec tool. An explicit
+// exec_command declaration still wins, and an ambiguous exec is left as text.
+function resolveDsmlCall(name, tools) {
+  if (!(tools instanceof Map) || !name) return null;
+  const direct = tools.get(name);
+  if (direct) return { def: direct };
+  if (direct === null || name !== 'exec_command') return null;
+  const exec = tools.get('exec');
+  if (!exec || exec.type !== 'custom') return null;
+  return { def: exec, wrapExecCommand: true };
+}
+
+function execCommandScript(params) {
+  const args = {};
+  let cmd = '';
+  for (const p of params) {
+    args[p.name] = p.value;
+    if (p.name === 'cmd' && typeof p.value === 'string') cmd = p.value;
+  }
+  if (!cmd.trim()) return null;
+  return `const r = await tools.exec_command(${JSON.stringify(args)});\ntext(r.output);`;
+}
+
 function parseDsmlCalls(inner, tools) {
   if (!(tools instanceof Map) || !tools.size) return null;
   const calls = [];
@@ -54,7 +79,8 @@ function parseDsmlCalls(inner, tools) {
   while ((m = DSML_INVOKE_RE.exec(inner))) {
     if (inner.slice(invokeEnd, m.index).trim()) return null;
     const attrs = parseAttrs(m[1]);
-    if (!attrs.name || !tools.get(attrs.name)) return null;
+    const resolved = resolveDsmlCall(attrs.name, tools);
+    if (!resolved) return null;
     const params = [];
     DSML_PARAM_RE.lastIndex = 0;
     let pm;
@@ -73,7 +99,8 @@ function parseDsmlCalls(inner, tools) {
       paramEnd = DSML_PARAM_RE.lastIndex;
     }
     if (m[2].slice(paramEnd).trim()) return null;
-    calls.push({ name: attrs.name, params });
+    if (resolved.wrapExecCommand && !execCommandScript(params)) return null;
+    calls.push({ name: attrs.name, params, resolved });
     invokeEnd = DSML_INVOKE_RE.lastIndex;
   }
   if (!calls.length || inner.slice(invokeEnd).trim()) return null;
@@ -82,7 +109,8 @@ function parseDsmlCalls(inner, tools) {
 
 // DeepSeek sometimes leaks a final DSML protocol block as assistant text.
 // Convert only a complete terminal block outside Markdown fences, and only
-// when every invoked tool was declared in this request.
+// when every invoked tool was declared in this request. exec_command is the
+// one nested shell call rewritten onto the declared exec tool.
 function parseTerminalDsmlMessage(text, tools) {
   if (typeof text !== 'string' || !/DSML/i.test(text)) return null;
   DSML_CALLS_RE.lastIndex = 0;
@@ -99,8 +127,14 @@ function parseTerminalDsmlMessage(text, tools) {
 }
 
 function dsmlCallToTool(call, tools) {
-  const def = tools instanceof Map ? tools.get(call.name) : null;
+  const resolved = call.resolved || resolveDsmlCall(call.name, tools);
+  const def = resolved && resolved.def;
   if (!def) return null;
+  if (resolved.wrapExecCommand) {
+    const input = execCommandScript(call.params);
+    if (!input) return null;
+    return { kind: 'custom', name: def.name, namespace: def.namespace, input };
+  }
   if (def.type === 'custom') {
     const inputParam = call.params.find((p) => p.name === 'input');
     let input = '';

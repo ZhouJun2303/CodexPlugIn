@@ -1341,6 +1341,13 @@ experimental_bearer_token = "sk-second"
     const dsml = '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="exec">' +
       '<｜｜DSML｜｜ parameter name="input" string="true">echo restored</｜｜DSML｜｜ parameter>' +
       '</｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>';
+    const shellDsml = '<｜｜DSML｜｜ calls>' +
+      '<｜｜DSML｜｜ invoke name="exec_command">' +
+      '<｜｜DSML｜｜ parameter name="cmd" string="true">Get-Content -LiteralPath \'.cursor/rules/modules/ui-patterns.mdc\'</｜｜DSML｜｜ parameter>' +
+      '<｜｜DSML｜｜ parameter name="workdir" string="true">D:\\HlwdGit\\Drill_Baby_Drill</｜｜DSML｜｜ parameter>' +
+      '</｜｜DSML｜｜ invoke>' +
+      '</｜｜DSML｜｜ calls>';
+    const shellText = '继续处理。\n\n' + shellDsml;
     const fenced = '格式示例：\n```xml\n' + dsml + '\n```';
     const unknown = dsml.replace(/name="exec"/, 'name="missing"');
     const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
@@ -1401,6 +1408,12 @@ experimental_bearer_token = "sk-second"
         }
         if (parsed.input === 'literal-stream') {
           writeStream(res, fenced)();
+          return;
+        }
+        if (parsed.input === 'shell' || parsed.input === 'shell-ambiguous') {
+          if (parsed.stream) { writeStream(res, shellText)(); return; }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: 'r', output: [message(shellText)] }));
           return;
         }
         const text = parsed.input === 'unknown' ? unknown : parsed.input === 'qualified'
@@ -1505,6 +1518,47 @@ experimental_bearer_token = "sk-second"
       const literalStream = await call('literal-stream');
       assert.ok(literalStream.body.includes('DSML'));
       assert.ok(!literalStream.body.includes('custom_tool_call'));
+
+      const shellStream = await call('shell', true, null, { tools: [namespace] });
+      assert.strictEqual(shellStream.status, 200);
+      assert.doesNotMatch(shellStream.body, /DSML/);
+      const shellFrames = shellStream.body.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+      const shellDone = shellFrames.filter(e => e.type === 'response.output_item.done').map(e => e.item);
+      assert.deepStrictEqual(shellDone.map(item => item.type), ['message', 'custom_tool_call']);
+      assert.ok(shellDone[0].content[0].text.startsWith('继续处理。'));
+      assert.strictEqual(shellDone[1].name, 'exec');
+      assert.strictEqual(shellDone[1].namespace, 'functions');
+      assert.ok(shellDone[1].input.startsWith('const r = await tools.exec_command('));
+      assert.ok(shellDone[1].input.endsWith(');\ntext(r.output);'));
+      assert.deepStrictEqual(JSON.parse(shellDone[1].input.slice(
+        'const r = await tools.exec_command('.length,
+        shellDone[1].input.length - ');\ntext(r.output);'.length)), {
+        cmd: "Get-Content -LiteralPath '.cursor/rules/modules/ui-patterns.mdc'",
+        workdir: 'D:\\HlwdGit\\Drill_Baby_Drill',
+      });
+
+      const shellFlat = JSON.parse((await call('shell', false)).body).output
+        .find(item => item.type === 'custom_tool_call');
+      assert.strictEqual(shellFlat.name, 'exec');
+      assert.strictEqual(shellFlat.namespace, undefined);
+      assert.match(shellFlat.input, /tools\.exec_command/);
+
+      const shellDirect = JSON.parse((await call('shell', false, null, { tools: [
+        { type: 'custom', name: 'exec', format: { type: 'text' } },
+        { type: 'function', name: 'exec_command', parameters: { type: 'object', properties: {
+          cmd: { type: 'string' }, workdir: { type: 'string' } } } },
+      ] })).body).output;
+      assert.ok(shellDirect.some(item => item.type === 'function_call' && item.name === 'exec_command'));
+      assert.ok(!shellDirect.some(item => item.type === 'custom_tool_call'));
+
+      const shellMissing = await call('shell', false, null, { tools: [
+        { type: 'function', name: 'wait', parameters: { type: 'object', properties: {} } },
+      ] });
+      assert.match(shellMissing.body, /exec_command/);
+      assert.doesNotMatch(shellMissing.body, /custom_tool_call/);
+      const shellAmbiguous = await call('shell-ambiguous', false, null, { tools: ambiguous });
+      assert.match(shellAmbiguous.body, /DSML/);
+      assert.doesNotMatch(shellAmbiguous.body, /custom_tool_call/);
       assert.strictEqual(received.every((request) => request.model === 'deepseek-flash'), true);
     } finally {
       if (releaseNormal) releaseNormal();
