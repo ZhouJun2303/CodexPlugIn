@@ -25,10 +25,19 @@
 
   <ItemGroup>
     <EmbeddedResource Include="..\..\inject\*.*" LogicalName="plugin-runtime/%(Filename)%(Extension)" />
-    <EmbeddedResource Include="..\CodexMonitor\bin\Release\net9.0\win-x64\publish\CodexMonitor.exe"
-                      LogicalName="codex-monitor/CodexMonitor.exe"
-                      Condition="Exists('..\CodexMonitor\bin\Release\net9.0\win-x64\publish\CodexMonitor.exe')" />
     <Resource Include="Assets\app.ico" />
   </ItemGroup>
+
+  <PropertyGroup>
+    <MonitorExePath>..\CodexMonitor\bin\Release\net9.0\win-x64\publish\CodexMonitor.exe</MonitorExePath>
+  </PropertyGroup>
+
+  <Target Name="IncludeCodexMonitorResource" BeforeTargets="AssignTargetPaths">
+    <Error Condition="'$(_IsPublishing)' == 'true' and !Exists('$(MonitorExePath)')"
+           Text="缺少 CodexMonitor.exe（$(MonitorExePath)）。请先发布 CodexMonitor 或使用 scripts\package-windows.ps1 打包。" />
+    <ItemGroup Condition="Exists('$(MonitorExePath)')">
+      <EmbeddedResource Include="$(MonitorExePath)" LogicalName="codex-monitor/CodexMonitor.exe" />
+    </ItemGroup>
+  </Target>
 
 </Project>

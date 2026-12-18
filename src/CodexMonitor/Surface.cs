@@ -16,9 +16,11 @@ static class Surface
     readonly record struct Hot(HitKind Kind, int Left, int Top, int Right, int Bottom, string Id);
 
     static IntPtr _dc;
+    static IntPtr _dcOriginal;
     static IntPtr _dib;
     static IntPtr _font;
     static IntPtr _maskDc;
+    static IntPtr _maskDcOriginal;
     static IntPtr _maskDib;
     static unsafe uint* _pixels;
     static unsafe uint* _mask;
@@ -78,7 +80,7 @@ static class Surface
         int nextHeight = Measure(lines, style);
         width = nextWidth;
         height = nextHeight;
-        Ensure(nextWidth, nextHeight);
+        if (!Ensure(nextWidth, nextHeight)) return;
         if (_pixels == null) return;
         Draw(lines, style);
         if (!GetWindowRect(hwnd, out var rect)) return;
@@ -92,15 +94,19 @@ static class Surface
 
     public static void Release()
     {
+        if (_dc != IntPtr.Zero && _dcOriginal != IntPtr.Zero)
+            SelectObject(_dc, _dcOriginal);
         if (_font != IntPtr.Zero) DeleteObject(_font);
         if (_dib != IntPtr.Zero) DeleteObject(_dib);
         if (_dc != IntPtr.Zero) DeleteDC(_dc);
+        if (_maskDc != IntPtr.Zero && _maskDcOriginal != IntPtr.Zero)
+            SelectObject(_maskDc, _maskDcOriginal);
         if (_maskDib != IntPtr.Zero) DeleteObject(_maskDib);
         if (_maskDc != IntPtr.Zero) DeleteDC(_maskDc);
         _font = _dib = _dc = _maskDib = _maskDc = IntPtr.Zero;
+        _dcOriginal = _maskDcOriginal = IntPtr.Zero;
         unsafe
         {
-            if (_mask != null) Marshal.FreeHGlobal((IntPtr)_mask);
             _pixels = null;
             _mask = null;
         }
@@ -244,10 +250,10 @@ static class Surface
         SetBkMode(_maskDc, 2);
         SetBkColor(_maskDc, 0x00FFFFFF);
         SetTextColor(_maskDc, 0);
-        SelectObject(_maskDc, _font);
+        IntPtr previousFont = SelectObject(_maskDc, _font);
         uint align = right ? 0x0002u : 0x0000u;
         DrawText(_maskDc, text, text.Length, ref fill, align | 0x0004 | 0x0020 | 0x8000 | 0x0800);
-        CopyMask();
+        if (previousFont != IntPtr.Zero) SelectObject(_maskDc, previousFont);
         Rgb(color, out byte red, out byte green, out byte blue);
         for (int row = 0; row < height; row++)
         {
@@ -290,47 +296,59 @@ static class Surface
         }
     }
 
-    static unsafe void Ensure(int width, int height)
+    static unsafe bool Ensure(int width, int height)
     {
-        if (_dib != IntPtr.Zero && _width == width && _height == height && _pixels != null) return;
-        if (_dib != IntPtr.Zero) DeleteObject(_dib);
+        width = Math.Max(1, width);
+        height = Math.Max(1, height);
+        if (_dib != IntPtr.Zero && _width == width && _height == height && _pixels != null) return true;
         if (_dc == IntPtr.Zero) _dc = CreateCompatibleDC(IntPtr.Zero);
-        _dib = CreateBuffer(_dc, width, height, out IntPtr bits);
-        SelectObject(_dc, _dib);
+        if (_dc == IntPtr.Zero) return false;
+        IntPtr next = CreateBuffer(_dc, width, height, out IntPtr bits);
+        if (next == IntPtr.Zero) return false;
+        IntPtr previous = SelectObject(_dc, next);
+        if (previous == IntPtr.Zero)
+        {
+            DeleteObject(next);
+            return false;
+        }
+        if (_dcOriginal == IntPtr.Zero) _dcOriginal = previous;
+        IntPtr old = _dib;
+        _dib = next;
+        if (old != IntPtr.Zero) DeleteObject(old);
         _pixels = (uint*)bits;
         _width = width;
         _height = height;
+        return true;
     }
 
     static unsafe void EnsureMask(int width, int height)
     {
+        width = Math.Max(1, width);
+        height = Math.Max(1, height);
         if (_maskDib != IntPtr.Zero && _maskWidth >= width && _maskHeight >= height && _mask != null && _maskDc != IntPtr.Zero)
             return;
-        if (_mask != null) Marshal.FreeHGlobal((IntPtr)_mask);
-        if (_maskDib != IntPtr.Zero) DeleteObject(_maskDib);
-        IntPtr screen = GetDC(IntPtr.Zero);
-        if (_maskDc == IntPtr.Zero) _maskDc = CreateCompatibleDC(screen);
-        _maskDib = CreateCompatibleBitmap(screen, Math.Max(1, width), Math.Max(1, height));
-        SelectObject(_maskDc, _maskDib);
-        ReleaseDC(IntPtr.Zero, screen);
-        _mask = (uint*)Marshal.AllocHGlobal(Math.Max(1, width) * Math.Max(1, height) * 4);
-        _maskWidth = Math.Max(1, width);
-        _maskHeight = Math.Max(1, height);
-    }
-
-    static unsafe void CopyMask()
-    {
-        var info = new BitmapInfo();
-        info.Header.Size = 40;
-        info.Header.Width = _maskWidth;
-        info.Header.Height = -_maskHeight;
-        info.Header.Planes = 1;
-        info.Header.BitCount = 32;
-        info.Header.Compression = BiRgb;
-        IntPtr previous = SelectObject(_maskDc, GetStockObject(5));
-        GetDIBits(_maskDc, _maskDib, 0, (uint)_maskHeight, (IntPtr)_mask, ref info, 0);
-        SelectObject(_maskDc, _maskDib);
-        if (previous != IntPtr.Zero && previous != _maskDib) SelectObject(_maskDc, previous);
+        if (_maskDc == IntPtr.Zero)
+        {
+            IntPtr screen = GetDC(IntPtr.Zero);
+            _maskDc = CreateCompatibleDC(screen);
+            ReleaseDC(IntPtr.Zero, screen);
+        }
+        if (_maskDc == IntPtr.Zero) return;
+        IntPtr next = CreateBuffer(_maskDc, width, height, out IntPtr bits);
+        if (next == IntPtr.Zero) return;
+        IntPtr previous = SelectObject(_maskDc, next);
+        if (previous == IntPtr.Zero)
+        {
+            DeleteObject(next);
+            return;
+        }
+        if (_maskDcOriginal == IntPtr.Zero) _maskDcOriginal = previous;
+        IntPtr old = _maskDib;
+        _maskDib = next;
+        if (old != IntPtr.Zero) DeleteObject(old);
+        _mask = (uint*)bits;
+        _maskWidth = width;
+        _maskHeight = height;
     }
 
     static IntPtr CreateBuffer(IntPtr dc, int width, int height, out IntPtr bits)
@@ -457,13 +475,10 @@ static class Surface
     [DllImport("user32")] static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
     [DllImport("user32")] static extern int FillRect(IntPtr hdc, ref Rect rect, IntPtr brush);
     [DllImport("gdi32")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
-    [DllImport("gdi32")] static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int width, int height);
     [DllImport("gdi32")] static extern IntPtr CreateSolidBrush(uint color);
     [DllImport("gdi32")] static extern uint SetBkColor(IntPtr hdc, uint color);
-    [DllImport("gdi32")] static extern int GetDIBits(IntPtr hdc, IntPtr bitmap, uint start, uint lines, IntPtr bits, ref BitmapInfo info, uint usage);
     [DllImport("gdi32")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BitmapInfo info, uint usage, out IntPtr bits, IntPtr section, uint offset);
     [DllImport("gdi32")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
-    [DllImport("gdi32")] static extern IntPtr GetStockObject(int obj);
     [DllImport("gdi32")] static extern bool DeleteObject(IntPtr obj);
     [DllImport("gdi32")] static extern bool DeleteDC(IntPtr hdc);
     [DllImport("gdi32", CharSet = CharSet.Unicode)] static extern IntPtr CreateFont(

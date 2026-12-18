@@ -402,7 +402,10 @@ if ($items.Count -eq 0) {
                 string.Equals(r.Id, inst.Id, StringComparison.OrdinalIgnoreCase)).ToList() ?? [];
             inst.LegacyCopy = records.Any(r => r.Mode == "copy");
             var rec = records.FirstOrDefault(r => r.Mode == "inplace");
-            if (records.Any(r => r.Status == "pending"))
+            var pendingRecords = records.Where(r => r.Status == "pending").ToList();
+            bool resumableReinject = pendingRecords.Count > 0 &&
+                pendingRecords.All(r => r.Mode == "inplace" && r.Reinjecting);
+            if (pendingRecords.Count > 0 && !resumableReinject)
             {
                 Reject(InstallState.PendingRecovery, "检测到未完成的操作，请先取消注入并校验备份");
                 return;
@@ -419,6 +422,20 @@ if ($items.Count -eq 0) {
             }
             inst.AsarSha256 = AsarUtil.Sha256File(inst.AsarPath);
             inst.ExeSha256 = AsarUtil.Sha256File(inst.ExePath);
+            if (resumableReinject && rec != null)
+            {
+                bool validFiles =
+                    (inst.AsarSha256 == rec.OriginalAsarSha256 || inst.AsarSha256 == rec.PatchedAsarSha256) &&
+                    (inst.ExeSha256 == rec.OriginalExeSha256 || inst.ExeSha256 == rec.PatchedExeSha256);
+                if (!validFiles)
+                {
+                    Reject(InstallState.PendingRecovery, "上次重新注入未完成，且安装文件已发生变化；请先取消注入并校验备份");
+                    return;
+                }
+                inst.State = InstallState.Injected;
+                inst.Reason = "检测到上次未完成的重新注入，可再次点击「重新注入」继续，或取消注入恢复原文件";
+                return;
+            }
             if (rec != null)
             {
                 bool ours = rec.PatchedAsarSha256 == inst.AsarSha256 && rec.PatchedExeSha256 == inst.ExeSha256;

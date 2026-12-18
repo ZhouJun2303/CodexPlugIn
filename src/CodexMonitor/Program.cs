@@ -11,6 +11,8 @@ static class Program
     const uint WmPaint = 0x000F;
     const uint WmErase = 0x0014;
     const uint WmTimer = 0x0113;
+    const uint WmApp = 0x8000;
+    const uint WmDataReady = WmApp + 1;
     const uint WmLButtonDown = 0x0201;
     const uint WmDpiChanged = 0x02E0;
     const uint WmExitSizeMove = 0x0232;
@@ -52,11 +54,18 @@ static class Program
     static IntPtr _focus = IntPtr.Zero;
     static int _focusArea;
     static int _dpi = 96;
+    static IntPtr _parentHandle = IntPtr.Zero;
     static int _parentPid;
     static string _dataDir = "";
     static SnapshotFile? _snapshot;
+    static SnapshotFile? _stagedSnapshot;
+    static bool _hasStagedSnapshot;
+    static ProgressStyle _stagedStyle = ProgressStyle.Default;
+    static bool _hasStagedStyle;
+    static bool _controlExit;
     static long _snapStamp = -1;
     static long _prefStamp = -1;
+    static int _readInFlight;
     static bool _stale;
     static ProgressStyle _style = ProgressStyle.Default;
     static string _visual = "";
@@ -69,12 +78,19 @@ static class Program
     static int Main(string[] args)
     {
         if (Has(args, "--self-test")) return Card.SelfTest();
-        if (!TryParent(args, out _parentPid) || !ParentAlive(_parentPid)) return 2;
+        if (!TryParent(args, out _parentPid)) return 2;
+        _parentHandle = OpenProcess(ProcessQueryLimited, false, (uint)_parentPid);
+        if (_parentHandle == IntPtr.Zero || !ParentAlive()) return 2;
         _dataDir = ArgValue(args, "--data");
         if (string.IsNullOrWhiteSpace(_dataDir)) _dataDir = DataFiles.DefaultDirectory();
 
         using var mutex = new Mutex(true, @"Local\CodexMonitor.Single", out bool created);
-        if (!created) return 0;
+        if (!created)
+        {
+            CloseHandle(_parentHandle);
+            _parentHandle = IntPtr.Zero;
+            return 0;
+        }
 
         try
         {
@@ -83,8 +99,8 @@ static class Program
             if (!CreateCardWindow()) return 3;
             PlaceInitial();
             ShowWindow(_hwnd, SwShowNoActivate);
-            Refresh(force: true);
             DataFiles.WriteControl(DataFiles.ControlPath(_dataDir), "external", Environment.ProcessId);
+            Refresh(force: true);
             _lastHeartbeat = Environment.TickCount64;
             SetTimer(_hwnd, 1, 500, IntPtr.Zero);
             SetTimer(_hwnd, 2, 1000, IntPtr.Zero);
@@ -98,6 +114,11 @@ static class Program
         }
         finally
         {
+            if (_parentHandle != IntPtr.Zero)
+            {
+                CloseHandle(_parentHandle);
+                _parentHandle = IntPtr.Zero;
+            }
             Release("codex");
             try { mutex.ReleaseMutex(); } catch (ApplicationException) { /* not owned */ }
         }
@@ -120,15 +141,14 @@ static class Program
         return int.TryParse(text, out pid) && pid > 0;
     }
 
-    static bool ParentAlive(int pid)
+    static bool ParentAlive()
     {
-        IntPtr handle = OpenProcess(ProcessQueryLimited, false, (uint)pid);
-        if (handle == IntPtr.Zero) return false;
+        if (_parentHandle == IntPtr.Zero) return false;
         try
         {
-            return GetExitCodeProcess(handle, out uint code) && code == StillActive;
+            return GetExitCodeProcess(_parentHandle, out uint code) && code == StillActive;
         }
-        finally { CloseHandle(handle); }
+        catch (Exception) { return false; }
     }
 
     static unsafe bool CreateCardWindow()
@@ -152,6 +172,8 @@ static class Program
     static void PlaceInitial()
     {
         _dpi = Math.Max(96, (int)GetDpiForWindow(_hwnd));
+        _width = Scale(BaseWidth);
+        _height = Scale(HeaderHeight + RowHeight + Pad);
         if (DataFiles.TryReadPosition(DataFiles.PreferencesPath(_dataDir), out int left, out int top))
             SetWindowPos(_hwnd, HwndTopmost, left, top, _width, _height, SwpNoActivate);
         else
@@ -164,18 +186,9 @@ static class Program
         Clamp();
     }
 
-    static void Refresh(bool force)
+    static void Refresh(bool force, bool schedule = true)
     {
-        string snapPath = DataFiles.SnapshotPath(_dataDir);
-        string prefPath = DataFiles.PreferencesPath(_dataDir);
-        bool snapChanged = Touch(snapPath, ref _snapStamp);
-        bool prefChanged = Touch(prefPath, ref _prefStamp);
-        if (snapChanged)
-        {
-            if (DataFiles.TryReadSnapshot(snapPath, out var next)) _snapshot = next;
-            else if (!File.Exists(snapPath)) _snapshot = null;
-        }
-        if (prefChanged) _style = DataFiles.ReadProgress(prefPath);
+        if (schedule) QueueRead();
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         bool stale = _snapshot == null || _snapshot.UpdatedAt <= 0 || now - _snapshot.UpdatedAt > 5000;
         int dpi = (int)GetDpiForWindow(_hwnd);
@@ -184,38 +197,156 @@ static class Program
             _dpi = dpi;
             force = true;
         }
-        if (!force && !snapChanged && !prefChanged && stale == _stale) return;
         _stale = stale;
         var lines = Card.Compose(_snapshot, now);
         var signature = new System.Text.StringBuilder();
         foreach (var line in lines)
             signature.Append(line.Text).Append('|').Append(line.Right).Append('|').Append(line.Detail).Append('|')
                 .Append(line.Meta).Append('|').Append(line.ContextPercent).Append('|').Append(line.Id).Append('\n');
-        signature.Append(_style.Show).Append(':').Append(_style.Opacity).Append(':').Append(_style.HeightPx).Append(':').Append(_dpi);
+        signature.Append(_style.Show).Append(':').Append(_style.Opacity).Append(':').Append(_style.HeightPx).Append(':')
+            .Append(_dpi).Append(':').Append(_stale);
         string visual = signature.ToString();
         if (!force && visual == _visual) return;
         _visual = visual;
         _lines = lines;
         Surface.Present(_hwnd, lines, _style, _dpi, ref _width, ref _height);
+        Clamp();
     }
 
-    static bool Touch(string path, ref long stamp)
+    static bool TryStamp(string path, out long stamp, out bool exists)
     {
-        long next = 0;
+        stamp = 0;
+        exists = false;
         try
         {
-            if (File.Exists(path)) next = File.GetLastWriteTimeUtc(path).Ticks;
+            if (!File.Exists(path)) return true;
+            stamp = File.GetLastWriteTimeUtc(path).Ticks;
+            exists = true;
+            return true;
         }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
-        if (next == stamp) return false;
-        stamp = next;
-        return true;
+    }
+
+    static void QueueRead()
+    {
+        if (Interlocked.CompareExchange(ref _readInFlight, 1, 0) != 0) return;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try { ReadFilesOnWorker(); }
+            catch (IOException) { /* retry on the next timer tick */ }
+            catch (UnauthorizedAccessException) { /* retry on the next timer tick */ }
+            catch (Exception) { /* keep the window responsive; retry next tick */ }
+            finally { Interlocked.Exchange(ref _readInFlight, 0); }
+        });
+    }
+
+    static void ReadFilesOnWorker()
+    {
+        string snapPath = DataFiles.SnapshotPath(_dataDir);
+        string prefPath = DataFiles.PreferencesPath(_dataDir);
+        bool changed = false;
+        if (TryStamp(snapPath, out long snapStamp, out bool snapExists))
+        {
+            if (snapExists)
+            {
+                if (snapStamp != _snapStamp)
+                {
+                    var state = DataFiles.ReadSnapshot(snapPath, out var next);
+                    if (state == DataFiles.ReadState.Ok)
+                    {
+                        lock (Gate) { _stagedSnapshot = next; _hasStagedSnapshot = true; }
+                        _snapStamp = snapStamp;
+                        changed = true;
+                    }
+                    else if (state == DataFiles.ReadState.Missing)
+                    {
+                        lock (Gate) { _stagedSnapshot = null; _hasStagedSnapshot = true; }
+                        _snapStamp = 0;
+                        changed = true;
+                    }
+                }
+            }
+            else if (_snapStamp != 0)
+            {
+                lock (Gate) { _stagedSnapshot = null; _hasStagedSnapshot = true; }
+                _snapStamp = 0;
+                changed = true;
+            }
+        }
+        if (TryStamp(prefPath, out long prefStamp, out bool prefExists))
+        {
+            if (prefExists)
+            {
+                if (prefStamp != _prefStamp)
+                {
+                    var state = DataFiles.ReadProgress(prefPath, out var style);
+                    if (state == DataFiles.ReadState.Ok)
+                    {
+                        lock (Gate) { _stagedStyle = style; _hasStagedStyle = true; }
+                        _prefStamp = prefStamp;
+                        changed = true;
+                    }
+                    else if (state == DataFiles.ReadState.Missing)
+                    {
+                        lock (Gate) { _stagedStyle = ProgressStyle.Default; _hasStagedStyle = true; }
+                        _prefStamp = 0;
+                        changed = true;
+                    }
+                }
+            }
+            else if (_prefStamp != 0)
+            {
+                lock (Gate) { _stagedStyle = ProgressStyle.Default; _hasStagedStyle = true; }
+                _prefStamp = 0;
+                changed = true;
+            }
+        }
+        if (DataFiles.ReadControlDisplay(DataFiles.ControlPath(_dataDir)) == "codex")
+        {
+            lock (Gate)
+            {
+                if (!_controlExit) { _controlExit = true; changed = true; }
+            }
+        }
+        if (changed) PostMessage(_hwnd, WmDataReady, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    static void ApplyStaged()
+    {
+        bool changed = false;
+        bool exit;
+        lock (Gate)
+        {
+            exit = _controlExit;
+            if (_hasStagedSnapshot)
+            {
+                _snapshot = _stagedSnapshot;
+                _stagedSnapshot = null;
+                _hasStagedSnapshot = false;
+                changed = true;
+            }
+            if (_hasStagedStyle)
+            {
+                _style = _stagedStyle;
+                _hasStagedStyle = false;
+                changed = true;
+            }
+        }
+        if (exit)
+        {
+            Release("codex");
+            DestroyWindow(_hwnd);
+            return;
+        }
+        if (changed) Refresh(force: false, schedule: false);
     }
 
     static void Heartbeat()
     {
-        if (!ParentAlive(_parentPid))
+        bool controlExit;
+        lock (Gate) { controlExit = _controlExit; }
+        if (controlExit || !ParentAlive())
         {
             Release("codex");
             DestroyWindow(_hwnd);
@@ -250,8 +381,8 @@ static class Program
         var work = WorkArea(_hwnd);
         int width = Math.Max(1, rect.Right - rect.Left);
         int height = Math.Max(1, rect.Bottom - rect.Top);
-        int x = Math.Clamp(rect.Left, work.Left - 8, Math.Max(work.Left - 8, work.Right - Math.Min(width, 120)));
-        int y = Math.Clamp(rect.Top, work.Top - 8, Math.Max(work.Top - 8, work.Bottom - 48));
+        int x = Math.Clamp(rect.Left, work.Left, Math.Max(work.Left, work.Right - width));
+        int y = Math.Clamp(rect.Top, work.Top, Math.Max(work.Top, work.Bottom - height));
         if (x != rect.Left || y != rect.Top)
             SetWindowPos(_hwnd, HwndTopmost, x, y, width, height, SwpNoActivate);
     }
@@ -378,6 +509,9 @@ static class Program
                 _dpi = Math.Max(96, (int)(wParam.ToInt64() >> 16));
                 Refresh(force: true);
                 return IntPtr.Zero;
+            case WmDataReady:
+                ApplyStaged();
+                return IntPtr.Zero;
             case WmTimer:
                 if (wParam == new IntPtr(1)) Refresh(force: false);
                 else Heartbeat();
@@ -473,6 +607,7 @@ static class Program
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32")] static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+    [DllImport("user32")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32")] static extern bool ScreenToClient(IntPtr hwnd, ref WinPoint point);
     [DllImport("user32")] static extern bool DestroyWindow(IntPtr hwnd);

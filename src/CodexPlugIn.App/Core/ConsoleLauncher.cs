@@ -11,8 +11,10 @@ namespace CodexPlugIn.Core;
 /// </summary>
 public static class ConsoleLauncher
 {
-    public static async Task<int> RunVisibleAsync(IReadOnlyList<string> args, string title)
+    public static async Task<int> RunVisibleAsync(IReadOnlyList<string> args, string title,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         string exe = Environment.ProcessPath ?? "";
         if (string.IsNullOrWhiteSpace(exe))
             throw new InvalidOperationException("无法确定当前可执行文件路径");
@@ -37,6 +39,7 @@ public static class ConsoleLauncher
             $"console-{Environment.ProcessId}-{Guid.NewGuid():N}.cmd");
         string resultPath = Path.Combine(ModifierLog.LogDir,
             $"console-result-{Environment.ProcessId}-{Guid.NewGuid():N}.txt");
+        cancellationToken.ThrowIfCancellationRequested();
         File.WriteAllText(batchPath, BuildBatchScript(safeTitle), Encoding.ASCII);
         try
         {
@@ -58,7 +61,7 @@ public static class ConsoleLauncher
                 throw new InvalidOperationException("无法启动 cmd 窗口");
             try
             {
-                await proc.WaitForExitAsync().ConfigureAwait(false);
+                await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
                 return ReadResultFile(resultPath) ?? proc.ExitCode;
             }
             catch (OperationCanceledException)

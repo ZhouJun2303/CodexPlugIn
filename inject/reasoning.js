@@ -87,9 +87,9 @@ function chooseDeepSeekEffort(options) {
   const requested = cleanEffort(opts.requested);
   if (requested) return mapEffortForDeepSeek(requested);
   const fallback = cleanEffort(opts.fallback);
-  if (DEEPSEEK_EFFORTS.includes(fallback)) return fallback;
-  return codexDefaultEffort(opts.model)
-    ? mapEffortForDeepSeek(codexDefaultEffort(opts.model)) : 'high';
+  if (fallback && fallback !== 'auto') return mapEffortForDeepSeek(fallback);
+  const modelDefault = codexDefaultEffort(opts.model);
+  return modelDefault ? mapEffortForDeepSeek(modelDefault) : 'high';
 }
 
 function isReviewRequest(route, headers, parsed) {

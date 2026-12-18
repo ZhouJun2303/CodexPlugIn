@@ -25,7 +25,16 @@ internal static class MonitorInstall
                 return true;
             }
 
-            File.Copy(source, dest, overwrite: true);
+            string temp = dest + ".tmp-" + Environment.ProcessId + "-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.Copy(source, temp, overwrite: true);
+                File.Move(temp, dest, overwrite: true);
+            }
+            finally
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { /* best effort */ }
+            }
             message = "已安装桌面监控程序 CodexMonitor.exe。";
             return true;
         }
@@ -60,9 +69,16 @@ internal static class MonitorInstall
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodexPlugIn");
         Directory.CreateDirectory(dir);
         string dest = Path.Combine(dir, "CodexMonitor.exe");
-        string temp = dest + ".tmp-" + Environment.ProcessId;
-        using (var file = File.Create(temp)) stream.CopyTo(file);
-        File.Move(temp, dest, true);
+        string temp = dest + ".tmp-" + Environment.ProcessId + "-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            using (var file = File.Create(temp)) stream.CopyTo(file);
+            File.Move(temp, dest, true);
+        }
+        finally
+        {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch { /* best effort */ }
+        }
         return dest;
     }
 

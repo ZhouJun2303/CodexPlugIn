@@ -659,6 +659,48 @@ public static class SelfTest
         try { ConfigRecovery.Recover(config, dir, _ => {}); throw new Exception("Corrupted backup accepted"); }
         catch (InvalidDataException) { }
         if (File.ReadAllText(config) != applied) throw new Exception("Config changed on backup error");
+
+        // Crash between writing pending overlay state and promoting the backup:
+        // the pending next backup restores even though the committed backup is corrupt.
+        string nextBackup = Path.Combine(dir, "original-config.next.toml");
+        string nextOriginal = "# user\nmodel_provider = \"demo2\"\nnotify = [\"next\"]\n";
+        string nextApplied = "# user\nmodel_provider = \"codex_plugin\"\nnotify = [\"next\"]\n\n" + block + "\n";
+        var nextOriginalBytes = AsarUtil.Utf8(nextOriginal);
+        var nextAppliedBytes = AsarUtil.Utf8(nextApplied);
+        File.WriteAllBytes(config, nextAppliedBytes);
+        File.WriteAllBytes(nextBackup, nextOriginalBytes);
+        File.WriteAllText(snapshotPath, new JsonObject
+        {
+            ["existed"] = true,
+            ["originalHash"] = AsarUtil.Sha256Hex(bomOriginal),
+            ["appliedHash"] = AsarUtil.Sha256Hex(bomApplied),
+            ["pending"] = new JsonObject
+            {
+                ["existed"] = true,
+                ["originalHash"] = AsarUtil.Sha256Hex(nextOriginalBytes),
+                ["appliedHash"] = AsarUtil.Sha256Hex(nextAppliedBytes),
+            },
+        }.ToJsonString());
+        if (!ConfigRecovery.Recover(config, dir, _ => {}) || File.ReadAllText(config) != nextOriginal)
+            throw new Exception("Pending overlay transaction did not restore its original config");
+
+        // A missing pending backup falls back to the committed descriptor.
+        Setup(original, applied, applied);
+        File.Delete(nextBackup);
+        File.WriteAllText(snapshotPath, new JsonObject
+        {
+            ["existed"] = true,
+            ["originalHash"] = AsarUtil.Sha256Hex(AsarUtil.Utf8(original)),
+            ["appliedHash"] = AsarUtil.Sha256Hex(AsarUtil.Utf8(applied)),
+            ["pending"] = new JsonObject
+            {
+                ["existed"] = true,
+                ["originalHash"] = AsarUtil.Sha256Hex(nextOriginalBytes),
+                ["appliedHash"] = AsarUtil.Sha256Hex(nextAppliedBytes),
+            },
+        }.ToJsonString());
+        if (!ConfigRecovery.Recover(config, dir, _ => {}) || File.ReadAllText(config) != original)
+            throw new Exception("Committed overlay descriptor fallback failed");
     }
 
     private static void TestRecoveryPreflight()
@@ -674,6 +716,28 @@ public static class SelfTest
         try { Injector.ValidateRestore(rec); throw new Exception("External changes accepted"); }
         catch (IOException) { }
         if (File.ReadAllText(rec.AsarPath) != "external") throw new Exception("Preflight wrote to disk");
+
+        string target = Path.Combine(test.Root, "in-place.bin");
+        byte[] originalBytes = AsarUtil.Utf8("original-content");
+        byte[] replacement = AsarUtil.Utf8(new string('x', 4096));
+        File.WriteAllBytes(target, originalBytes);
+        string sddl = AclHelper.CaptureSddl(target);
+        var stamp = new DateTime(2025, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(target, stamp);
+        AclHelper.WriteInPlace(target, replacement, sddl);
+        if (!File.ReadAllBytes(target).SequenceEqual(replacement) ||
+            File.GetLastWriteTimeUtc(target) != stamp ||
+            !AclHelper.SameSddl(AclHelper.CaptureSddl(target), sddl))
+            throw new Exception("Atomic in-place write changed content, metadata or ACL");
+        if (Directory.EnumerateFiles(test.Root, "*.tmp-*").Any())
+            throw new Exception("Atomic in-place write left a temporary file");
+        originalBytes[0] ^= 1;
+        File.WriteAllBytes(target, originalBytes);
+        try { AclHelper.WriteInPlace(target, replacement, sddl, new CancellationToken(true)); throw new Exception("Canceled write accepted"); }
+        catch (OperationCanceledException) { }
+        if (!File.ReadAllBytes(target).SequenceEqual(originalBytes) ||
+            Directory.EnumerateFiles(test.Root, "*.tmp-*").Any())
+            throw new Exception("Canceled in-place write changed the target or leaked a temporary file");
     }
 
     private static void TestReinjectPreflight()

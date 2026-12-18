@@ -46,6 +46,7 @@ public sealed class InstalledPatchRecord
     public string ExeSddl { get; set; } = "";
     public string InjectedAt { get; set; } = "";
     public string Status { get; set; } = "pending";
+    public bool Reinjecting { get; set; }
     public FileAttributes? AsarAttributes { get; set; }
     public FileAttributes? ExeAttributes { get; set; }
     public DateTime? AsarWrittenUtc { get; set; }
