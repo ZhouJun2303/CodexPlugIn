@@ -11,10 +11,16 @@ static unsafe partial class Surface
     static uint* _pixels, _mask;
     static int _width, _height, _dpi = 96;
     static readonly Dictionary<(int Size, int Weight, bool Icon), IntPtr> Fonts = [];
+    // Only the visible arcs change between snapshots. Keep the original background
+    // for antialiased pixels so successive frames never accumulate opacity.
+    readonly record struct RingPixel(int Index, uint Background, uint Tone, byte Alpha, double? Fraction);
+    static readonly List<RingPixel> RingPixels = [];
+    public static bool HasAnimatedRings => RingPixels.Count != 0;
 
     public static void Present(IntPtr hwnd, Card card, ProgressStyle style, int dpi,
-        ref int width, ref int height)
+        ref int width, ref int height, double elapsedMs = 0)
     {
+        RingPixels.Clear();
         if (dpi != _dpi)
         {
             ReleaseBuffers();
@@ -24,12 +30,18 @@ static unsafe partial class Surface
         height = Scale(Measure(card, style));
         if (!Ensure(width, height)) return;
         Draw(card, style);
-        if (!GetWindowRect(hwnd, out var rect)) return;
-        var origin = new Point { X = rect.Left, Y = rect.Top };
+        PaintRings(elapsedMs);
+        PresentBuffer(hwnd);
+    }
+
+    static void PresentBuffer(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
         var zero = new Point();
-        var size = new Size { Cx = width, Cy = height };
+        var size = new Size { Cx = _width, Cy = _height };
         var blend = new BlendFunction { SourceConstantAlpha = 255, AlphaFormat = AcSrcAlpha };
-        UpdateLayeredWindow(hwnd, IntPtr.Zero, ref origin, ref size, _dc, ref zero, 0, ref blend, UlwAlpha);
+        // A null destination keeps the window at its current position during drags.
+        UpdateLayeredWindow(hwnd, IntPtr.Zero, IntPtr.Zero, ref size, _dc, ref zero, 0, ref blend, UlwAlpha);
     }
 
     public static void Release()
@@ -42,6 +54,7 @@ static unsafe partial class Surface
 
     static void ReleaseBuffers()
     {
+        RingPixels.Clear();
         // A selected bitmap or font cannot be deleted until it is detached.
         if (_dc != IntPtr.Zero) DeleteDC(_dc);
         if (_maskDc != IntPtr.Zero) DeleteDC(_maskDc);
@@ -132,8 +145,7 @@ static unsafe partial class Surface
     {
         if ((uint)x >= (uint)_width || (uint)y >= (uint)_height || alpha <= 0) return;
         ref uint pixel = ref _pixels[y * _width + x];
-        if (alpha >= 255) { pixel = 0xff000000 | rgb; return; }
-        Over(ref pixel, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb, (byte)alpha);
+        pixel = Over(pixel, rgb, alpha);
     }
 
     static void Box(int x, int y, int width, int height, int radius, uint rgb, int alpha = 255, bool border = false)
@@ -153,9 +165,9 @@ static unsafe partial class Surface
         }
     }
 
-    static void Ring(int x, int y, double percent, uint tone)
+    static void Ring(int x, int y, double percent, uint tone, bool animate)
     {
-        int d = Scale(28);
+        int left = Scale(x), top = Scale(y), d = Scale(28);
         double radius = d / 2d - Scale(2);
         double thickness = d / 24d;
         for (int j = 0; j < d; j++)
@@ -163,14 +175,48 @@ static unsafe partial class Surface
         {
             double dx = i + 0.5 - d / 2d, dy = j + 0.5 - d / 2d;
             double coverage = thickness + 0.5 - Math.Abs(Math.Sqrt(dx * dx + dy * dy) - radius);
-            if (coverage <= 0) continue;
+            if (coverage <= 0 || (uint)(left + i) >= (uint)_width || (uint)(top + j) >= (uint)_height) continue;
             double angle = Math.Atan2(dx, -dy) / Math.Tau;
             if (angle < 0) angle++;
             if (percent < 0 && (int)(angle * 12) % 2 != 0) continue;
-            Blend(Scale(x) + i, Scale(y) + j, angle * 100 < percent ? tone : Track, (int)(255 * Math.Min(coverage, 1)));
+            bool filled = angle * 100 < percent;
+            byte alpha = (byte)(255 * Math.Min(coverage, 1));
+            // A displayed 0% can still have a subpixel arc. Keep the track pulsing.
+            if (animate && (filled || percent < 1))
+            {
+                int index = (top + j) * _width + left + i;
+                RingPixels.Add(new(index, _pixels[index], tone, alpha, filled ? angle * 100 / percent : null));
+            }
+            else Blend(left + i, top + j, filled ? tone : Track, alpha);
         }
         Text(percent < 0 ? "—" : Math.Floor(percent).ToString("0"), tone, x, y, 28, 28,
             percent >= 100 ? 10 : 11, 700, Align.Center);
+    }
+
+    public static void AnimateRings(IntPtr hwnd, double elapsedMs)
+    {
+        if (PaintRings(elapsedMs)) PresentBuffer(hwnd);
+    }
+
+    static bool PaintRings(double elapsedMs)
+    {
+        if (!HasAnimatedRings) return false;
+        // Match the HUD's 1.6 s cycle, holding the actual usage for the last 18%.
+        double phase = elapsedMs % 1600 / 1600;
+        double fill = .5 - .5 * Math.Cos(Math.PI * Math.Min(1, phase / .82));
+        double pulse = .5 - .5 * Math.Cos(Math.Tau * phase);
+        uint waitTone = Over(Track, Accent, (byte)(255 * pulse)) & 0xffffff;
+        bool changed = false;
+        foreach (var p in RingPixels)
+        {
+            uint next = p.Fraction is double fraction
+                ? Over(p.Background, fraction < fill ? p.Tone : Track, p.Alpha)
+                : Over(p.Background, waitTone, (byte)(p.Alpha * (.45 + .55 * pulse)));
+            if (_pixels[p.Index] == next) continue;
+            _pixels[p.Index] = next;
+            changed = true;
+        }
+        return changed;
     }
 
     static void Chart(double[] points, double mean, int x, int y, int width, int height, bool latency)
@@ -231,16 +277,17 @@ static unsafe partial class Surface
         return dx * dx + dy * dy <= radius * radius;
     }
 
-    static void Over(ref uint pixel, byte red, byte green, byte blue, byte alpha)
+    static uint Over(uint dst, uint rgb, int alpha)
     {
-        if (alpha == 0) return;
-        uint dst = pixel;
+        if (alpha >= 255) return 0xff000000 | rgb;
+        if (alpha <= 0) return dst;
+        byte red = (byte)(rgb >> 16), green = (byte)(rgb >> 8), blue = (byte)rgb;
         int inv = 255 - alpha;
         byte nb = (byte)((blue * alpha + (dst & 0xFF) * inv) / 255);
         byte ng = (byte)((green * alpha + ((dst >> 8) & 0xFF) * inv) / 255);
         byte nr = (byte)((red * alpha + ((dst >> 16) & 0xFF) * inv) / 255);
         byte na = (byte)(alpha + ((dst >> 24) & 0xFF) * inv / 255);
-        pixel = (uint)(nb | (ng << 8) | (nr << 16) | (na << 24));
+        return (uint)(nb | (ng << 8) | (nr << 16) | (na << 24));
     }
 
     static int Scale(int value) => (value * _dpi + 48) / 96;
@@ -286,9 +333,8 @@ static unsafe partial class Surface
     }
 
     [DllImport("user32")] static extern bool UpdateLayeredWindow(
-        IntPtr hwnd, IntPtr hdcDst, ref Point origin, ref Size size, IntPtr hdcSrc, ref Point source,
+        IntPtr hwnd, IntPtr hdcDst, IntPtr origin, ref Size size, IntPtr hdcSrc, ref Point source,
         uint colorKey, ref BlendFunction blend, uint flags);
-    [DllImport("user32")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32")] static extern int FillRect(IntPtr hdc, ref Rect rect, IntPtr brush);
     [DllImport("gdi32")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
     [DllImport("gdi32")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BitmapInfo info, uint usage, out IntPtr bits, IntPtr section, uint offset);

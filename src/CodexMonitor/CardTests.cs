@@ -53,7 +53,9 @@ static unsafe partial class Surface
             var style = ProgressStyle.Default;
             void Render(Card value, int dpi = 96) => Present(IntPtr.Zero, value, style, dpi, ref width, ref height);
             Render(Card.Compose(null, 1));
-            if (_pixels == null || _pixels[0] != 0 || !InsideCard(20, 20)) return 15;
+            if (_pixels == null || _pixels[0] != 0 || !InsideCard(20, 20) || HasAnimatedRings) return 15;
+            int ringResult = TestRings(Card.Parse(sample)!);
+            if (ringResult != 0) return ringResult;
             SettingsOpen = true;
             style = style with { Show = true };
             Render(card);
@@ -76,10 +78,13 @@ static unsafe partial class Surface
             SettingsOpen = false;
             style = style with { Expanded = false };
             Render(card);
-            if (height != Header || Hots.Any(h => h.Kind == HitKind.Row)) return 20;
+            if (height != Header || Hots.Any(h => h.Kind == HitKind.Row) || HasAnimatedRings) return 20;
+            style = style with { Expanded = true };
+            Render(card);
+            if (!HasAnimatedRings) return 38;
         }
         finally { Release(); }
-        if (_pixels != null || _mask != null || Hots.Count != 0 || Fonts.Count != 0) return 21;
+        if (_pixels != null || _mask != null || Hots.Count != 0 || Fonts.Count != 0 || HasAnimatedRings) return 21;
         var dir = Directory.CreateTempSubdirectory("codex-card-");
         try
         {
@@ -93,6 +98,59 @@ static unsafe partial class Surface
                 x != 42 || y != 16 || !File.ReadAllText(path).Contains("other")) return 23;
         }
         finally { dir.Delete(true); }
+        return 0;
+    }
+
+    static int TestRings(SnapshotFile snap)
+    {
+        int width = 0, height = 0;
+        var row = snap.Rows![0];
+        row.ContextLeft = 590; // 41% used
+        void Render(double elapsed = 0, long now = 1) =>
+            Present(IntPtr.Zero, Card.Compose(snap, now), ProgressStyle.Default, 96, ref width, ref height, elapsed);
+        uint[] Region(int top, int inset = 0)
+        {
+            int side = 28 - 2 * inset;
+            var pixels = new uint[side * side];
+            for (int y = 0; y < side; y++)
+                new ReadOnlySpan<uint>(_pixels + (top + inset + y) * width + 18 + inset, side)
+                    .CopyTo(pixels.AsSpan(y * side));
+            return pixels;
+        }
+        const int first = Header + 37;
+        int second = first + RowHeight(Card.Compose(snap, 1).Rows[0], ProgressStyle.Default);
+        Render();
+        var start = Region(first);
+        var digits = Region(first, 7);
+        var unknown = Region(second);
+        if (!HasAnimatedRings || !PaintRings(656)) return 29;
+        var middle = Region(first);
+        if (start.SequenceEqual(middle) || !digits.SequenceEqual(Region(first, 7)) ||
+            unknown.SequenceEqual(Region(second)) || PaintRings(656)) return 30;
+        row.Rate++;
+        Render(656);
+        if (!middle.SequenceEqual(Region(first))) return 31;
+        PaintRings(1400);
+        var full = Region(first);
+        if (middle.SequenceEqual(full) || !digits.SequenceEqual(Region(first, 7))) return 32;
+        PaintRings(1600);
+        if (!start.SequenceEqual(Region(first)) || !unknown.SequenceEqual(Region(second))) return 33;
+        Render(now: 6000);
+        if (HasAnimatedRings || !full.SequenceEqual(Region(first))) return 34;
+        row.Running = snap.Rows[1].Running = false;
+        Render();
+        if (HasAnimatedRings || PaintRings(800) || !full.SequenceEqual(Region(first))) return 35;
+        row.Running = true;
+        row.ContextLeft = row.ContextWindow;
+        Render();
+        var zero = Region(first);
+        if (!PaintRings(800) || zero.SequenceEqual(Region(first))) return 36;
+        row.ContextLeft = 999;
+        Render();
+        if (!PaintRings(800)) return 39;
+        row.CompletedAt = 1;
+        Render();
+        if (HasAnimatedRings) return 37;
         return 0;
     }
 }

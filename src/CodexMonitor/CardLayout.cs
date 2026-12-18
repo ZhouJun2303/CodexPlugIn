@@ -172,7 +172,7 @@ static unsafe partial class Surface
         int right = row.Provider.Length > 0 ? 244 : 406;
         Text(row.Title, Ink, left, y + 4, right - left, 26, 13, 700);
         Text(row.Provider, Muted, 251, y + 4, 155, 26, 12, 400, Align.Right);
-        Ring(18, y + 37, row.Context, Tone(row.Context));
+        Ring(18, y + 37, row.Context, Tone(row.Context), row.AnimateRing);
         Text(row.Usage, Muted, 53, y + 35, 174, 32);
         var color = BandColor(row.Band);
         Chart(row.Trend, row.Mean, 235, y + 34, 78, 16, false);

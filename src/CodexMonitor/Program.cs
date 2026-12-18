@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -31,6 +32,9 @@ static class Program
     const uint WmPaint = 0x000F;
     const uint WmErase = 0x0014;
     const uint WmTimer = 0x0113;
+    const int RingTimer = 3;
+    const uint RingFrameMs = 100;
+    static readonly Stopwatch RingClock = new();
     const uint WmLButtonDown = 0x0201;
     const uint WmDpiChanged = 0x02E0;
     const uint WmExitSizeMove = 0x0232;
@@ -243,10 +247,20 @@ static class Program
 
     static void Redraw()
     {
-        if (!_cardVisible || _card == null) return;
+        if (!_cardVisible || _card == null) { StopRings(); return; }
         int oldWidth = _width, oldHeight = _height;
-        Surface.Present(_hwnd, _card, _style, _dpi, ref _width, ref _height);
+        Surface.Present(_hwnd, _card, _style, _dpi, ref _width, ref _height, RingClock.Elapsed.TotalMilliseconds);
+        if (!Surface.HasAnimatedRings) StopRings();
+        else if (!RingClock.IsRunning && SetTimer(_hwnd, RingTimer, RingFrameMs, IntPtr.Zero) != IntPtr.Zero)
+            RingClock.Start();
         if (_slider == Surface.HitKind.None && (oldWidth != _width || oldHeight != _height)) Clamp();
+    }
+
+    static void StopRings()
+    {
+        if (!RingClock.IsRunning) return;
+        KillTimer(_hwnd, RingTimer);
+        RingClock.Reset();
     }
 
     public static void ShowCard()
@@ -260,6 +274,7 @@ static class Program
     {
         EndSlider();
         _visibility.Manual(false);
+        StopRings();
         ShowWindow(_hwnd, 0);
     }
 
@@ -524,13 +539,16 @@ static class Program
                 return IntPtr.Zero;
             case WmTimer:
                 if (wParam == new IntPtr(1)) Refresh(force: false);
-                else Heartbeat();
+                else if (wParam == new IntPtr(2)) Heartbeat();
+                else if (wParam == RingTimer && RingClock.IsRunning && _cardVisible)
+                    Surface.AnimateRings(_hwnd, RingClock.Elapsed.TotalMilliseconds);
                 return IntPtr.Zero;
             case WmDestroy:
                 if (hwnd != _hwnd) return IntPtr.Zero;
                 Tray.Remove(_trayHwnd == IntPtr.Zero ? hwnd : _trayHwnd);
                 if (_trayHwnd != IntPtr.Zero) DestroyWindow(_trayHwnd);
                 EndSlider();
+                StopRings();
                 _card = null;
                 _snapshot = null;
                 Surface.Release();
@@ -631,6 +649,7 @@ static class Program
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32")] static extern IntPtr SetTimer(IntPtr hwnd, IntPtr id, uint ms, IntPtr proc);
+    [DllImport("user32")] static extern bool KillTimer(IntPtr hwnd, IntPtr id);
     [DllImport("user32")] static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
     [DllImport("user32")] static extern int GetMessage(out Msg message, IntPtr hwnd, uint min, uint max);
     [DllImport("user32")] static extern bool TranslateMessage(ref Msg message);

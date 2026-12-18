@@ -85,7 +85,7 @@ readonly record struct ProgressStyle(bool Show, double Opacity, int HeightPx, do
 readonly record struct CardHeader(string Rate, string Count, string ThreadId, string Provider, string Draft,
     bool Dark, string Effort, string EffortNote, bool Stale, int Recent);
 
-readonly record struct CardLine(string Id, string Title, string Provider, bool Current, double Context,
+readonly record struct CardLine(string Id, string Title, string Provider, bool Current, bool AnimateRing, double Context,
     string Usage, string Rate, string Average, int Band, string Latency, string Totals, string Profile,
     double Mean, double[] Trend, double[] FirstTokens)
 {
@@ -190,7 +190,8 @@ sealed record Card(CardHeader Header, List<CardLine> Rows)
         if (row.TotalMs is >= 0) totals += (totals.Length == 0 ? "" : "    ") + "总耗时 " + FormatDuration(row.TotalMs.Value);
         var latency = Series(row.FirstTokenTrend, 32);
         if (latency.Length == 0 && row.FirstTokenMs is >= 0) latency = [row.FirstTokenMs.Value];
-        return new CardLine(row.Id!, title, row.Provider ?? "", current, ContextPercent(row), usage, rate,
+        return new CardLine(row.Id!, title, row.Provider ?? "", current, running && row.CompletedAt is not > 0,
+            ContextPercent(row), usage, rate,
             running ? avg : row.Avg > 0 ? status : "", band, FirstTokenText(row), totals,
             ProfileText(profile ?? row), row.Avg, Series(row.Trend, 48), latency);
     }
