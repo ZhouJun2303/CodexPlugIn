@@ -42,7 +42,7 @@ static class Program
     const int FwNormal = 400;
     const int MonitorDefaultToNearest = 2;
 
-    const int BaseWidth = 380;
+    const int BaseWidth = 460;
     const int HeaderHeight = 36;
     const int RowHeight = 24;
     const int Pad = 12;
@@ -144,7 +144,7 @@ static class Program
         if (RegisterClassEx(ref wc) == 0) return false;
         _width = Scale(BaseWidth);
         _height = Scale(HeaderHeight + RowHeight + Pad);
-        _hwnd = CreateWindowEx(WsExTopmost | WsExToolWindow | WsExLayered | WsExNoRedirection, wc.lpszClassName, "Codex",
+        _hwnd = CreateWindowEx(WsExTopmost | WsExToolWindow | WsExLayered, wc.lpszClassName, "Codex",
             WsPopup, 80, 80, _width, _height, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
         return _hwnd != IntPtr.Zero;
     }
@@ -178,12 +178,19 @@ static class Program
         if (prefChanged) _style = DataFiles.ReadProgress(prefPath);
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         bool stale = _snapshot == null || _snapshot.UpdatedAt <= 0 || now - _snapshot.UpdatedAt > 5000;
+        int dpi = (int)GetDpiForWindow(_hwnd);
+        if (dpi >= 96 && dpi != _dpi)
+        {
+            _dpi = dpi;
+            force = true;
+        }
         if (!force && !snapChanged && !prefChanged && stale == _stale) return;
         _stale = stale;
         var lines = Card.Compose(_snapshot, now);
         var signature = new System.Text.StringBuilder();
         foreach (var line in lines)
-            signature.Append(line.Text).Append('|').Append(line.ContextPercent).Append('|').Append(line.Id).Append('\n');
+            signature.Append(line.Text).Append('|').Append(line.Right).Append('|').Append(line.Detail).Append('|')
+                .Append(line.Meta).Append('|').Append(line.ContextPercent).Append('|').Append(line.Id).Append('\n');
         signature.Append(_style.Show).Append(':').Append(_style.Opacity).Append(':').Append(_style.HeightPx).Append(':').Append(_dpi);
         string visual = signature.ToString();
         if (!force && visual == _visual) return;
@@ -265,16 +272,50 @@ static class Program
         var point = new WinPoint { X = (short)(value & 0xFFFF), Y = (short)((value >> 16) & 0xFFFF) };
         ScreenToClient(_hwnd, ref point);
         if (!Surface.InsideCard(point.X, point.Y)) return new IntPtr(HtTransparent);
+        if (Surface.TryHit(point.X, point.Y, out var kind, out _, out _) && kind == Surface.HitKind.Settings)
+            return new IntPtr(HtClient);
         if (point.Y < Surface.HeaderHeight) return new IntPtr(HtCaption);
         return new IntPtr(HtClient);
     }
 
     static void OpenRow(IntPtr packed)
     {
-        int y = (short)((packed.ToInt32() >> 16) & 0xFFFF);
-        string id = Surface.Hit(y);
-        if (id.Length == 0) return;
-        try { DataFiles.WriteOpenThread(DataFiles.CommandPath(_dataDir), id); }
+        int value = packed.ToInt32();
+        int x = (short)(value & 0xFFFF);
+        int y = (short)((value >> 16) & 0xFFFF);
+        if (!Surface.TryHit(x, y, out var kind, out var id, out double along)) return;
+        try
+        {
+            if (kind == Surface.HitKind.Settings)
+            {
+                Surface.SettingsOpen = !Surface.SettingsOpen;
+                Refresh(force: true);
+                return;
+            }
+            if (kind == Surface.HitKind.Show)
+            {
+                _style = new ProgressStyle(!_style.Show, _style.Opacity, _style.HeightPx);
+                DataFiles.WriteProgress(DataFiles.PreferencesPath(_dataDir), _style);
+                Refresh(force: true);
+                return;
+            }
+            if (kind == Surface.HitKind.Opacity)
+            {
+                _style = ProgressStyle.Clamp(_style.Show, 0.1 + along * 0.9, _style.HeightPx);
+                DataFiles.WriteProgress(DataFiles.PreferencesPath(_dataDir), _style);
+                Refresh(force: true);
+                return;
+            }
+            if (kind == Surface.HitKind.Height)
+            {
+                _style = ProgressStyle.Clamp(_style.Show, _style.Opacity, 2 + along * 12);
+                DataFiles.WriteProgress(DataFiles.PreferencesPath(_dataDir), _style);
+                Refresh(force: true);
+                return;
+            }
+            if (kind != Surface.HitKind.Row || id.Length == 0) return;
+            DataFiles.WriteOpenThread(DataFiles.CommandPath(_dataDir), id);
+        }
         catch (IOException) { return; }
         catch (UnauthorizedAccessException) { return; }
         FocusParent();

@@ -92,6 +92,42 @@ static class DataFiles
         catch (UnauthorizedAccessException) { return false; }
     }
 
+    public static void WriteProgress(string path, ProgressStyle style)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true }))
+        {
+            writer.WriteStartObject();
+            try
+            {
+                if (File.Exists(path))
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(path));
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (var property in doc.RootElement.EnumerateObject())
+                        {
+                            if (IsProgressKey(property.Name)) continue;
+                            property.WriteTo(writer);
+                        }
+                    }
+                }
+            }
+            catch (IOException) { /* keep the new progress values */ }
+            catch (JsonException) { /* a damaged preferences file is replaced */ }
+            writer.WriteBoolean("showProgressBars", style.Show);
+            writer.WriteNumber("progressOpacity", style.Opacity);
+            writer.WriteNumber("progressHeight", style.HeightPx);
+            writer.WriteEndObject();
+        }
+        WriteAtomic(path, Encoding.UTF8.GetString(stream.ToArray()) + "\n");
+    }
+
+    static bool IsProgressKey(string name)
+        => name.Equals("showProgressBars", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("progressOpacity", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("progressHeight", StringComparison.OrdinalIgnoreCase);
+
     public static void WritePosition(string path, int left, int top)
     {
         using var stream = new MemoryStream();

@@ -447,19 +447,6 @@
       progressHeight: prefs && Number.isFinite(Number(prefs.progressHeight)) ? Number(prefs.progressHeight) : 4,
     };
   }
-  function setLocalMonitorPrefs(patch) {
-    if (!state) return null;
-    state.monitor = state.monitor || {};
-    var merged = Object.assign({ showProgressBars: false, progressOpacity: 0.36, progressHeight: 4 },
-      state.monitor.prefs || {}, patch || {});
-    merged.showProgressBars = !!merged.showProgressBars;
-    var opacity = Number(merged.progressOpacity);
-    var height = Number(merged.progressHeight);
-    merged.progressOpacity = Number.isFinite(opacity) ? Math.max(0.1, Math.min(1, opacity)) : 0.36;
-    merged.progressHeight = Number.isFinite(height) ? Math.max(2, Math.min(14, Math.round(height))) : 4;
-    state.monitor.prefs = merged;
-    return merged;
-  }
   function tag(text, cls) {
     return '<span class="cp-tag ' + (cls || '') + '">' + esc(text) + '</span>';
   }
@@ -732,21 +719,7 @@
           (n === (st.prefs?.recentCount || 2) ? ' checked' : '') + '><span>' + n + '</span></label>';
       }).join('') + '</div></div>' +
       '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-entry"' + (!st.prefs || st.prefs.entrySpeedVisible !== false ? ' checked' : '') + '> 侧栏显示运行中任务的总速度</label></div>' +
-      (function () {
-        var progress = monitorPrefs();
-        var opacityPct = Math.round(progress.progressOpacity * 100);
-        var barHeight = Math.round(progress.progressHeight);
-        return '<div class="cp-pref-row"><label><input type="checkbox" role="switch" data-cp-field="pref-progress-show"' +
-          (progress.showProgressBars ? ' checked' : '') + '> 显示半透明上下文进度条</label></div>' +
-          '<div class="cp-pref-row cp-pref-slider"><div class="cp-pref-range-head"><span>进度条不透明度</span>' +
-          '<output data-cp-output="pref-progress-opacity">' + opacityPct + '%</output></div>' +
-          '<input type="range" min="10" max="100" step="1" data-cp-field="pref-progress-opacity" value="' + opacityPct +
-          '" aria-label="进度条不透明度"></div>' +
-          '<div class="cp-pref-row cp-pref-slider"><div class="cp-pref-range-head"><span>进度条高度</span>' +
-          '<output data-cp-output="pref-progress-height">' + barHeight + ' px</output></div>' +
-          '<input type="range" min="2" max="14" step="1" data-cp-field="pref-progress-height" value="' + barHeight +
-          '" aria-label="进度条高度"></div>';
-      })() +
+      '<div class="cp-hint">半透明进度条在桌面悬浮卡片右上角「设置」里调整。两个开关可以同时打开。</div>' +
       '</div></div>';
 
     // Status footer
@@ -1161,28 +1134,6 @@
     if (field === 'name' || field === 'baseUrl' || field === 'apiKey' || field === 'model' || field === 'reasoningEffort') {
       ui.draft[field] = ev.target.value;
     }
-    if (field === 'pref-progress-opacity' || field === 'pref-progress-height') {
-      var rawValue = Number(ev.target.value);
-      var patch = field === 'pref-progress-opacity'
-        ? { progressOpacity: Math.max(0.1, Math.min(1, rawValue / 100)) }
-        : { progressHeight: Math.max(2, Math.min(14, Math.round(rawValue))) };
-      var merged = setLocalMonitorPrefs(patch);
-      var output = panel.querySelector('[data-cp-output="' + field + '"]');
-      if (output) output.textContent = field === 'pref-progress-opacity'
-        ? Math.round(merged.progressOpacity * 100) + '%' : merged.progressHeight + ' px';
-      send({ type: 'setMonitorPrefs', prefs: patch });
-      renderHud();
-      if (state && !panel.hidden) {
-        var nextStats = statsHtml(state);
-        var statsTarget = panel.querySelector('#cp-stats');
-        if (statsTarget && nextStats !== ui.lastStats) {
-          updateSpeeds(statsTarget, nextStats);
-          ui.lastStats = nextStats;
-        }
-        ui.lastSig = panelSignature();
-      }
-      return;
-    }
   });
 
   panel.addEventListener('change', function (ev) {
@@ -1221,14 +1172,6 @@
     }
     if (field === 'pref-recent-count') { send({ type: 'setPrefs', prefs: { recentCount: Number(t.value) } }); return; }
     if (field === 'pref-entry') { send({ type: 'setPrefs', prefs: { entrySpeedVisible: !!t.checked } }); updateEntryBadge(); return; }
-    if (field === 'pref-progress-show') {
-      var showProgress = !!t.checked;
-      setLocalMonitorPrefs({ showProgressBars: showProgress });
-      send({ type: 'setMonitorPrefs', prefs: { showProgressBars: showProgress } });
-      renderHud();
-      renderPanel(true);
-      return;
-    }
   });
 
   // ---------- confirmation modal (secondary confirm before switching URL/key) ----------
@@ -1341,9 +1284,7 @@
   }
 
   function syncHudVisibility() {
-    var external = !!(state && state.monitor && state.monitor.external);
     var visible = state ? (!state.prefs || state.prefs.hudVisible !== false) : true;
-    visible = visible && !external;
     hud.hidden = !visible;
     if (!visible && ui.quickOpen) {
       ui.quickOpen = false;

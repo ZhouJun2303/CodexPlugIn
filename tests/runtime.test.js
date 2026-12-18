@@ -2621,45 +2621,26 @@ experimental_bearer_token = "sk-second"
     assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context-progress" style="height:8px;opacity:0\.5;color:/);
     click('', 'browse');
     panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'settings' }) } });
-    assert.match(panel.innerHTML, /data-cp-field="pref-progress-show" checked/);
-    assert.match(panel.innerHTML, /data-cp-output="pref-progress-opacity">50%<\/output>/);
-    assert.match(panel.innerHTML, /data-cp-output="pref-progress-height">8 px<\/output>/);
-    const outputs = {};
-    const panelQuery = panel.querySelector;
-    panel.querySelector = function (selector) {
-      const match = /data-cp-output="([^"]+)"/.exec(selector);
-      if (!match) return panelQuery.call(this, selector);
-      return outputs[match[1]] || (outputs[match[1]] = { textContent: '' });
-    };
-    panel.input({ target: { getAttribute: (key) => key === 'data-cp-field' ? 'pref-progress-opacity' : null, value: '75' } });
-    panel.input({ target: { getAttribute: (key) => key === 'data-cp-field' ? 'pref-progress-height' : null, value: '10' } });
-    assert.strictEqual(outputs['pref-progress-opacity'].textContent, '75%');
-    assert.strictEqual(outputs['pref-progress-height'].textContent, '10 px');
-    assert.strictEqual(JSON.stringify(left.window.__codexPluginDrain().actions), JSON.stringify([
-      { type: 'setMonitorPrefs', prefs: { progressOpacity: 0.75 } },
-      { type: 'setMonitorPrefs', prefs: { progressHeight: 10 } },
-    ]));
+    assert.match(panel.innerHTML, /显示桌面悬浮监控/);
+    assert.match(panel.innerHTML, /显示悬浮速度条/);
+    assert.doesNotMatch(panel.innerHTML, /pref-progress|半透明上下文进度条|进度条不透明度|进度条高度/);
+    render(left, {
+      monitor: { external: false, prefs: { showProgressBars: true, progressOpacity: 0.75, progressHeight: 10 } },
+    });
     assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context-progress" style="height:10px;opacity:0\.75;color:/);
-    panel.change({ target: { getAttribute: (key) => key === 'data-cp-field' ? 'pref-progress-show' : null, checked: false } });
-    assert.strictEqual(JSON.stringify(left.window.__codexPluginDrain().actions), JSON.stringify([
-      { type: 'setMonitorPrefs', prefs: { showProgressBars: false } },
-    ]));
+    render(left, {
+      monitor: { external: false, prefs: { showProgressBars: false, progressOpacity: 0.75, progressHeight: 10 } },
+    });
     assert.doesNotMatch(left.nodes['cp-hud'].innerHTML, /cp-context-progress/);
-    assert.match(panel.innerHTML, /data-cp-field="pref-progress-show"(?! checked)/);
-    assert.match(panel.innerHTML, /data-cp-output="pref-progress-opacity">75%<\/output>/);
-    assert.match(panel.innerHTML, /data-cp-output="pref-progress-height">10 px<\/output>/);
     left.nodes['cp-hud'].pointerdown({ button: 0, preventDefault() {} });
     left.nodes['cp-hud'].pointerup({});
     assert.strictEqual(left.nodes['cp-quick'].hidden, false);
     render(left, {
+      prefs: { hudVisible: true },
       monitor: { external: true, prefs: { showProgressBars: true, progressOpacity: 0.75, progressHeight: 10 } },
     });
-    assert.strictEqual(left.nodes['cp-hud'].hidden, true);
-    assert.strictEqual(left.nodes['cp-quick'].hidden, true);
-    render(left, {
-      monitor: { external: false, prefs: { showProgressBars: true, progressOpacity: 0.75, progressHeight: 10 } },
-    });
-    assert.strictEqual(left.nodes['cp-hud'].hidden, false);
+    assert.strictEqual(left.nodes['cp-hud'].hidden, false, 'desktop monitor does not hide the in-Codex card');
+    assert.strictEqual(left.nodes['cp-quick'].hidden, false);
     assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context-progress" style="height:10px;opacity:0\.75;color:/);
   });
 
