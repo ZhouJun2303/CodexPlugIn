@@ -644,7 +644,7 @@
   }
 
   function legendHtml() {
-    return '<div class="cp-legend"><span>虚线 · 请求均速</span><span class="cp-high">↑ 高于</span>' +
+    return '<div class="cp-legend" title="速度按每次请求的输出 token 和请求耗时计算。~ 表示临时估算，首字耗时越低越快。"><span>虚线 · 请求均速</span><span class="cp-high">↑ 高于</span>' +
       '<span class="cp-near">≈ ±10% 内</span><span class="cp-low">↓ 低于</span></div>';
   }
 
@@ -652,30 +652,8 @@
     return '<button class="cp-link" data-cp-action="browse">全部对话' + icon('arrow', 14) + '</button>';
   }
 
-  function statsHtml(st) {
-    var options = {
-      scope: 'panel',
-      fresh: true,
-      picker: ui.picker,
-      currentProfile: currentProfile(st),
-      lastRequestProfile: st.lastRequestProfile,
-      threadTitle: ui.threadTitle,
-      recentFolded: ui.recentFolded,
-      progress: monitorPrefs(),
-    };
-    var h = '<div class="cp-section">' + H.totalHtml(st, options) +
-      H.liveRows(st, options) + legendHtml() +
-      '<div class="cp-hint">速度按每次模型请求返回的输出 token 与请求耗时计算，工具执行和请求之间的等待不计入；流式期间以 ~ 显示估算速度，完成后用实际用量校准。首字折线为历次请求首字耗时，越低越快。</div>';
-    if (st.threadId) {
-      h += '<div class="cp-sub" style="margin-top:8px;">当前供应商：<b>' + esc(providerNameOf(st, effectiveProviderId(st)) || '—') +
-        '</b>' + (st.bindingProviderId ? ' <span class="cp-muted">（已绑定）</span>' : '') + '</div>' +
-        '<div class="cp-sub cp-muted">新对话默认：' + esc(providerNameOf(st, st.defaultProviderId || '__original__') || '—') + '</div>';
-    }
-    return h + '</div>';
-  }
-
-  function panelHtml(st, stats) {
-    var h = '<div id="cp-stats">' + stats + '</div>';
+  function panelHtml(st) {
+    var h = '';
     if (st.pending) return h + '<div class="cp-hint">' + esc(st.selectionError || '正在识别当前对话，暂时无法切换供应商。') + '</div>';
     var dsEffort = deepseekEffortHtml(st);
     if (dsEffort) h += '<div class="cp-section" id="cp-deepseek-effort-section">' + dsEffort + '</div>';
@@ -710,6 +688,11 @@
       '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-hud"' + (st.prefs && st.prefs.hudVisible ? ' checked' : '') + '> 显示悬浮速度条</label></div>' +
       '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-desktop-monitor"' + (st.prefs && st.prefs.desktopMonitor ? ' checked' : '') + '> 显示桌面悬浮监控</label></div>' +
       '<div class="cp-hint">Codex 最小化或隐藏时仍显示，关闭 Codex 后退出。</div>' +
+      '<div class="cp-pref-row"><label><input type="checkbox" role="switch" data-cp-field="pref-auto-hide-desktop"' +
+      (st.prefs?.hideDesktopWhenOpen ? ' checked' : '') + '> Codex 打开时自动隐藏桌面悬浮框</label></div>' +
+      '<div class="cp-pref-row"><label><input type="checkbox" role="switch" data-cp-field="pref-auto-show-hud"' +
+      (st.prefs?.showHudWhenOpen ? ' checked' : '') + '> Codex 打开时自动显示内置悬浮面板</label></div>' +
+      '<div class="cp-hint">窗口可见且未最小化时生效。最小化或隐藏后恢复原来的显示状态。</div>' +
       '<div class="cp-pref-row"><label><input type="checkbox" role="switch" data-cp-field="pref-recent"' +
       (st.prefs?.recentVisible !== false ? ' checked' : '') + '> 悬浮窗显示最近完成的对话</label></div>' +
       '<div class="cp-pref-row cp-between cp-recent-limit"><span id="cp-recent-label">最近完成的对话数</span>' +
@@ -719,7 +702,7 @@
           (n === (st.prefs?.recentCount || 2) ? ' checked' : '') + '><span>' + n + '</span></label>';
       }).join('') + '</div></div>' +
       '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-entry"' + (!st.prefs || st.prefs.entrySpeedVisible !== false ? ' checked' : '') + '> 侧栏显示运行中任务的总速度</label></div>' +
-      '<div class="cp-hint">半透明进度条在桌面悬浮卡片右上角「设置」里调整。两个开关可以同时打开。</div>' +
+      '<div class="cp-hint">点击桌面悬浮卡片右上角的齿轮，可调整卡片背景和两处的上下文进度条。两个开关可以同时打开。</div>' +
       '</div></div>';
 
     // Status footer
@@ -766,7 +749,7 @@
   function renderBrowse(force) {
     if (force) {
       panel.innerHTML = '<div class="cp-header"><span class="cp-title">全部对话</span><div class="cp-row">' +
-        '<button class="cp-link" data-cp-action="settings">插件设置</button>' +
+        H.settingsButton() +
         '<button class="cp-close" data-cp-action="close-panel" aria-label="关闭面板">' + icon('close', 18) + '</button></div></div>' +
         '<div class="cp-body"><input type="text" maxlength="160" data-cp-field="search" placeholder="搜索对话标题或 ID" aria-label="搜索对话标题或 ID">' +
         '<div id="cp-results"></div></div>';
@@ -806,7 +789,6 @@
       currentProfile: currentProfile(state),
       picker: ui.picker,
       prefs: state.prefs,
-      progress: monitorPrefs(),
       cc: ui.ccOpen && state.ccSwitch && state.ccRevision,
       status: state.status && {
         g: state.status.gatewayOk, ge: state.status.gatewayError, oe: state.status.overlayError,
@@ -822,17 +804,9 @@
     if (!state) return;
     if (ui.browse) { renderBrowse(force); return; }
     var sig = panelSignature();
-    var stats = statsHtml(state);
-    if (!force && sig === ui.lastSig) {
-      if (stats !== ui.lastStats) {
-        var targetStats = panel.querySelector('#cp-stats');
-        updateSpeeds(targetStats, stats);
-        ui.lastStats = stats;
-      }
-      return;
-    }
+    if (!force && sig === ui.lastSig) return;
+    if (!force && selectingEffort(panel)) return;
     ui.lastSig = sig;
-    ui.lastStats = stats;
 
     var body = panel.querySelector('.cp-body');
     var scrollTop = body ? body.scrollTop : 0;
@@ -853,8 +827,7 @@
       '<div class="cp-header"><span class="cp-title">插件设置</span>' +
       '<div class="cp-row">' + browseButton() +
       '<button class="cp-close" data-cp-action="close-panel" title="关闭" aria-label="关闭面板">' + icon('close', 18) + '</button></div></div>' +
-      '<div class="cp-body">' + panelHtml(state, stats) + '</div>';
-    syncContextRings(panel);
+      '<div class="cp-body">' + panelHtml(state) + '</div>';
     var newBody = panel.querySelector('.cp-body');
     if (newBody) newBody.scrollTop = scrollTop;
     if (focusSelector) {
@@ -1164,6 +1137,8 @@
       return;
     }
     if (field === 'pref-hud') { send({ type: 'setPrefs', prefs: { hudVisible: !!t.checked } }); syncHudVisibility(); return; }
+    if (field === 'pref-auto-hide-desktop') { send({ type: 'setPrefs', prefs: { hideDesktopWhenOpen: !!t.checked } }); return; }
+    if (field === 'pref-auto-show-hud') { send({ type: 'setPrefs', prefs: { showHudWhenOpen: !!t.checked } }); return; }
     if (field === 'pref-desktop-monitor') { send({ type: 'setPrefs', prefs: { desktopMonitor: !!t.checked } }); return; }
     if (field === 'pref-recent') {
       ui.recentFolded = false;
@@ -1284,7 +1259,7 @@
   }
 
   function syncHudVisibility() {
-    var visible = state ? (!state.prefs || state.prefs.hudVisible !== false) : true;
+    var visible = !state?.prefs || state.prefs.hudVisible !== false || state.monitor?.autoShowHud === true;
     hud.hidden = !visible;
     if (!visible && ui.quickOpen) {
       ui.quickOpen = false;
@@ -1300,6 +1275,7 @@
     var action = button.getAttribute('data-cp-action');
     if (action === 'open-thread') { openThread(button.getAttribute('data-id')); return; }
     if (action === 'browse') { showAllThreads(); return; }
+    if (action === 'settings') { ui.browse = null; togglePanel(true); return; }
     if (action === 'fold' || action === 'fold-recent') {
       toggleQuick(false);
       if (action === 'fold') ui.folded = !ui.folded;
@@ -1363,10 +1339,17 @@
     if (ui.quickOpen) positionQuick();
   });
 
+  // Chromium keeps a native picker open only while the original select stays attached.
+  function selectingEffort(target) {
+    var field = shadow.activeElement;
+    if (!field || !target.contains(field) || !field.id?.endsWith('-deepseek-effort')) return false;
+    try { return field.matches(':open'); } catch (_) { return true; }
+  }
+
   function renderHud() {
     var st = state;
     if (!st) return;
-    var html = H.renderHud(st, {
+    var parts = H.hudParts(st, {
       folded: ui.folded,
       fresh: true,
       scope: 'hud',
@@ -1380,12 +1363,41 @@
       deepseekControl: true,
       providerExpanded: ui.quickOpen,
     });
-    updateSpeeds(hud, html);
+    var live = hud.querySelector('.cp-hud-live');
+    if (live && (hud.__controls === parts.controls || selectingEffort(hud))) {
+      updateSpeeds(live, parts.live);
+    } else {
+      updateSpeeds(hud, '<div class="cp-hud-live">' + parts.live + '</div>' + parts.controls);
+      hud.__controls = parts.controls;
+      live = hud.querySelector('.cp-hud-live');
+      if (live) live.__html = parts.live;
+    }
     syncHudVisibility();
     if (ui.quickOpen) positionQuick();
   }
 
+  // Apply a deferred control change even when the bridge has gone idle.
+  layer.addEventListener('focusout', function (ev) {
+    if (!ev.target?.id?.endsWith('-deepseek-effort')) return;
+    window.requestAnimationFrame?.(function () {
+      renderHud();
+      renderPanel(false);
+    });
+  });
+
   // ---------- state in / out ----------
+  window.__codexPluginMonitor = function (command) {
+    if (!state || saving || pendingConfirm) return;
+    if (command.type === 'browse') { showAllThreads(); return; }
+    if (state.threadId !== command.threadId || !sameSelection(detectThread())) return;
+    if (command.type === 'provider') {
+      if (hud.hidden) { ui.browse = null; togglePanel(true); }
+      else toggleQuick(true);
+    } else if (command.type === 'effort' && H.detectDeepSeek(state)) {
+      sendDeepseekEffort(state, command.effort);
+    }
+  };
+
   window.__codexPluginDrain = function () {
     var actions = outbox.splice(0, outbox.length);
     var info = detectThread();
@@ -1407,7 +1419,7 @@
       });
     }
     ui.threadTitle = info.title;
-    return { threadId: info.id, clientThreadId: info.clientThreadId || '', hasMessages: !!info.hasMessages,
+    return { threadId: info.id, theme: theme, clientThreadId: info.clientThreadId || '', hasMessages: !!info.hasMessages,
       browse: ui.browse,
       pending: !!info.pending, remote: !!info.remote, actions: actions, needsApply: needsApply,
       picker: picker,
@@ -1418,6 +1430,10 @@
   window.__codexPluginApply = function (next) {
     if (!next || typeof next !== 'object') return;
     if (saving === 'sent') { saving = ''; closeConfirm(); }
+    if (state && (next.threadId !== state.threadId || next.clientThreadId !== state.clientThreadId ||
+        next.pending !== state.pending) && shadow.activeElement?.id?.endsWith('-deepseek-effort')) {
+      shadow.activeElement.blur();
+    }
     if (state && (next.threadId !== state.threadId || next.pending !== state.pending ||
         next.clientThreadId !== state.clientThreadId || next.pendingProviderId !== state.pendingProviderId)) {
       closeConfirm();
@@ -1435,7 +1451,7 @@
       ensureEntry();
       // A refresh between pointerdown and pointerup would detach the clicked
       // button. Redraw on the next bridge tick, including the last idle tick.
-      ui.refreshAfterPress = !!layer.querySelector('#cp-hud button:active, #cp-stats button:active, #cp-results button:active');
+      ui.refreshAfterPress = !!layer.querySelector('#cp-hud button:active, #cp-results button:active');
       if (!ui.refreshAfterPress) renderHud();
       renderQuick(false);
       if (ui.panelOpen && !ui.refreshAfterPress) renderPanel(false);

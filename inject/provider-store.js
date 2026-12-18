@@ -85,7 +85,8 @@ class ProviderStore {
     this.pendingSwitches = {};
     this.threadEfforts = {};
     this.pendingEfforts = {};
-    this.settings = { hudVisible: true, entrySpeedVisible: true, recentVisible: true, recentCount: 2, desktopMonitor: false };
+    this.settings = { hudVisible: true, entrySpeedVisible: true, recentVisible: true, recentCount: 2, desktopMonitor: false,
+      hideDesktopWhenOpen: false, showHudWhenOpen: false };
     this.defaultProviderId = ORIGINAL_ID;
     this.runtimeProviders = [];
     this.runtimeOverrides = {};
@@ -424,7 +425,7 @@ class ProviderStore {
 
   _applyPrefs(patch) {
     if (!util.isPlainObject(patch)) return;
-    for (const key of ['hudVisible', 'entrySpeedVisible', 'recentVisible', 'desktopMonitor']) {
+    for (const key of ['hudVisible', 'entrySpeedVisible', 'recentVisible', 'desktopMonitor', 'hideDesktopWhenOpen', 'showHudWhenOpen']) {
       if (typeof patch[key] === 'boolean') this.settings[key] = patch[key];
     }
     if (Number.isInteger(patch.recentCount) && patch.recentCount >= 1 && patch.recentCount <= 5) {

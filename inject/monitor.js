@@ -100,14 +100,14 @@ function publicThread(id, stats, name, provider, requestStats) {
     model: String(source.model || request.model || '').slice(0, 200),
     reasoningEffort: String(source.reasoningEffort || request.reasoningEffort || '').slice(0, 200),
     running: !!source.running,
-    sampled: source.sampled !== false,
+    sampled: source.sampled !== false && Number.isFinite(source.rate) && source.rate >= 0,
     provisional: !!source.provisional,
     rate: Math.max(0, finite(source.rate)),
     avg: Math.max(0, finite(source.avg)),
     trend: numberSeries(source.trend),
-    output: Math.max(0, finite(source.output)),
-    totalTokens: Math.max(0, finite(source.totalTokens)),
-    totalMs: Math.max(0, finite(source.totalMs)),
+    output: Number.isFinite(source.output) ? Math.max(0, source.output) : null,
+    totalTokens: Number.isFinite(source.totalTokens) ? Math.max(0, source.totalTokens) : null,
+    totalMs: Number.isFinite(source.totalMs) ? Math.max(0, source.totalMs) : null,
   };
   for (const key of ['contextWindow', 'contextLeft', 'cacheHit', 'completedAt', 'lastEvent']) {
     const value = optionalFinite(source[key]);
@@ -131,7 +131,7 @@ function snapshot({ now = Date.now(), rows = [], codexHome = '', currentThreadId
     codexHome: String(codexHome || ''),
     currentThreadId: String(currentThreadId || ''),
     runningCount: running.length,
-    totalRate: running.reduce((sum, row) => sum + Math.max(0, finite(row.rate)), 0),
+    totalRate: running.reduce((sum, row) => row.sampled === false ? sum : sum + Math.max(0, finite(row.rate)), 0),
     rows: cleanRows,
   };
   if (hud && typeof hud === 'object' && !Array.isArray(hud)) value.hud = hud;

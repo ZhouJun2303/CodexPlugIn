@@ -2,335 +2,207 @@ using System.Runtime.InteropServices;
 
 namespace CodexMonitor;
 
-static class Surface
+static unsafe partial class Surface
 {
-    const int CardAlpha = 204;
-    const int AntialiasedQuality = 4;
     const uint BiRgb = 0;
     const uint UlwAlpha = 2;
-    const byte AcSrcOver = 0;
     const byte AcSrcAlpha = 1;
+    static IntPtr _dc, _dib, _maskDc, _maskDib;
+    static uint* _pixels, _mask;
+    static int _width, _height, _dpi = 96;
+    static readonly Dictionary<(int Size, int Weight, bool Icon), IntPtr> Fonts = [];
 
-    public enum HitKind { None, Row, Settings, Show, Opacity, Height }
-
-    readonly record struct Hot(HitKind Kind, int Left, int Top, int Right, int Bottom, string Id);
-
-    static IntPtr _dc;
-    static IntPtr _dib;
-    static IntPtr _font;
-    static IntPtr _maskDc;
-    static IntPtr _maskDib;
-    static unsafe uint* _pixels;
-    static unsafe uint* _mask;
-    static int _width;
-    static int _height;
-    static int _maskWidth;
-    static int _maskHeight;
-    static int _dpi = 96;
-    static Hot[] _hots = [];
-    public static bool SettingsOpen { get; set; }
-
-    public static bool AlphaSelfCheck()
-    {
-        const int size = 48;
-        var pixels = new uint[size * size];
-        FillRound(pixels, size, size, 10, Premul(28, 28, 32, CardAlpha));
-        if (pixels[0] != 0) return false;
-        uint center = pixels[(size / 2) * size + size / 2];
-        if ((center >> 24) < 180) return false;
-        Over(ref pixels[size / 2], 74, 222, 128, 92);
-        uint mixed = pixels[size / 2];
-        byte alpha = (byte)(mixed >> 24);
-        return alpha > 40 && alpha < 250 && mixed != center;
-    }
-
-    public static bool TryHit(int x, int y, out HitKind kind, out string id, out double along)
-    {
-        kind = HitKind.None;
-        id = "";
-        along = 0;
-        foreach (var hot in _hots)
-        {
-            if (x < hot.Left || x >= hot.Right || y < hot.Top || y >= hot.Bottom) continue;
-            kind = hot.Kind;
-            id = hot.Id;
-            int span = Math.Max(1, hot.Right - hot.Left);
-            along = Math.Clamp((x - hot.Left) / (double)span, 0, 1);
-            return true;
-        }
-        return false;
-    }
-
-    public static int HeaderHeight => Scale(32);
-
-    public static unsafe void Present(IntPtr hwnd, IReadOnlyList<CardLine> lines, ProgressStyle style, int dpi,
+    public static void Present(IntPtr hwnd, Card card, ProgressStyle style, int dpi,
         ref int width, ref int height)
     {
-        dpi = Math.Max(96, dpi);
-        if (dpi != _dpi || _font == IntPtr.Zero)
+        if (dpi != _dpi)
         {
-            _dpi = dpi;
-            if (_font != IntPtr.Zero) DeleteObject(_font);
-            _font = CreateFont(-Scale(15), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, AntialiasedQuality, 0, "Segoe UI");
+            ReleaseBuffers();
+            _dpi = Math.Max(96, dpi);
         }
-
-        int nextWidth = Scale(460);
-        int nextHeight = Measure(lines, style);
-        width = nextWidth;
-        height = nextHeight;
-        Ensure(nextWidth, nextHeight);
-        if (_pixels == null) return;
-        Draw(lines, style);
+        width = Scale(CardWidth);
+        height = Scale(Measure(card, style));
+        if (!Ensure(width, height)) return;
+        Draw(card, style);
         if (!GetWindowRect(hwnd, out var rect)) return;
-        SetWindowPos(hwnd, IntPtr.Zero, rect.Left, rect.Top, nextWidth, nextHeight, 0x0004 | 0x0010);
         var origin = new Point { X = rect.Left, Y = rect.Top };
         var zero = new Point();
-        var size = new Size { Cx = nextWidth, Cy = nextHeight };
-        var blend = new BlendFunction { BlendOp = AcSrcOver, SourceConstantAlpha = 255, AlphaFormat = AcSrcAlpha };
+        var size = new Size { Cx = width, Cy = height };
+        var blend = new BlendFunction { SourceConstantAlpha = 255, AlphaFormat = AcSrcAlpha };
         UpdateLayeredWindow(hwnd, IntPtr.Zero, ref origin, ref size, _dc, ref zero, 0, ref blend, UlwAlpha);
     }
 
     public static void Release()
     {
-        if (_font != IntPtr.Zero) DeleteObject(_font);
-        if (_dib != IntPtr.Zero) DeleteObject(_dib);
+        ReleaseBuffers();
+        Hots.Clear();
+        SettingsOpen = RecentFolded = false;
+        Offset = 0;
+    }
+
+    static void ReleaseBuffers()
+    {
+        // A selected bitmap or font cannot be deleted until it is detached.
         if (_dc != IntPtr.Zero) DeleteDC(_dc);
-        if (_maskDib != IntPtr.Zero) DeleteObject(_maskDib);
         if (_maskDc != IntPtr.Zero) DeleteDC(_maskDc);
-        _font = _dib = _dc = _maskDib = _maskDc = IntPtr.Zero;
-        unsafe
-        {
-            if (_mask != null) Marshal.FreeHGlobal((IntPtr)_mask);
-            _pixels = null;
-            _mask = null;
-        }
-        _width = _height = _maskWidth = _maskHeight = 0;
-        _hots = [];
-    }
-
-    static int Measure(IReadOnlyList<CardLine> lines, ProgressStyle style)
-    {
-        int y = Scale(6);
-        foreach (var line in lines) y += RowHeight(line, style);
-        if (SettingsOpen) y += SettingsHeight();
-        return Math.Max(Scale(44), y + Scale(8));
-    }
-
-    static int SettingsHeight() => Scale(22) * 3 + Scale(18) * 2 + Scale(10);
-
-    static int RowHeight(CardLine line, ProgressStyle style)
-    {
-        if (line.Header || (line.Detail.Length == 0 && line.Meta.Length == 0 && line.Right.Length == 0))
-            return Scale(line.Header ? 32 : 22);
-        int text = Scale(18);
-        if (line.Detail.Length > 0) text += Scale(16);
-        if (line.Meta.Length > 0) text += Scale(16);
-        if (style.Show && line.ContextPercent >= 0) text += Scale(style.HeightPx) + Scale(3);
-        return text;
-    }
-
-    static unsafe void Draw(IReadOnlyList<CardLine> lines, ProgressStyle style)
-    {
-        FillRound(_pixels, _width, _height, Scale(14), Premul(28, 28, 32, CardAlpha));
-        var hots = new List<Hot>(lines.Count + 4);
-        int y = Scale(6);
-        int pad = Scale(12);
-        int settingsWidth = Scale(52);
-        for (int i = 0; i < lines.Count; i++)
-        {
-            var line = lines[i];
-            int rowHeight = RowHeight(line, style);
-            if (line.Header || (line.Detail.Length == 0 && line.Meta.Length == 0 && line.Right.Length == 0))
-            {
-                int textHeight = Scale(line.Header ? 32 : 22);
-                int textRight = line.Header ? _width - pad - settingsWidth : _width - pad;
-                DrawTextLine(line.Text, line.Color, pad, y, Math.Max(1, textRight - pad), textHeight);
-                if (line.Header)
-                {
-                    DrawTextLine(SettingsOpen ? "关闭" : "设置", 0x00F1ECEC, _width - pad - settingsWidth, y, settingsWidth, textHeight);
-                    hots.Add(new Hot(HitKind.Settings, _width - pad - settingsWidth, y, _width - pad, y + textHeight, ""));
-                }
-            }
-            else
-            {
-                int lineH = Scale(18);
-                int rateW = Scale(72);
-                int sparkW = line.Trend is { Length: > 1 } ? Scale(64) : 0;
-                int titleW = Math.Max(1, _width - pad * 2 - rateW - sparkW - Scale(8));
-                DrawTextLine(line.Text, 0x00F1ECEC, pad, y, titleW, lineH);
-                if (sparkW > 0) DrawSpark(line.Trend!, pad + titleW, y + Scale(2), sparkW, lineH - Scale(4), line.Color);
-                DrawTextLine(line.Right, line.Color, _width - pad - rateW, y, rateW, lineH, right: true);
-                int subY = y + lineH;
-                if (line.Detail.Length > 0)
-                {
-                    DrawTextLine(line.Detail, 0x00A39A9A, pad, subY, _width - pad * 2, Scale(16));
-                    subY += Scale(16);
-                }
-                if (line.Meta.Length > 0)
-                    DrawTextLine(line.Meta, 0x00A39A9A, pad, subY, _width - pad * 2, Scale(16));
-                if (line.Id.Length > 0)
-                    hots.Add(new Hot(HitKind.Row, pad, y, _width - pad, y + rowHeight, line.Id));
-                if (style.Show && line.ContextPercent >= 0)
-                {
-                    int barHeight = Math.Max(1, Scale(style.HeightPx));
-                    DrawBar(pad, y + rowHeight - barHeight, _width - pad * 2, barHeight, line.ContextPercent, style.Opacity, 174, 198, 255, false);
-                }
-            }
-            y += rowHeight;
-        }
-        if (SettingsOpen) DrawSettings(style, pad, y, hots);
-        _hots = hots.ToArray();
-    }
-
-    static void DrawSettings(ProgressStyle style, int pad, int y, List<Hot> hots)
-    {
-        int row = Scale(22);
-        int track = Scale(18);
-        int width = _width - pad * 2;
-        string toggle = style.Show ? "半透明进度条  开" : "半透明进度条  关";
-        DrawTextLine(toggle, 0x00F1ECEC, pad, y, width, row);
-        hots.Add(new Hot(HitKind.Show, pad, y, pad + width, y + row, ""));
-        y += row;
-        int opacityPct = (int)Math.Round(style.Opacity * 100);
-        DrawTextLine("不透明度 " + opacityPct + "%", 0x00A39A9A, pad, y, width, row);
-        y += row;
-        DrawBar(pad, y, width, track, (int)Math.Round((style.Opacity - 0.1) / 0.9 * 100), 0.9, 174, 198, 255, true);
-        hots.Add(new Hot(HitKind.Opacity, pad, y - Scale(4), pad + width, y + track + Scale(4), ""));
-        y += track + Scale(10);
-        DrawTextLine("高度 " + style.HeightPx + " px", 0x00A39A9A, pad, y, width, row);
-        y += row;
-        DrawBar(pad, y, width, track, (int)Math.Round((style.HeightPx - 2) / 12d * 100), 0.9, 174, 198, 255, true);
-        hots.Add(new Hot(HitKind.Height, pad, y - Scale(4), pad + width, y + track + Scale(4), ""));
-    }
-
-    static unsafe void DrawSpark(double[] values, int x, int y, int width, int height, uint color)
-    {
-        if (values.Length < 2 || width < 4 || height < 4) return;
-        double peak = 0.01;
-        foreach (var value in values) if (value > peak) peak = value;
-        Rgb(color, out byte red, out byte green, out byte blue);
-        for (int i = 1; i < values.Length; i++)
-        {
-            int x0 = x + (i - 1) * (width - 1) / (values.Length - 1);
-            int x1 = x + i * (width - 1) / (values.Length - 1);
-            int y0 = y + height - 1 - (int)Math.Round(height * Math.Clamp(values[i - 1], 0, peak) / peak);
-            int y1 = y + height - 1 - (int)Math.Round(height * Math.Clamp(values[i], 0, peak) / peak);
-            DrawSegment(x0, y0, x1, y1, red, green, blue);
-        }
-    }
-
-    static unsafe void DrawSegment(int x0, int y0, int x1, int y1, byte red, byte green, byte blue)
-    {
-        int steps = Math.Max(Math.Abs(x1 - x0), Math.Abs(y1 - y0));
-        if (steps == 0) steps = 1;
-        for (int i = 0; i <= steps; i++)
-        {
-            int x = x0 + (x1 - x0) * i / steps;
-            int y = y0 + (y1 - y0) * i / steps;
-            if ((uint)x >= (uint)_width || (uint)y >= (uint)_height) continue;
-            Over(ref _pixels[y * _width + x], red, green, blue, 220);
-        }
-    }
-
-    static unsafe void DrawTextLine(string text, uint color, int x, int y, int width, int height, bool right = false)
-    {
-        if (width <= 0 || height <= 0 || text.Length == 0) return;
-        EnsureMask(width, height);
-        if (_mask == null || _maskDc == IntPtr.Zero) return;
-        var white = CreateSolidBrush(0x00FFFFFF);
-        var fill = new Rect { Left = 0, Top = 0, Right = width, Bottom = height };
-        FillRect(_maskDc, ref fill, white);
-        DeleteObject(white);
-        SetBkMode(_maskDc, 2);
-        SetBkColor(_maskDc, 0x00FFFFFF);
-        SetTextColor(_maskDc, 0);
-        SelectObject(_maskDc, _font);
-        uint align = right ? 0x0002u : 0x0000u;
-        DrawText(_maskDc, text, text.Length, ref fill, align | 0x0004 | 0x0020 | 0x8000 | 0x0800);
-        CopyMask();
-        Rgb(color, out byte red, out byte green, out byte blue);
-        for (int row = 0; row < height; row++)
-        {
-            int destY = y + row;
-            if ((uint)destY >= (uint)_height) continue;
-            for (int col = 0; col < width; col++)
-            {
-                int destX = x + col;
-                if ((uint)destX >= (uint)_width) continue;
-                uint sample = _mask[row * _maskWidth + col];
-                int gray = ((int)(sample & 0xFF) + (int)((sample >> 8) & 0xFF) + (int)((sample >> 16) & 0xFF)) / 3;
-                int cover = 255 - gray;
-                if (cover < 4) continue;
-                Over(ref _pixels[destY * _width + destX], red, green, blue, (byte)cover);
-            }
-        }
-    }
-
-    static unsafe void DrawBar(int x, int y, int width, int height, int percent, double opacity,
-        byte red, byte green, byte blue, bool trackOnly)
-    {
-        if (width <= 0 || height <= 0) return;
-        int fill = (int)Math.Round(width * Math.Clamp(percent, 0, 100) / 100d);
-        byte barAlpha = (byte)Math.Clamp((int)Math.Round(opacity * 255), 26, 255);
-        if (!trackOnly) BarRgb(percent, out red, out green, out blue);
-        int radius = Math.Max(1, height / 2);
-        for (int row = 0; row < height; row++)
-        {
-            int destY = y + row;
-            if ((uint)destY >= (uint)_height) continue;
-            for (int col = 0; col < width; col++)
-            {
-                if (!Inside(col, row, width, height, radius)) continue;
-                int destX = x + col;
-                if ((uint)destX >= (uint)_width) continue;
-                ref uint pixel = ref _pixels[destY * _width + destX];
-                Over(ref pixel, 38, 49, 62, 41);
-                if (col < fill) Over(ref pixel, red, green, blue, barAlpha);
-            }
-        }
-    }
-
-    static unsafe void Ensure(int width, int height)
-    {
-        if (_dib != IntPtr.Zero && _width == width && _height == height && _pixels != null) return;
         if (_dib != IntPtr.Zero) DeleteObject(_dib);
+        if (_maskDib != IntPtr.Zero) DeleteObject(_maskDib);
+        foreach (var font in Fonts.Values) DeleteObject(font);
+        Fonts.Clear();
+        _dib = _dc = _maskDib = _maskDc = IntPtr.Zero;
+        _pixels = _mask = null;
+        _width = _height = 0;
+    }
+
+    static bool Ensure(int width, int height)
+    {
+        if (_pixels != null && _width == width && _height == height) return true;
         if (_dc == IntPtr.Zero) _dc = CreateCompatibleDC(IntPtr.Zero);
-        _dib = CreateBuffer(_dc, width, height, out IntPtr bits);
-        SelectObject(_dc, _dib);
+        if (_maskDc == IntPtr.Zero) _maskDc = CreateCompatibleDC(IntPtr.Zero);
+        if (_dc == IntPtr.Zero || _maskDc == IntPtr.Zero) return false;
+        if (_maskDib == IntPtr.Zero)
+        {
+            _maskDib = CreateBuffer(_maskDc, width, Scale(44), out var mask);
+            if (_maskDib == IntPtr.Zero) return false;
+            SelectObject(_maskDc, _maskDib);
+            _mask = (uint*)mask;
+            SetBkMode(_maskDc, 2);
+            SetTextColor(_maskDc, 0);
+        }
+        var next = CreateBuffer(_dc, width, height, out var bits);
+        if (next == IntPtr.Zero) return false;
+        SelectObject(_dc, next);
+        if (_dib != IntPtr.Zero) DeleteObject(_dib);
+        _dib = next;
         _pixels = (uint*)bits;
         _width = width;
         _height = height;
+        return true;
     }
 
-    static unsafe void EnsureMask(int width, int height)
+    enum Align { Left, Center, Right }
+
+    // GDI draws into a reusable top-down DIB. Only glyph coverage is composited
+    // onto the layered window, so background opacity never dims the text.
+    static void Text(string text, uint color, int x, int y, int width, int height,
+        int size = 12, int weight = 400, Align align = Align.Left, bool icon = false)
     {
-        if (_maskDib != IntPtr.Zero && _maskWidth >= width && _maskHeight >= height && _mask != null && _maskDc != IntPtr.Zero)
-            return;
-        if (_mask != null) Marshal.FreeHGlobal((IntPtr)_mask);
-        if (_maskDib != IntPtr.Zero) DeleteObject(_maskDib);
-        IntPtr screen = GetDC(IntPtr.Zero);
-        if (_maskDc == IntPtr.Zero) _maskDc = CreateCompatibleDC(screen);
-        _maskDib = CreateCompatibleBitmap(screen, Math.Max(1, width), Math.Max(1, height));
-        SelectObject(_maskDc, _maskDib);
-        ReleaseDC(IntPtr.Zero, screen);
-        _mask = (uint*)Marshal.AllocHGlobal(Math.Max(1, width) * Math.Max(1, height) * 4);
-        _maskWidth = Math.Max(1, width);
-        _maskHeight = Math.Max(1, height);
+        if (text.Length == 0 || width <= 0) return;
+        if (!Fonts.TryGetValue((size, weight, icon), out var font))
+        {
+            font = CreateFont(-Scale(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0,
+                icon ? "Segoe MDL2 Assets" : "Microsoft YaHei UI");
+            Fonts[(size, weight, icon)] = font;
+        }
+        int w = Math.Min(Scale(width), _width), h = Math.Min(Scale(height), Scale(44));
+        var rect = new Rect { Right = w, Bottom = h };
+        SelectObject(_maskDc, font);
+        FillRect(_maskDc, ref rect, GetStockObject(0));
+        DrawText(_maskDc, text, text.Length, ref rect, (uint)align | 0x0004 | 0x0020 | 0x8000 | 0x0800);
+        GdiFlush();
+        int left = Scale(x), top = Scale(y);
+        if (align == Align.Center)
+        {
+            // Center the ink of digits and icons, independent of font ascenders.
+            int minX = w, minY = h, maxX = -1, maxY = -1;
+            for (int j = 0; j < h; j++)
+            for (int i = 0; i < w; i++)
+            {
+                if ((_mask[j * _width + i] & 0xff00) > 0xc000) continue;
+                minX = Math.Min(minX, i); maxX = Math.Max(maxX, i);
+                minY = Math.Min(minY, j); maxY = Math.Max(maxY, j);
+            }
+            left += (w - 1 - minX - maxX) / 2;
+            top += (h - 1 - minY - maxY) / 2;
+        }
+        for (int j = 0; j < h; j++)
+        {
+            if ((uint)(top + j) >= (uint)_height) continue;
+            for (int i = 0; i < w; i++)
+            {
+                uint sample = _mask[j * _width + i] & 0xffffff;
+                if (sample == 0xffffff || (uint)(left + i) >= (uint)_width) continue;
+                int gray = (int)((sample & 255) + ((sample >> 8) & 255) + (sample >> 16)) / 3;
+                Blend(left + i, top + j, color, 255 - gray);
+            }
+        }
     }
 
-    static unsafe void CopyMask()
+    static void Blend(int x, int y, uint rgb, int alpha)
     {
-        var info = new BitmapInfo();
-        info.Header.Size = 40;
-        info.Header.Width = _maskWidth;
-        info.Header.Height = -_maskHeight;
-        info.Header.Planes = 1;
-        info.Header.BitCount = 32;
-        info.Header.Compression = BiRgb;
-        IntPtr previous = SelectObject(_maskDc, GetStockObject(5));
-        GetDIBits(_maskDc, _maskDib, 0, (uint)_maskHeight, (IntPtr)_mask, ref info, 0);
-        SelectObject(_maskDc, _maskDib);
-        if (previous != IntPtr.Zero && previous != _maskDib) SelectObject(_maskDc, previous);
+        if ((uint)x >= (uint)_width || (uint)y >= (uint)_height || alpha <= 0) return;
+        ref uint pixel = ref _pixels[y * _width + x];
+        if (alpha >= 255) { pixel = 0xff000000 | rgb; return; }
+        Over(ref pixel, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb, (byte)alpha);
+    }
+
+    static void Box(int x, int y, int width, int height, int radius, uint rgb, int alpha = 255, bool border = false)
+    {
+        int left = Scale(x), top = Scale(y), w = Scale(width), h = Scale(height);
+        int r = Math.Min(Scale(radius), Math.Min(w, h) / 2);
+        for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+        {
+            int coverage = alpha;
+            int dx = r - Math.Min(i, w - i - 1), dy = r - Math.Min(j, h - j - 1);
+            if (dx > 0 && dy > 0)
+                coverage = (int)(alpha * Math.Clamp(r + 0.5 - Math.Sqrt((dx - 0.5) * (dx - 0.5) + (dy - 0.5) * (dy - 0.5)), 0, 1));
+            bool edge = border && (dx >= r || dy >= r ||
+                (dx > 0 && dy > 0 && dx * dx + dy * dy >= r * r));
+            Blend(left + i, top + j, edge ? Track : rgb, coverage);
+        }
+    }
+
+    static void Ring(int x, int y, double percent, uint tone)
+    {
+        int d = Scale(28);
+        double radius = d / 2d - Scale(2);
+        double thickness = d / 24d;
+        for (int j = 0; j < d; j++)
+        for (int i = 0; i < d; i++)
+        {
+            double dx = i + 0.5 - d / 2d, dy = j + 0.5 - d / 2d;
+            double coverage = thickness + 0.5 - Math.Abs(Math.Sqrt(dx * dx + dy * dy) - radius);
+            if (coverage <= 0) continue;
+            double angle = Math.Atan2(dx, -dy) / Math.Tau;
+            if (angle < 0) angle++;
+            if (percent < 0 && (int)(angle * 12) % 2 != 0) continue;
+            Blend(Scale(x) + i, Scale(y) + j, angle * 100 < percent ? tone : Track, (int)(255 * Math.Min(coverage, 1)));
+        }
+        Text(percent < 0 ? "—" : Math.Floor(percent).ToString("0"), tone, x, y, 28, 28,
+            percent >= 100 ? 10 : 11, 700, Align.Center);
+    }
+
+    static void Chart(double[] points, double mean, int x, int y, int width, int height, bool latency)
+    {
+        if (points.Length == 0 && mean <= 0) return;
+        double peak = Math.Max(0.01, mean * 1.25);
+        foreach (var value in points) peak = Math.Max(peak, value);
+        int left = Scale(x), w = Scale(width), h = Scale(height);
+        double Y(double v) => Scale(y) + (h - 1) * (1 - v / peak);
+        if (mean > 0)
+            for (int i = 0; i < w; i++)
+                if (i % Scale(5) < Scale(2)) Blend(left + i, (int)Y(mean), Muted, 155);
+        if (points.Length == 0) return;
+        int segments = points.Length - 1;
+        int start = segments == 0 ? w - 1 : 0;
+        int lastY = 0;
+        uint color = Muted;
+        for (int i = start; i < w; i++)
+        {
+            double t = (double)i * segments / (w - 1);
+            int a = (int)t;
+            double v = points[a] + (points[Math.Min(a + 1, segments)] - points[a]) * (t - a);
+            color = BandColor(Card.Band(v, mean), latency);
+            double py = Y(v);
+            int iy = (int)py;
+            if (i > start)
+                for (int j = Math.Min(iy, lastY) + 1; j < Math.Max(iy, lastY); j++) Blend(left + i, j, color, 230);
+            Blend(left + i, iy, color, (int)(255 * Math.Min(1, 1.2 - (py - iy))));
+            Blend(left + i, iy + 1, color, (int)(255 * Math.Min(1, 0.2 + (py - iy))));
+            lastY = iy;
+        }
+        Box(x + width - 2, (int)Math.Round(lastY * 96d / _dpi) - 2, 4, 4, 2, color);
     }
 
     static IntPtr CreateBuffer(IntPtr dc, int width, int height, out IntPtr bits)
@@ -343,20 +215,6 @@ static class Surface
         info.Header.BitCount = 32;
         info.Header.Compression = BiRgb;
         return CreateDIBSection(dc, ref info, 0, out bits, IntPtr.Zero, 0);
-    }
-
-    static void FillRound(uint[] pixels, int width, int height, int radius, uint color)
-    {
-        for (int y = 0; y < height; y++)
-        for (int x = 0; x < width; x++)
-            pixels[y * width + x] = Inside(x, y, width, height, radius) ? color : 0;
-    }
-
-    static unsafe void FillRound(uint* pixels, int width, int height, int radius, uint color)
-    {
-        for (int y = 0; y < height; y++)
-        for (int x = 0; x < width; x++)
-            pixels[y * width + x] = Inside(x, y, width, height, radius) ? color : 0;
     }
 
     public static bool InsideCard(int x, int y)
@@ -373,12 +231,6 @@ static class Surface
         return dx * dx + dy * dy <= radius * radius;
     }
 
-    static uint Premul(byte red, byte green, byte blue, int alpha)
-    {
-        byte a = (byte)Math.Clamp(alpha, 0, 255);
-        return (uint)((blue * a / 255) | ((green * a / 255) << 8) | ((red * a / 255) << 16) | (a << 24));
-    }
-
     static void Over(ref uint pixel, byte red, byte green, byte blue, byte alpha)
     {
         if (alpha == 0) return;
@@ -391,22 +243,7 @@ static class Surface
         pixel = (uint)(nb | (ng << 8) | (nr << 16) | (na << 24));
     }
 
-    static void Rgb(uint colorref, out byte red, out byte green, out byte blue)
-    {
-        red = (byte)(colorref & 0xFF);
-        green = (byte)((colorref >> 8) & 0xFF);
-        blue = (byte)((colorref >> 16) & 0xFF);
-    }
-
-    static void BarRgb(int percent, out byte red, out byte green, out byte blue)
-    {
-        if (percent >= 90) { red = 248; green = 113; blue = 113; }
-        else if (percent >= 80) { red = 251; green = 146; blue = 60; }
-        else if (percent >= 50) { red = 74; green = 222; blue = 128; }
-        else { red = 174; green = 198; blue = 255; }
-    }
-
-    static int Scale(int value) => Math.Max(1, value * _dpi / 96);
+    static int Scale(int value) => (value * _dpi + 48) / 96;
 
     [StructLayout(LayoutKind.Sequential)]
     struct Point { public int X, Y; }
@@ -452,17 +289,11 @@ static class Surface
         IntPtr hwnd, IntPtr hdcDst, ref Point origin, ref Size size, IntPtr hdcSrc, ref Point source,
         uint colorKey, ref BlendFunction blend, uint flags);
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
-    [DllImport("user32")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
-    [DllImport("user32")] static extern IntPtr GetDC(IntPtr hwnd);
-    [DllImport("user32")] static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
     [DllImport("user32")] static extern int FillRect(IntPtr hdc, ref Rect rect, IntPtr brush);
     [DllImport("gdi32")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
-    [DllImport("gdi32")] static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int width, int height);
-    [DllImport("gdi32")] static extern IntPtr CreateSolidBrush(uint color);
-    [DllImport("gdi32")] static extern uint SetBkColor(IntPtr hdc, uint color);
-    [DllImport("gdi32")] static extern int GetDIBits(IntPtr hdc, IntPtr bitmap, uint start, uint lines, IntPtr bits, ref BitmapInfo info, uint usage);
     [DllImport("gdi32")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BitmapInfo info, uint usage, out IntPtr bits, IntPtr section, uint offset);
     [DllImport("gdi32")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+    [DllImport("gdi32")] static extern bool GdiFlush();
     [DllImport("gdi32")] static extern IntPtr GetStockObject(int obj);
     [DllImport("gdi32")] static extern bool DeleteObject(IntPtr obj);
     [DllImport("gdi32")] static extern bool DeleteDC(IntPtr hdc);

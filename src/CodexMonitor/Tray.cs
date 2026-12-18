@@ -74,6 +74,23 @@ static unsafe class Tray
         else if (command == IdHide) Program.HideCard();
     }
 
+    public static string ChooseEffort(IntPtr hwnd, string current)
+    {
+        string[] options = ["auto", "none", "low", "high", "max"];
+        IntPtr menu = CreatePopupMenu();
+        if (menu == IntPtr.Zero) return "";
+        try
+        {
+            for (int i = 0; i < options.Length; i++)
+                AppendMenu(menu, options[i] == current ? 8 : 0, i + 1, Surface.EffortLabel(options[i]));
+            GetCursorPos(out var point);
+            SetForegroundWindow(hwnd);
+            int choice = TrackPopupMenu(menu, TpmReturnCmd, point.X, point.Y, 0, hwnd, IntPtr.Zero);
+            return choice > 0 && choice <= options.Length ? options[choice - 1] : "";
+        }
+        finally { DestroyMenu(menu); }
+    }
+
     public static int SelfTest()
     {
         int size = Marshal.SizeOf<NotifyIconData>();

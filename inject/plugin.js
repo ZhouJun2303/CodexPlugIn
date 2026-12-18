@@ -28,6 +28,7 @@ const { ThreadHistory } = require('./thread-history');
 const { installUiHooks } = require('./ui-inject');
 const monitorBridge = require('./monitor');
 const desktopMonitor = require('./desktop-monitor');
+const hudView = require('./hud');
 const reasoningPolicy = require('./reasoning');
 
 function profileDataDir(home) {
@@ -95,6 +96,8 @@ function start() {
   let lastCommandSeq = 0;
   let currentMonitorThreadId = '';
   let currentPicker = {};
+  let currentTheme = 'light';
+  let monitorWindowId;
 
   function setNotice(msg) {
     state.notice = { msg: String(msg || ''), at: Date.now() };
@@ -481,7 +484,7 @@ function start() {
       codexDefaults,
       currentProfile,
       lastRequestProfile: lastDeepSeek,
-      deepseekActive: isDeepSeekActive(profileProvider, '', lastDeepSeek,
+      deepseekActive: isDeepSeekActive(profileProvider, currentPicker.rawModel || currentPicker.model, lastDeepSeek,
         codexDefaults, currentSpeed),
       deepseekEffort,
       deepseekDefaultEffort,
@@ -492,19 +495,27 @@ function start() {
       prefs: { recentVisible, recentCount },
     };
 
+    hud.hideDesktop = settings.hideDesktopWhenOpen === true && desktopMonitor.anyWindowVisible(uiHooks?.attached);
+    hud.theme = currentTheme;
+    hud.displayProfile = lastDeepSeek || hudView.currentProfile({ ...hud, currentProfile: null }, currentPicker);
+    if (hud.deepseekActive) {
+      const effort = hudView.deepseekEffortContext(hud, currentPicker);
+      hud.effortNote = effort.note;
+    }
+
     const seen = new Set();
     const rows = [];
     const addRow = (id, stats) => {
       if (!id || !stats || seen.has(id)) return;
       seen.add(id);
       const rowStats = conversationStats(id, stats, view);
-      const providerId = rowStats.bindingProviderId || defaultProviderId;
+      const providerId = rowStats.bindingProviderId || (id === currentId && view?.bindingProviderId) || defaultProviderId;
       const provider = providers.find((entry) => entry.id === providerId);
       const requestStats = speed.requestMeters.get(id)?.snapshot();
       rows.push(monitorBridge.publicThread(id, rowStats, history.names.get(id),
         provider?.name || '', requestStats));
     };
-    if (currentId && speeds[currentId]) addRow(currentId, speeds[currentId]);
+    if (currentId) addRow(currentId, speeds[currentId] || { sampled: false });
     for (const { id, stats } of active) addRow(id, stats);
     for (const { id, stats } of recent) addRow(id, stats);
     return monitorBridge.snapshot({ now, rows, codexHome, currentThreadId: currentId, hud });
@@ -512,9 +523,12 @@ function start() {
 
   function buildState(entry) {
     const threadId = entry && entry.threadId ? entry.threadId : '';
-    if (!entry || !entry.pending) {
+    if (entry && !entry.pending && (monitorWindowId === undefined || monitorWindowId === entry.id ||
+        !uiHooks?.attached?.has(monitorWindowId) || entry.wc?.isFocused?.())) {
+      monitorWindowId = entry.id;
       currentMonitorThreadId = threadId;
-      currentPicker = entry && entry.picker ? entry.picker : {};
+      currentPicker = entry.picker || {};
+      currentTheme = entry.theme || 'light';
     }
     if (threadId && !entry.pending) {
       seenThreads.add(threadId);
@@ -527,7 +541,8 @@ function start() {
     const speeds = snapshot(threadId, { visibleOnly: true });
     const prefs = store?.settings || { hudVisible: true, entrySpeedVisible: true, recentVisible: true,
       recentCount: 2, deepseekEffort: 'auto' };
-    const recent = prefs.hudVisible && prefs.recentVisible
+    const autoShowHud = prefs.showHudWhenOpen === true && desktopMonitor.windowVisible(entry.wc);
+    const recent = (prefs.hudVisible || autoShowHud) && prefs.recentVisible
       ? speed.recentCompleted(threadId, speeds, prefs.recentCount) : [];
     const now = Date.now();
     if (threadId || entry.browse || recent.length || Object.keys(speeds).length) history.refreshNames(now);
@@ -573,6 +588,7 @@ function start() {
       activeThreads,
       recentThreads: recent.map(row => ({ title: history.names.get(row.id), ...conversationStats(row.id, row, view) })),
       monitor: {
+        autoShowHud,
         external: monitorBridge.externalActive(monitorControlFile, Date.now()),
         prefs: monitorBridge.readUiPrefs(monitorUiFile),
       },
@@ -594,6 +610,7 @@ function start() {
   }
 
   function handleDrain(drained, entry) {
+    entry.theme = drained.theme === 'dark' ? 'dark' : 'light';
     entry.browse = drained.browse;
     entry.ccOpen = !!drained.ccOpen;
     entry.ccRevision = drained.ccRevision;
@@ -768,16 +785,19 @@ function start() {
   const monitorCommandFile = path.join(util.DATA_DIR, 'monitor-command.json');
   watchMonitorCommands();
 
-  function openMonitorThread(command) {
+  function runMonitorCommand(command) {
     const parsed = desktopMonitor.parseCommand(command);
     if (!parsed || parsed.seq === lastCommandSeq) return;
     lastCommandSeq = parsed.seq;
-    const script = desktopMonitor.navigationScript(parsed.threadId);
+    const script = desktopMonitor.commandScript(parsed);
     if (!script || !uiHooks || !uiHooks.attached) return;
     let chosen = null;
     for (const entry of uiHooks.attached.values()) {
       const wc = entry && entry.wc;
       if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) continue;
+      if (!/^app:\/\/-\//.test(wc.getURL())) continue;
+      if (parsed.type && parsed.type !== 'browse' &&
+          (entry.id !== monitorWindowId || entry.pending || entry.threadId !== parsed.threadId)) continue;
       if (!chosen) chosen = wc;
       try {
         const owner = typeof wc.getOwnerBrowserWindow === 'function' ? wc.getOwnerBrowserWindow() : null;
@@ -787,7 +807,7 @@ function start() {
     if (!chosen) return;
     try {
       const owner = typeof chosen.getOwnerBrowserWindow === 'function' ? chosen.getOwnerBrowserWindow() : null;
-      if (owner) {
+      if (owner && parsed.type !== 'effort') {
         if (typeof owner.isMinimized === 'function' && owner.isMinimized() && typeof owner.restore === 'function') owner.restore();
         if (typeof owner.show === 'function') owner.show();
         if (typeof owner.focus === 'function') owner.focus();
@@ -802,7 +822,7 @@ function start() {
     try {
       commandWatcher = fs.watch(path.dirname(monitorCommandFile), { persistent: false }, (_event, name) => {
         if (name !== 'monitor-command.json') return;
-        openMonitorThread(util.readJson(monitorCommandFile, null));
+        try { runMonitorCommand(util.readJson(monitorCommandFile, null)); } catch (_) { /* window closed */ }
       });
       if (commandWatcher.unref) commandWatcher.unref();
     } catch (e) { util.log('monitor command watch failed', e.message); }

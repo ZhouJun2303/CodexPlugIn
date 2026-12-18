@@ -3,6 +3,26 @@ using System.Runtime.InteropServices;
 
 namespace CodexMonitor;
 
+// A tray override applies until the next visibility transition. Automatic
+// hiding never replaces a user's explicit choice to keep the card hidden.
+struct CardVisibility
+{
+    bool _manualHidden, _automatic, _override;
+    public readonly bool Visible => !_manualHidden && (!_automatic || _override);
+
+    public void Automatic(bool hide)
+    {
+        if (hide != _automatic) _override = false;
+        _automatic = hide;
+    }
+
+    public void Manual(bool show)
+    {
+        _manualHidden = !show;
+        _override = show && _automatic;
+    }
+}
+
 static class Program
 {
     const uint StillActive = 259;
@@ -32,23 +52,17 @@ static class Program
     const uint SwpNoActivate = 0x0010;
     const int SwShowNoActivate = 4;
     static readonly IntPtr HwndTopmost = new(-1);
-    const uint SrcCopy = 0x00CC0020;
-    const uint DtLeft = 0x0000;
-    const uint DtVCenter = 0x0004;
-    const uint DtSingleLine = 0x0020;
-    const uint DtEndEllipsis = 0x8000;
-    const uint DtNoPrefix = 0x0800;
-    const int DefaultCharset = 1;
-    const int ClearTypeQuality = 5;
-    const int FwNormal = 400;
+    const uint WmMouseMove = 0x0200;
+    const uint WmMouseWheel = 0x020A;
+    const uint WmCaptureChanged = 0x0215;
     const int MonitorDefaultToNearest = 2;
 
-    const int BaseWidth = 460;
-    const int HeaderHeight = 36;
-    const int RowHeight = 24;
-    const int Pad = 12;
-
-    static readonly object Gate = new();
+    const int BaseWidth = Surface.CardWidth;
+    const int InitialHeight = 122;
+    static Surface.HitKind _slider;
+    static Surface.HitKind _pressed;
+    static string _pressedId = "";
+    static int _wheel;
     static IntPtr _hwnd;
     static IntPtr _focus = IntPtr.Zero;
     static int _focusArea;
@@ -60,22 +74,23 @@ static class Program
     static long _prefStamp = -1;
     static bool _stale;
     static ProgressStyle _style = ProgressStyle.Default;
-    static string _visual = "";
-    static List<CardLine> _lines = [];
+    static Card? _card;
     static long _lastHeartbeat;
     static bool _released;
-    static bool _cardVisible = true;
+    static CardVisibility _visibility;
+    static bool _cardVisible => _visibility.Visible;
     static IntPtr _trayHwnd;
     static long _trayClickTick;
     static long _trayMenuTick;
     static int _width = BaseWidth;
-    static int _height = HeaderHeight + RowHeight + Pad;
+    static int _height = InitialHeight;
 
     static int Main(string[] args)
     {
+        if (Has(args, "--test-card")) return Surface.SelfTest();
         if (Has(args, "--self-test"))
         {
-            int card = Card.SelfTest();
+            int card = Surface.SelfTest();
             if (card != 0) return card;
             if (!ParentAlive(Environment.ProcessId)) return 4;
             return Tray.SelfTest();
@@ -93,9 +108,9 @@ static class Program
             _dpi = 96;
             if (!CreateCardWindow()) return 3;
             PlaceInitial();
-            ShowWindow(_hwnd, SwShowNoActivate);
             if (CreateTrayWindow()) Tray.Add(_trayHwnd);
             Refresh(force: true);
+            if (_cardVisible) ShowWindow(_hwnd, SwShowNoActivate);
             DataFiles.WriteControl(DataFiles.ControlPath(_dataDir), "external", Environment.ProcessId);
             _lastHeartbeat = Environment.TickCount64;
             SetTimer(_hwnd, 1, 500, IntPtr.Zero);
@@ -156,7 +171,7 @@ static class Program
         };
         if (RegisterClassEx(ref wc) == 0) return false;
         _width = Scale(BaseWidth);
-        _height = Scale(HeaderHeight + RowHeight + Pad);
+        _height = Scale(InitialHeight);
         _hwnd = CreateWindowEx(WsExTopmost | WsExToolWindow | WsExLayered, wc.lpszClassName, "Codex",
             WsPopup, 80, 80, _width, _height, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
         return _hwnd != IntPtr.Zero;
@@ -197,7 +212,9 @@ static class Program
             if (DataFiles.TryReadSnapshot(snapPath, out var next)) _snapshot = next;
             else if (!File.Exists(snapPath)) _snapshot = null;
         }
-        if (prefChanged) _style = DataFiles.ReadProgress(prefPath);
+        var previous = _style;
+        if (prefChanged && _slider == Surface.HitKind.None && !DataFiles.SavingPreferences)
+            _style = DataFiles.ReadProgress(prefPath);
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         bool stale = _snapshot == null || _snapshot.UpdatedAt <= 0 || now - _snapshot.UpdatedAt > 5000;
         int dpi = (int)GetDpiForWindow(_hwnd);
@@ -208,31 +225,41 @@ static class Program
         }
         if (!force && !snapChanged && !prefChanged && stale == _stale) return;
         _stale = stale;
-        var lines = Card.Compose(_snapshot, now);
-        var signature = new System.Text.StringBuilder();
-        foreach (var line in lines)
-            signature.Append(line.Text).Append('|').Append(line.Right).Append('|').Append(line.Detail).Append('|')
-                .Append(line.Meta).Append('|').Append(line.ContextPercent).Append('|').Append(line.Id).Append('\n');
-        signature.Append(_style.Show).Append(':').Append(_style.Opacity).Append(':').Append(_style.HeightPx).Append(':').Append(_dpi);
-        string visual = signature.ToString();
-        if (!force && visual == _visual) return;
-        _visual = visual;
-        _lines = lines;
-        Tray.SetTip(_trayHwnd == IntPtr.Zero ? _hwnd : _trayHwnd, lines.Count == 0 ? "Codex 悬浮监控" : lines[0].Text);
-        if (_cardVisible)
-            Surface.Present(_hwnd, lines, _style, _dpi, ref _width, ref _height);
+        bool visible = _cardVisible;
+        _visibility.Automatic(_snapshot?.Hud?.HideDesktop == true && !stale);
+        if (visible != _cardVisible)
+        {
+            if (!_cardVisible) { EndSlider(); ShowWindow(_hwnd, 0); }
+            force = true;
+        }
+        var card = Card.Compose(_snapshot, now);
+        if (!force && previous == _style && card.SameAs(_card)) return;
+        if (_card?.Header.ThreadId != card.Header.ThreadId) Surface.Offset = 0;
+        _card = card;
+        Tray.SetTip(_trayHwnd == IntPtr.Zero ? _hwnd : _trayHwnd, card.Tip);
+        Redraw();
+        if (!visible && _cardVisible) ShowWindow(_hwnd, SwShowNoActivate);
+    }
+
+    static void Redraw()
+    {
+        if (!_cardVisible || _card == null) return;
+        int oldWidth = _width, oldHeight = _height;
+        Surface.Present(_hwnd, _card, _style, _dpi, ref _width, ref _height);
+        if (_slider == Surface.HitKind.None && (oldWidth != _width || oldHeight != _height)) Clamp();
     }
 
     public static void ShowCard()
     {
-        _cardVisible = true;
-        ShowWindow(_hwnd, SwShowNoActivate);
+        _visibility.Manual(true);
         Refresh(force: true);
+        ShowWindow(_hwnd, SwShowNoActivate);
     }
 
     public static void HideCard()
     {
-        _cardVisible = false;
+        EndSlider();
+        _visibility.Manual(false);
         ShowWindow(_hwnd, 0);
     }
 
@@ -276,9 +303,7 @@ static class Program
     static void SavePosition()
     {
         if (!GetWindowRect(_hwnd, out var rect)) return;
-        try { DataFiles.WritePosition(DataFiles.PreferencesPath(_dataDir), rect.Left, rect.Top); }
-        catch (IOException) { /* keep the last saved position */ }
-        catch (UnauthorizedAccessException) { /* keep the last saved position */ }
+        DataFiles.SavePreferences(_dataDir, position: (rect.Left, rect.Top));
     }
 
     static void Clamp()
@@ -287,8 +312,8 @@ static class Program
         var work = WorkArea(_hwnd);
         int width = Math.Max(1, rect.Right - rect.Left);
         int height = Math.Max(1, rect.Bottom - rect.Top);
-        int x = Math.Clamp(rect.Left, work.Left - 8, Math.Max(work.Left - 8, work.Right - Math.Min(width, 120)));
-        int y = Math.Clamp(rect.Top, work.Top - 8, Math.Max(work.Top - 8, work.Bottom - 48));
+        int x = Math.Clamp(rect.Left, work.Left, Math.Max(work.Left, work.Right - width));
+        int y = Math.Clamp(rect.Top, work.Top, Math.Max(work.Top, work.Bottom - height));
         if (x != rect.Left || y != rect.Top)
             SetWindowPos(_hwnd, HwndTopmost, x, y, width, height, SwpNoActivate);
     }
@@ -309,7 +334,7 @@ static class Program
         var point = new WinPoint { X = (short)(value & 0xFFFF), Y = (short)((value >> 16) & 0xFFFF) };
         ScreenToClient(_hwnd, ref point);
         if (!Surface.InsideCard(point.X, point.Y)) return new IntPtr(HtTransparent);
-        if (Surface.TryHit(point.X, point.Y, out var kind, out _, out _) && kind == Surface.HitKind.Settings)
+        if (Surface.TryHit(point.X, point.Y, out _, out _))
             return new IntPtr(HtClient);
         if (point.Y < Surface.HeaderHeight) return new IntPtr(HtCaption);
         return new IntPtr(HtClient);
@@ -335,47 +360,84 @@ static class Program
         }
     }
 
+    static void Press(IntPtr packed)
+    {
+        int x = (short)packed.ToInt32(), y = (short)(packed.ToInt32() >> 16);
+        if (!Surface.TryHit(x, y, out _pressed, out _pressedId)) return;
+        if (_pressed is Surface.HitKind.Background or Surface.HitKind.Opacity or Surface.HitKind.Height)
+        {
+            _slider = _pressed;
+            SetCapture(_hwnd);
+            MoveSlider(x);
+        }
+    }
+
+    static void MoveSlider(int x)
+    {
+        var next = Surface.Adjust(_style, _slider, x);
+        if (next == _style) return;
+        _style = next;
+        Redraw();
+    }
+
+    static void EndSlider()
+    {
+        if (_slider == Surface.HitKind.None) return;
+        _slider = _pressed = Surface.HitKind.None;
+        if (GetCapture() == _hwnd) ReleaseCapture();
+        DataFiles.SavePreferences(_dataDir, _style);
+        Clamp();
+    }
+
     static void OpenRow(IntPtr packed)
     {
-        int value = packed.ToInt32();
-        int x = (short)(value & 0xFFFF);
-        int y = (short)((value >> 16) & 0xFFFF);
-        if (!Surface.TryHit(x, y, out var kind, out var id, out double along)) return;
-        try
+        int x = (short)packed.ToInt32(), y = (short)(packed.ToInt32() >> 16);
+        if (_slider != Surface.HitKind.None)
         {
-            if (kind == Surface.HitKind.Settings)
-            {
-                Surface.SettingsOpen = !Surface.SettingsOpen;
-                Refresh(force: true);
-                return;
-            }
-            if (kind == Surface.HitKind.Show)
-            {
-                _style = new ProgressStyle(!_style.Show, _style.Opacity, _style.HeightPx);
-                DataFiles.WriteProgress(DataFiles.PreferencesPath(_dataDir), _style);
-                Refresh(force: true);
-                return;
-            }
-            if (kind == Surface.HitKind.Opacity)
-            {
-                _style = ProgressStyle.Clamp(_style.Show, 0.1 + along * 0.9, _style.HeightPx);
-                DataFiles.WriteProgress(DataFiles.PreferencesPath(_dataDir), _style);
-                Refresh(force: true);
-                return;
-            }
-            if (kind == Surface.HitKind.Height)
-            {
-                _style = ProgressStyle.Clamp(_style.Show, _style.Opacity, 2 + along * 12);
-                DataFiles.WriteProgress(DataFiles.PreferencesPath(_dataDir), _style);
-                Refresh(force: true);
-                return;
-            }
-            if (kind != Surface.HitKind.Row || id.Length == 0) return;
-            DataFiles.WriteOpenThread(DataFiles.CommandPath(_dataDir), id);
+            MoveSlider(x);
+            EndSlider();
+            return;
         }
+        var pressed = _pressed;
+        _pressed = Surface.HitKind.None;
+        if (!Surface.TryHit(x, y, out var kind, out var id) || kind != pressed || id != _pressedId) return;
+        string command = "", effort = "";
+        switch (kind)
+        {
+            case Surface.HitKind.Settings: Surface.SettingsOpen = !Surface.SettingsOpen; break;
+            case Surface.HitKind.Fold:
+                Surface.SettingsOpen = false;
+                _style = _style with { Expanded = !_style.Expanded };
+                break;
+            case Surface.HitKind.Show: _style = _style with { Show = !_style.Show }; break;
+            case Surface.HitKind.Recent:
+                Surface.RecentFolded = !Surface.RecentFolded;
+                if (!Surface.RecentFolded && _card != null)
+                    Surface.Offset = Math.Max(0, _card.Rows.Count - _card.Header.Recent - 1);
+                break;
+            case Surface.HitKind.Previous: Surface.Offset--; break;
+            case Surface.HitKind.Next: Surface.Offset++; break;
+            case Surface.HitKind.Row: command = "open-thread"; break;
+            case Surface.HitKind.Provider: command = "provider"; break;
+            case Surface.HitKind.Browse: command = "browse"; break;
+            case Surface.HitKind.Effort:
+                effort = Tray.ChooseEffort(_hwnd, _card?.Header.Effort ?? "auto");
+                if (effort.Length == 0 || id != _card?.Header.ThreadId || _released) return;
+                command = "effort";
+                break;
+            default: return;
+        }
+        if (command.Length == 0)
+        {
+            Redraw();
+            if (kind is Surface.HitKind.Fold or Surface.HitKind.Show)
+                DataFiles.SavePreferences(_dataDir, _style);
+            return;
+        }
+        try { DataFiles.WriteCommand(DataFiles.CommandPath(_dataDir), command, id, effort); }
         catch (IOException) { return; }
         catch (UnauthorizedAccessException) { return; }
-        FocusParent();
+        if (command != "effort") FocusParent();
     }
 
     static unsafe void FocusParent()
@@ -424,6 +486,24 @@ static class Program
                 return new IntPtr(1);
             case WmNcHitTest:
                 return HitTest(lParam);
+            case WmLButtonDown:
+                Press(lParam);
+                return IntPtr.Zero;
+            case WmMouseMove when _slider != Surface.HitKind.None:
+                MoveSlider((short)lParam.ToInt32());
+                return IntPtr.Zero;
+            case WmCaptureChanged:
+                EndSlider();
+                return IntPtr.Zero;
+            case WmMouseWheel when _style.Expanded && _slider == Surface.HitKind.None:
+                _wheel += (short)(wParam.ToInt64() >> 16);
+                if (Math.Abs(_wheel) >= 120)
+                {
+                    Surface.Offset -= _wheel / 120;
+                    _wheel %= 120;
+                    Redraw();
+                }
+                return IntPtr.Zero;
             case WmLButtonUp:
                 OpenRow(lParam);
                 return IntPtr.Zero;
@@ -438,6 +518,7 @@ static class Program
                 SavePosition();
                 return IntPtr.Zero;
             case WmDpiChanged:
+                if (hwnd != _hwnd) return IntPtr.Zero;
                 _dpi = Math.Max(96, (int)(wParam.ToInt64() >> 16));
                 Refresh(force: true);
                 return IntPtr.Zero;
@@ -449,6 +530,9 @@ static class Program
                 if (hwnd != _hwnd) return IntPtr.Zero;
                 Tray.Remove(_trayHwnd == IntPtr.Zero ? hwnd : _trayHwnd);
                 if (_trayHwnd != IntPtr.Zero) DestroyWindow(_trayHwnd);
+                EndSlider();
+                _card = null;
+                _snapshot = null;
                 Surface.Release();
                 Release("codex");
                 PostQuitMessage(0);
@@ -557,6 +641,8 @@ static class Program
     [DllImport("user32")] static extern IntPtr BeginPaint(IntPtr hwnd, ref PaintStruct ps);
     [DllImport("user32")] static extern bool EndPaint(IntPtr hwnd, ref PaintStruct ps);
     [DllImport("user32")] static extern int FillRect(IntPtr hdc, ref Rect rect, IntPtr brush);
+    [DllImport("user32")] static extern IntPtr SetCapture(IntPtr hwnd);
+    [DllImport("user32")] static extern IntPtr GetCapture();
     [DllImport("user32")] static extern bool ReleaseCapture();
     [DllImport("user32")] static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);

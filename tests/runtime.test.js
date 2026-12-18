@@ -537,10 +537,15 @@ experimental_bearer_token = "sk-second"
       store.setPrefs({ recentCount: 4 });
       store.setPrefs({ recentVisible: false });
       store.setPrefs({ recentCount: 999, recentVisible: 'true' });
+      assert.strictEqual(store.settings.hideDesktopWhenOpen, false);
+      assert.strictEqual(store.settings.showHudWhenOpen, false);
+      store.setPrefs({ hideDesktopWhenOpen: true, showHudWhenOpen: true });
+      store.setPrefs({ hideDesktopWhenOpen: false, showHudWhenOpen: 'no' });
       store.setPrefs({ desktopMonitor: true });
       store.setPrefs({ desktopMonitor: 'yes' });
       assert.deepStrictEqual(new ProviderStore({ dataDir }).settings,
-        { hudVisible: true, entrySpeedVisible: false, recentVisible: false, recentCount: 4, desktopMonitor: true });
+        { hudVisible: true, entrySpeedVisible: false, recentVisible: false, recentCount: 4, desktopMonitor: true,
+          hideDesktopWhenOpen: false, showHudWhenOpen: true });
     } finally { fs.rmSync(dataDir, { recursive: true, force: true }); }
   });
 
@@ -1623,7 +1628,7 @@ experimental_bearer_token = "sk-second"
     assert.ok(ui.includes('id: \'cp-quick\'') && css.includes('#cp-quick'), 'quick switch popover must exist');
     assert.ok(ui.includes('toggleQuick()') && ui.includes('open-panel') && ui.includes('详细面板'), 'HUD click -> quick popover -> detailed panel jump');
     assert.ok(ui.includes('data-cp-quick-provider') && ui.includes('openBindConfirm(st.threadId, pid, provider, false)'), 'quick switch uses confirm modal');
-    assert.ok((ui + hudSource).includes('请求耗时') && (ui + hudSource).includes('hud-avg') &&
+    assert.ok((ui + hudSource).includes('首字耗时') && (ui + hudSource).includes('hud-avg') &&
       (ui + hudSource).includes('sp.avg'), 'HUD/panel show current and request average speed');
     assert.ok((ui + hudSource).includes('已用上下文') && (ui + hudSource).includes('requestProfileHtml'),
       'HUD shows used context and actual request profile');
@@ -1699,6 +1704,16 @@ experimental_bearer_token = "sk-second"
     window.__codexPluginApply({ ...state, defaultProviderId: 'cc:ds' });
     assert.match(hud.innerHTML, /模型 deepseek-flash · 思考 max/);
     assert.match(hud.innerHTML, /max → max/);
+    const live = element();
+    const fixed = hud.innerHTML;
+    hud.querySelector = q => q === '.cp-hud-live' ? live : null;
+    const next = { ...state, defaultProviderId: 'cc:ds', activeThreads: [{ id: 'aa', rate: 12, avg: 8 }] };
+    window.__codexPluginApply(next);
+    assert.match(live.innerHTML, /12\.0/);
+    window.__codexPluginApply({ ...next, activeThreads: [{ id: 'aa', rate: 13, avg: 8 }] });
+    assert.match(live.innerHTML, /13\.0/);
+    assert.strictEqual(hud.innerHTML, fixed, 'refresh leaves the parent of the open select attached');
+    hud.querySelector = () => null;
     hud.change({ target: { getAttribute: () => 'deepseek-effort', value: 'low' } });
     assert.deepStrictEqual(drain(), [{ type: 'setDeepseekEffort', effort: 'low' }]);
     assert.match(hud.innerHTML, /value="low" selected/);
@@ -1712,6 +1727,13 @@ experimental_bearer_token = "sk-second"
     click(quick, { 'data-cp-action': 'open-panel' });
     assert.match(panel.innerHTML, /data-cp-field="deepseek-effort"/);
     assert.match(panel.innerHTML, /固定 high/);
+    click(panel, { 'data-cp-action': 'close-panel' });
+    window.__codexPluginMonitor({ type: 'effort', threadId: 'wrong', effort: 'max' });
+    assert.deepStrictEqual(drain(), []);
+    window.__codexPluginMonitor({ type: 'effort', threadId: '', effort: 'max' });
+    assert.deepStrictEqual(drain(), [{ type: 'setDeepseekEffort', effort: 'max' }]);
+    window.__codexPluginMonitor({ type: 'browse' });
+    assert.strictEqual(window.__codexPluginDrain().browse.page, 0);
     click(panel, { 'data-cp-action': 'close-panel' });
     trigger['data-selected-reasoning-effort'] = 'xhigh';
     document.click({});
@@ -1796,12 +1818,10 @@ experimental_bearer_token = "sk-second"
     ] } });
     assert.match(panel.innerHTML, /Importable/);
     assert.strictEqual(window.__codexPluginDrain().ccRevision, 1);
-    const stats = element();
-    panel.querySelector = q => q === '#cp-stats' ? stats : null;
     const rendered = panel.innerHTML;
     window.__codexPluginApply({ ...opened, speed: { ...opened.speed, rate: 22 } });
     assert.strictEqual(panel.innerHTML, rendered, 'speed changes must not recreate the import list');
-    assert.match(stats.innerHTML, /22\.0/);
+    assert.doesNotMatch(panel.innerHTML, /cp-stats|cp-speed-row|cp-legend|cp-total/);
     click(panel, { 'data-cp-action': 'cc-toggle' });
     assert.doesNotMatch(panel.innerHTML, /Importable/);
     assert.strictEqual(window.__codexPluginDrain().ccOpen, false);
@@ -2399,10 +2419,11 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(hud.innerHTML.match(/aria-current="true"/g).length, 1);
       assert.match(hud.innerHTML, /cp-speed-chart.*cp-rates cp-.*cp-latency-chart.*cp-latency-label/);
       assert.match(hud.innerHTML, /当前.*已用上下文 44\.5%（445 \/ 1,000 tokens）.*缓存 76\.5%.*输出 1,826.*cp-rates cp-high.*cp-high">↑ 32\.6.*均 28\.4.*模型 gpt-6\.3-astra · 思考 high/);
-      assert.match(hud.innerHTML, /class="cp-context cp-context-accent"[^>]*>.*<span class="cp-context-value" aria-hidden="true">44<\/span>/);
-      assert.match(hud.innerHTML, /class="cp-context cp-context-unknown"[^>]*>.*<span class="cp-context-value" aria-hidden="true">—<\/span>/);
+      assert.match(hud.innerHTML, /class="cp-context cp-context-accent"[^>]*>.*<text class="cp-context-value" x="16" y="16" text-anchor="middle"[^>]*>44<\/text>/);
+      assert.match(hud.innerHTML, /class="cp-context cp-context-unknown"[^>]*>.*<text class="cp-context-value" x="16" y="16" text-anchor="middle"[^>]*>—<\/text>/);
       assert.match(hud.innerHTML, /Other &lt;script&gt;.*cp-low">↓ 17\.5.*均 22\.0.*Local.*全部对话/);
-      assert.doesNotMatch(hud.innerHTML, /插件设置|最近完成/);
+      assert.match(hud.innerHTML, /data-cp-action="settings"[^>]*aria-label="插件设置"><svg/);
+      assert.doesNotMatch(hud.innerHTML, /最近完成/);
     }
     for (const [totalTokens, expected] of [
       [1_234_567, '1.2M tokens'],
@@ -2448,14 +2469,14 @@ experimental_bearer_token = "sk-second"
         'stroke="var(--cp-' + color + ')" stroke-dasharray="' + used / 10 + ' 100"'), 'context usage ' + used / 10 + '%');
       assert.ok(left.nodes['cp-hud'].innerHTML.includes('class="cp-context cp-context-' + tone + '"'), 'context tone ' + tone);
       assert.ok(left.nodes['cp-hud'].innerHTML.includes(
-        '<span class="cp-context-value" aria-hidden="true">' + Math.floor(used / 10) + '</span>'), 'context number ' + Math.floor(used / 10));
+        '>' + Math.floor(used / 10) + '</text>'), 'context number ' + Math.floor(used / 10));
     }
     render(left, { activeThreads: [], speed: { contextWindow: 1000, contextLeft: -25 } });
     assert.match(left.nodes['cp-hud'].innerHTML, /stroke="var\(--cp-danger\)" stroke-dasharray="100 100"/);
-    assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context cp-context-danger".*<span class="cp-context-value" aria-hidden="true">100<\/span>/);
+    assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context cp-context-danger".*<text class="cp-context-value" x="16" y="16" text-anchor="middle"[^>]*>100<\/text>/);
     render(left, { speed: { contextWindow: 258400, contextLeft: 258400 - 211404 } });
     assert.match(left.nodes['cp-hud'].innerHTML, /已用上下文 81\.8%.*stroke="var\(--cp-context-warn\)" stroke-dasharray="81\.8 100"/);
-    assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context cp-context-warn".*<span class="cp-context-value" aria-hidden="true">81<\/span>/);
+    assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context cp-context-warn".*<text class="cp-context-value" x="16" y="16" text-anchor="middle"[^>]*>81<\/text>/);
     assert.match(left.nodes['cp-hud'].innerHTML, /暂无上下文用量.*stroke-dasharray="10 10"/);
     render(left);
     const click = (id, action = 'open-thread') => left.nodes['cp-hud'].click({ target: { closest: () =>
@@ -2514,11 +2535,15 @@ experimental_bearer_token = "sk-second"
     render(left, { prefs: { recentCount: 3, recentVisible: false } });
     assert.deepStrictEqual(recentOptions().filter(m => m[2]).map(m => m[1]), ['3']);
     assert.match(panel.innerHTML, /data-cp-action="browse">全部对话/);
-    assert.match(panel.innerHTML, /cp-thread-provider" title="供应商 Remote &lt;DS&gt;"/);
-    assert.match(panel.innerHTML, /首字 1\.25 s.*首字 430 ms/s);
+    assert.doesNotMatch(panel.innerHTML, /cp-speed-row|cp-legend|cp-total|cp-stats/);
+    const results = left.element();
+    panel.querySelector = q => q === '#cp-results' ? results : null;
     panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'browse' }) } });
     assert.strictEqual(left.window.__codexPluginDrain().browse.page, 0);
-    assert.match(panel.innerHTML, /data-cp-action="settings">插件设置/);
+    assert.match(panel.innerHTML, /data-cp-action="settings"[^>]*aria-label="插件设置"><svg/);
+    render(left, { threadPage: { query: '', page: 0, pages: 1, total: 2, items: activeThreads } });
+    assert.match(results.innerHTML, /cp-total.*cp-legend.*cp-thread-provider" title="供应商 Remote &lt;DS&gt;"/s);
+    assert.match(results.innerHTML, /首字 1\.25 s.*首字 430 ms/s);
     panel.input({ target: { getAttribute: () => 'search', value: 'Other' } });
     assert.strictEqual(left.window.__codexPluginDrain().browse.query, 'Other');
     panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'close-panel' }) } });
@@ -2623,6 +2648,17 @@ experimental_bearer_token = "sk-second"
     panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'settings' }) } });
     assert.match(panel.innerHTML, /显示桌面悬浮监控/);
     assert.match(panel.innerHTML, /显示悬浮速度条/);
+    assert.match(panel.innerHTML, /pref-auto-hide-desktop.*pref-auto-show-hud/);
+    for (const field of ['pref-auto-hide-desktop', 'pref-auto-show-hud'])
+      panel.change({ target: { getAttribute: () => field, checked: true } });
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(left.window.__codexPluginDrain().actions)), [
+      { type: 'setPrefs', prefs: { hideDesktopWhenOpen: true } },
+      { type: 'setPrefs', prefs: { showHudWhenOpen: true } },
+    ]);
+    for (const autoShowHud of [false, true, false]) {
+      render(left, { prefs: { hudVisible: false, showHudWhenOpen: true }, monitor: { autoShowHud } });
+      assert.strictEqual(hud.hidden, !autoShowHud);
+    }
     assert.doesNotMatch(panel.innerHTML, /pref-progress|半透明上下文进度条|进度条不透明度|进度条高度/);
     render(left, {
       monitor: { external: false, prefs: { showProgressBars: true, progressOpacity: 0.75, progressHeight: 10 } },
@@ -3440,7 +3476,11 @@ experimental_bearer_token = "sk-second"
           summary() { return currentStats; }
         } };
         if (name === './ui-inject') return {
-          installUiHooks(value) { options = value; return { install() {}, stop() {} }; },
+          installUiHooks(value) {
+            options = value;
+            options.attached = new Map();
+            return { attached: options.attached, install() {}, stop() {} };
+          },
         };
         if (name === './monitor') return { ...realMonitor,
           createPublisher(value) {
@@ -3458,7 +3498,11 @@ experimental_bearer_token = "sk-second"
       release({ ok: true, port: 12345 });
       for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));
       assert.ok(options && capture);
-      const entry = { threadId: '', pending: false, clientThreadId: '', clientDraft: true };
+      let minimized = false;
+      const entry = { id: 7, threadId: '', pending: false, clientThreadId: '', clientDraft: true,
+        wc: { getURL: () => 'app://-/index.html',
+          getOwnerBrowserWindow: () => ({ isVisible: () => true, isMinimized: () => minimized }) } };
+      options.attached.set(entry.id, entry);
       const drain = (over = {}) => options.onDrain({
         threadId: entry.threadId, clientThreadId: '', hasMessages: false, browse: null,
         ccOpen: false, ccRevision: 0, remote: false, actions: [], ...over,
@@ -3474,6 +3518,17 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(snap.hud.currentProfile.model, 'gpt-fallback');
       assert.strictEqual(snap.hud.currentProfile.reasoningEffort, 'medium');
       assert.strictEqual(snap.rows.length, 0);
+      for (const hideDesktopWhenOpen of [false, true]) {
+        for (const showHudWhenOpen of [false, true]) {
+          drain({ actions: [{ type: 'setPrefs', prefs: { hudVisible: false, hideDesktopWhenOpen, showHudWhenOpen } }] });
+          for (minimized of [false, true, false]) {
+            const view = options.buildState(entry);
+            assert.strictEqual(view.prefs.hudVisible, false);
+            assert.strictEqual(view.monitor.autoShowHud, showHudWhenOpen && !minimized);
+            assert.strictEqual(capture().hud.hideDesktop, hideDesktopWhenOpen && !minimized);
+          }
+        }
+      }
 
       entry.threadId = thread;
       drain({ threadId: thread, hasMessages: true });
@@ -3487,6 +3542,12 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(snap.rows[0].bindingProviderId, '');
       assert.strictEqual(snap.hud.currentProfile.model, 'gpt-fallback');
       assert.strictEqual(snap.hud.currentProfile.reasoningEffort, 'medium');
+      drain({ theme: 'dark', picker: { model: '6.3 Astra', reasoningEffort: 'Extra High', rawModel: 'gpt-6.3-astra', rawEffort: 'xhigh' } });
+      options.buildState(entry);
+      snap = capture();
+      assert.strictEqual(snap.hud.theme, 'dark');
+      assert.strictEqual(snap.hud.displayProfile.model, '6.3 Astra');
+      assert.strictEqual(snap.hud.displayProfile.reasoningEffort, 'Extra High');
       assert.doesNotMatch(JSON.stringify(snap), /apiKey|authorization|secret/i);
 
       drain({ threadId: thread, actions: [{

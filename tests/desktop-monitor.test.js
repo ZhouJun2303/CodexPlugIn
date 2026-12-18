@@ -7,6 +7,26 @@ const path = require('path');
 
 const monitor = require('../inject/desktop-monitor');
 
+{
+  let visible = true, minimized = false, closed = false;
+  const wc = {
+    getURL: () => 'app://-/index.html', isDestroyed: () => closed,
+    getOwnerBrowserWindow: () => ({ isVisible: () => visible, isMinimized: () => minimized }),
+  };
+  const attached = new Map([[1, { wc }], [2, { wc: { ...wc, getURL: () => 'https://example.com/' } }]]);
+  assert.strictEqual(monitor.anyWindowVisible(attached), true);
+  minimized = true;
+  assert.strictEqual(monitor.anyWindowVisible(attached), false);
+  visible = false;
+  minimized = false;
+  assert.strictEqual(monitor.anyWindowVisible(attached), false);
+  visible = true;
+  assert.strictEqual(monitor.windowVisible(wc), true);
+  closed = true;
+  assert.strictEqual(monitor.anyWindowVisible(attached), false);
+  assert.strictEqual(monitor.windowVisible({ getURL() { throw Error('closed'); } }), false);
+}
+
 const envExe = 'C:\\override\\CodexMonitor.exe';
 const dataDir = 'D:\\data';
 const bundled = path.join(dataDir, 'CodexMonitor.exe');
@@ -127,5 +147,20 @@ assert.deepStrictEqual(monitor.parseCommand({
 }), { threadId: thread, seq: 17 });
 assert.strictEqual(monitor.parseCommand({ version: 1, type: 'open-thread', threadId: thread, seq: 1.5 }), null);
 assert.strictEqual(monitor.parseCommand({ version: 1, type: 'other', threadId: thread, seq: 2 }), null);
+
+for (const value of [{ type: 'browse' }, { type: 'provider', threadId: thread },
+  { type: 'effort', threadId: '', effort: 'low' }]) {
+  const parsed = monitor.parseCommand({ version: 1, seq: 8, ...value });
+  assert.deepStrictEqual(parsed, { seq: 8, ...value });
+  let delivered;
+  require('vm').runInNewContext(monitor.commandScript(parsed), {
+    window: { __codexPluginMonitor(command) { delivered = command; } },
+  });
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(delivered)), parsed);
+}
+for (const value of [{ type: 'provider', threadId: 'invalid' },
+  { type: 'effort', threadId: thread, effort: 'unknown' }, { type: 'effort', effort: 'high' }]) {
+  assert.strictEqual(monitor.parseCommand({ version: 1, seq: 4, ...value }), null);
+}
 
 console.log('ok   desktop monitor: exe resolution, spawn options, liveness and control handoff');

@@ -46,11 +46,38 @@ function navigationScript(threadId) {
 }
 
 function parseCommand(value) {
-  if (!value || value.version !== 1 || value.type !== 'open-thread') return null;
-  const id = String(value.threadId || '').toLowerCase();
+  if (!value || value.version !== 1) return null;
   const seq = Number(value.seq);
-  if (!THREAD_ID.test(id) || !Number.isInteger(seq) || seq <= 0) return null;
-  return { threadId: id, seq: seq };
+  if (!Number.isSafeInteger(seq) || seq <= 0) return null;
+  const id = String(value.threadId || '').toLowerCase();
+  if (value.type === 'open-thread' && THREAD_ID.test(id)) return { threadId: id, seq };
+  if (value.type === 'browse') return { type: 'browse', seq };
+  if (typeof value.threadId !== 'string' || (id && !THREAD_ID.test(id))) return null;
+  if (value.type === 'provider') return { type: 'provider', threadId: id, seq };
+  if (value.type === 'effort' && ['auto', 'none', 'low', 'high', 'max'].includes(value.effort))
+    return { type: 'effort', threadId: id, effort: value.effort, seq };
+  return null;
+}
+
+function commandScript(command) {
+  if (!command.type) return navigationScript(command.threadId);
+  return 'window.__codexPluginMonitor?.(' + JSON.stringify(command) + ')';
+}
+
+function windowVisible(wc) {
+  try {
+    if (!wc || wc.isDestroyed?.() || !/^app:\/\/-\//.test(wc.getURL())) return false;
+    const owner = wc.getOwnerBrowserWindow?.();
+    return !!owner && !owner.isDestroyed?.() && owner.isVisible() && !owner.isMinimized();
+  } catch (_) { return false; }
+}
+
+function anyWindowVisible(attached) {
+  if (!attached) return false;
+  for (const entry of attached.values()) {
+    if (windowVisible(entry.wc)) return true;
+  }
+  return false;
 }
 
 function stop(child, controlFile) {
@@ -67,4 +94,4 @@ function stop(child, controlFile) {
   } catch (_) { /* already exited */ }
 }
 
-module.exports = { resolveExe, args, start, alive, stop, navigationScript, parseCommand };
+module.exports = { windowVisible, anyWindowVisible, resolveExe, args, start, alive, stop, navigationScript, commandScript, parseCommand };

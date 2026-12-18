@@ -30,12 +30,22 @@ static class DataFiles
         catch (UnauthorizedAccessException) { return false; }
     }
 
-    public static void WriteOpenThread(string path, string threadId)
+    public static void WriteCommand(string path, string type, string threadId = "", string effort = "")
     {
-        if (!Guid.TryParse(threadId, out var id)) return;
+        if (threadId.Length > 0 && !Guid.TryParseExact(threadId, "D", out _)) return;
         long seq = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 10 + (Interlocked.Increment(ref _commandSeq) % 10);
-        string json = "{\"version\":1,\"type\":\"open-thread\",\"threadId\":\"" + id.ToString("D") + "\",\"seq\":" + seq + "}\n";
-        WriteAtomic(path, json);
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            writer.WriteNumber("version", 1);
+            writer.WriteString("type", type);
+            writer.WriteString("threadId", threadId);
+            if (type == "effort") writer.WriteString("effort", effort);
+            writer.WriteNumber("seq", seq);
+            writer.WriteEndObject();
+        }
+        WriteAtomic(path, Encoding.UTF8.GetString(stream.ToArray()) + "\n");
     }
 
     static int _commandSeq;
@@ -55,16 +65,22 @@ static class DataFiles
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
             if (doc.RootElement.ValueKind != JsonValueKind.Object) return ProgressStyle.Default;
             var root = doc.RootElement;
-            bool show = root.TryGetProperty("showProgressBars", out var shown) &&
-                (shown.ValueKind == JsonValueKind.True || shown.ValueKind == JsonValueKind.False) &&
-                shown.GetBoolean();
-            double opacity = 0.36;
-            double height = 4;
-            if (root.TryGetProperty("progressOpacity", out var opacityValue) && opacityValue.TryGetDouble(out double parsedOpacity))
-                opacity = parsedOpacity;
-            if (root.TryGetProperty("progressHeight", out var heightValue) && heightValue.TryGetDouble(out double parsedHeight))
-                height = parsedHeight;
-            return ProgressStyle.Clamp(show, opacity, height);
+            var defaults = ProgressStyle.Default;
+            bool Flag(string key, bool fallback)
+            {
+                if (!TryValue(root, key, out var item)) return fallback;
+                return item.ValueKind switch
+                {
+                    JsonValueKind.True => true, JsonValueKind.False => false,
+                    JsonValueKind.Number => item.TryGetInt32(out int n) && n == 1,
+                    JsonValueKind.String when bool.TryParse(item.GetString(), out bool flag) => flag,
+                    _ => fallback
+                };
+            }
+            double Number(string key, double fallback) => TryNumber(root, key, out var n) ? n : fallback;
+            return ProgressStyle.Clamp(Flag("showProgressBars", false), Number("progressOpacity", defaults.Opacity),
+                Number("progressHeight", defaults.HeightPx), Number("backgroundOpacity", defaults.Background),
+                Flag("expanded", true));
         }
         catch (IOException) { return ProgressStyle.Default; }
         catch (JsonException) { return ProgressStyle.Default; }
@@ -90,6 +106,48 @@ static class DataFiles
         catch (IOException) { return false; }
         catch (JsonException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
+    }
+
+    static readonly object PreferenceLock = new();
+    static ProgressStyle? _pendingStyle;
+    static (int Left, int Top)? _pendingPosition;
+    static volatile bool _saving;
+    public static bool SavingPreferences => _saving;
+
+    // Keep only the latest position and style, with one writer for the shared file.
+    public static void SavePreferences(string dir, ProgressStyle? style = null, (int, int)? position = null)
+    {
+        lock (PreferenceLock)
+        {
+            _pendingStyle = style ?? _pendingStyle;
+            _pendingPosition = position ?? _pendingPosition;
+            if (_saving) return;
+            _saving = true;
+        }
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string path = PreferencesPath(dir);
+            while (true)
+            {
+                ProgressStyle? next;
+                (int Left, int Top)? move;
+                lock (PreferenceLock)
+                {
+                    next = _pendingStyle;
+                    move = _pendingPosition;
+                    if (move == null && next == null) { _saving = false; return; }
+                    _pendingStyle = null;
+                    _pendingPosition = null;
+                }
+                try
+                {
+                    if (next.HasValue) WriteProgress(path, next.Value);
+                    if (move.HasValue) WritePosition(path, move.Value.Left, move.Value.Top);
+                }
+                catch (IOException) { /* keep the last good file */ }
+                catch (UnauthorizedAccessException) { /* keep in-memory settings */ }
+            }
+        });
     }
 
     public static void WriteProgress(string path, ProgressStyle style)
@@ -118,6 +176,8 @@ static class DataFiles
             writer.WriteBoolean("showProgressBars", style.Show);
             writer.WriteNumber("progressOpacity", style.Opacity);
             writer.WriteNumber("progressHeight", style.HeightPx);
+            writer.WriteNumber("backgroundOpacity", style.Background);
+            writer.WriteBoolean("expanded", style.Expanded);
             writer.WriteEndObject();
         }
         WriteAtomic(path, Encoding.UTF8.GetString(stream.ToArray()) + "\n");
@@ -126,7 +186,9 @@ static class DataFiles
     static bool IsProgressKey(string name)
         => name.Equals("showProgressBars", StringComparison.OrdinalIgnoreCase)
         || name.Equals("progressOpacity", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("progressHeight", StringComparison.OrdinalIgnoreCase);
+        || name.Equals("progressHeight", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("backgroundOpacity", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("expanded", StringComparison.OrdinalIgnoreCase);
 
     public static void WritePosition(string path, int left, int top)
     {
@@ -160,10 +222,14 @@ static class DataFiles
         WriteAtomic(path, Encoding.UTF8.GetString(stream.ToArray()) + "\n");
     }
 
+    static bool TryValue(JsonElement root, string name, out JsonElement property)
+        => root.TryGetProperty(name, out property) ||
+           root.TryGetProperty(char.ToUpperInvariant(name[0]) + name[1..], out property);
+
     static bool TryNumber(JsonElement root, string name, out double value)
     {
         value = 0;
-        if (!root.TryGetProperty(name, out var property)) return false;
+        if (!TryValue(root, name, out var property)) return false;
         if (property.ValueKind == JsonValueKind.Number && property.TryGetDouble(out value)) return true;
         return property.ValueKind == JsonValueKind.String && double.TryParse(property.GetString(), out value);
     }

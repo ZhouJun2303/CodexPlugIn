@@ -3,7 +3,7 @@
   'use strict';
   var api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api;
-  if (root) root.__codexHud = api;
+  if (typeof window !== 'undefined' && root) root.__codexHud = api;
 })(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : null), function () {
   'use strict';
 
@@ -14,6 +14,7 @@
     unknown: { symbol: '', label: '' }
   };
   var icons = {
+    settings: 'M10 2h4l.6 2.6 1.8 1L19 5l2 3.5-1.9 1.9v3.2l1.9 1.9-2 3.5-2.6-.6-1.8 1L14 22h-4l-.6-2.6-1.8-1L5 19l-2-3.5 1.9-1.9v-3.2L3 8.5 5 5l2.6.6 1.8-1L10 2ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0Z',
     chevron: 'M6 9l6 6 6-6',
     layers: 'M12 3 2 8l10 5 10-5zM2 12l10 5 10-5M2 16l10 5 10-5',
     arrow: 'M4 12h15m-6-6 6 6-6 6',
@@ -342,7 +343,8 @@
       (active && !pct ? ' class="cp-ring-wait"' : '') + '/>' +
       (known ? circle + 'transform="rotate(-90 16 16)" stroke="' + stroke + '" stroke-dasharray="' + pct + ' 100"' +
         (active && pct ? ' class="cp-ring-fill" style="--cp-used:' + pct + '"' : '') + '/>' : '') +
-      '</svg><span class="cp-context-value" aria-hidden="true">' + shown + '</span></span>';
+      '<text class="cp-context-value" x="16" y="16" text-anchor="middle" dy=".35em" font-size="' +
+      (shown === 100 ? 11 : 12) + '">' + shown + '</text></svg></span>';
   }
 
   function requestProfileHtml(sp, current) {
@@ -496,28 +498,41 @@
     return '<button class="cp-link" data-cp-action="browse">全部对话' + icon('arrow', 14) + '</button>';
   }
 
-  function renderHud(st, options) {
+  function settingsButton() {
+    return '<button class="cp-close" data-cp-action="settings" title="插件设置" aria-label="插件设置">' +
+      icon('settings', 17) + '</button>';
+  }
+
+  function hudParts(st, options) {
     var opts = options || {};
-    if (!st) return '';
+    if (!st) return { live: '', controls: '' };
     var name = providerNameOf(st, effectiveProviderId(st)) || '—';
     if (st.pendingProviderId) name += ' · 待切换 ' + providerNameOf(st, st.pendingProviderId);
     if (st.pending) name = st.selectionError || '正在识别对话…';
-    var html = '<div class="hud-head" title="拖动可移动">' + totalHtml(st, opts) +
+    var controls = '';
+    var html = '<div class="hud-head" title="拖动可移动">' + totalHtml(st, opts) + settingsButton() +
       '<button class="cp-close" data-cp-action="fold" aria-expanded="' + !opts.folded +
       '" aria-label="' + (opts.folded ? '展开对话' : '收起对话') + '">' + icon('chevron', 15) + '</button></div>';
     if (!opts.folded) {
       if (opts.afterHeaderHtml) html += opts.afterHeaderHtml;
       html += liveRows(st, opts);
-      if (opts.deepseekControl) html += deepseekHudControlHtml(st, opts.picker);
-      html += '<div class="hud-foot"><button class="hud-provider" data-cp-action="provider"' +
+      if (opts.deepseekControl) controls += deepseekHudControlHtml(st, opts.picker);
+      controls += '<div class="hud-foot"><button class="hud-provider" data-cp-action="provider"' +
         (opts.providerMenu ? ' aria-haspopup="menu" aria-expanded="' + !!opts.providerExpanded + '"' : '') +
         ' title="' + esc(name) + '">' + icon('layers', 15) +
         '<span>' + esc(name) + '</span>' + icon('chevron', 13) + '</button>' + browseButton() + '</div>';
     }
-    return html;
+    return { live: html, controls: controls };
+  }
+
+  function renderHud(st, options) {
+    if (!st) return '';
+    var parts = hudParts(st, options);
+    return '<div class="cp-hud-live">' + parts.live + '</div>' + parts.controls;
   }
 
   return {
+    settingsButton: settingsButton, hudParts: hudParts,
     esc: esc, fmtRate: fmtRate, fmtInt: fmtInt, fmtDuration: fmtDuration, fmtTokens: fmtTokens,
     shortId: shortId, speedBand: speedBand, contextTone: contextTone, knownContext: knownContext,
     contextPercent: contextPercent, findProvider: findProvider, providerNameOf: providerNameOf,
