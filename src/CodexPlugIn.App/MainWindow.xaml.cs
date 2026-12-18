@@ -199,21 +199,28 @@ public partial class MainWindow : Window
             grid.Children.Add(check);
 
             var panel = new StackPanel();
-            var line1 = new StackPanel { Orientation = Orientation.Horizontal };
-            line1.Children.Add(new TextBlock
+            var line1 = new Grid();
+            line1.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            line1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var stateText = new TextBlock
             {
                 Text = "[" + inst.StateLabel + "]",
                 FontWeight = FontWeights.SemiBold,
                 Foreground = StateBrush(inst.State),
                 Margin = new Thickness(0, 0, 8, 0),
-            });
-            line1.Children.Add(new TextBlock
+            };
+            Grid.SetColumn(stateText, 0);
+            line1.Children.Add(stateText);
+            var nameText = new TextBlock
             {
                 Text = inst.DisplayName,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = (Brush)FindResource("TextPrimary"),
                 TextTrimming = TextTrimming.CharacterEllipsis,
-            });
+                MinWidth = 0,
+            };
+            Grid.SetColumn(nameText, 1);
+            line1.Children.Add(nameText);
             panel.Children.Add(line1);
             panel.Children.Add(new TextBlock
             {
@@ -221,6 +228,7 @@ public partial class MainWindow : Window
                 Foreground = (Brush)FindResource("TextSecondary"),
                 FontSize = 12,
                 Margin = new Thickness(0, 2, 0, 0),
+                TextWrapping = TextWrapping.Wrap,
             });
             panel.Children.Add(new TextBlock
             {

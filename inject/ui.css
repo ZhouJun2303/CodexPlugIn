@@ -77,7 +77,8 @@
 
 /* ---------- Panel ---------- */
 #cp-panel {
-  position: fixed; top: 0; right: 0; height: 100vh; width: 420px; max-width: 94vw;
+  /* Keep Codex's native/web titlebar controls clickable while the panel is open. */
+  position: fixed; top: 42px; right: 0; height: calc(100vh - 42px); width: 420px; max-width: 94vw;
   background: var(--cp-bg); border-left: 1px solid var(--cp-border);
   box-shadow: var(--cp-shadow); display: flex; flex-direction: column;
   pointer-events: auto; z-index: 2; -webkit-app-region: no-drag;
@@ -87,8 +88,7 @@
 @keyframes cp-slide-in { from { transform: translateX(24px); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
 .cp-header {
   display: flex; align-items: flex-end; justify-content: space-between; gap: 12px;
-  /* Leave room for the Codex window titlebar controls (top-right min/max/close). */
-  padding: 42px 18px 14px; border-bottom: 1px solid var(--cp-border); flex: 0 0 auto;
+  padding: 14px 18px; border-bottom: 1px solid var(--cp-border); flex: 0 0 auto;
   background: var(--cp-bg); -webkit-app-region: no-drag;
 }
 .cp-title { font-size: 17px; font-weight: 650; line-height: 28px; }
@@ -478,7 +478,8 @@
 
 /* ---------- Confirm modal ---------- */
 #cp-modal {
-  position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+  /* Match the settings panel inset so a confirmation cannot cover native titlebar controls. */
+  position: fixed; top: 42px; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: center;
   background: rgba(15, 23, 42, 0.42); pointer-events: auto; z-index: 5;
 }
 #cp-modal[hidden] { display: none; }

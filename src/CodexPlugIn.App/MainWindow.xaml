@@ -22,15 +22,17 @@
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <Image Grid.Column="0" Source="/Assets/app.ico" Width="46" Height="46" VerticalAlignment="Top"
                    Margin="0,1,12,0" RenderOptions.BitmapScalingMode="HighQuality" />
-            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,16,0">
                 <TextBlock Text="CodexPlugIn" FontSize="24" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" />
                 <TextBlock Margin="0,3,0,0" Foreground="{StaticResource TextSecondary}"
+                           TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
                            Text="Codex 桌面端源码级插件修改器 · 每对话独立 URL/Key（支持多对话并发）· 速度显示 · CC Switch 导入" />
             </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
+            <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
                 <TextBlock x:Name="HeaderVersionText" VerticalAlignment="Center" Margin="0,0,6,0"
                            Foreground="{StaticResource TextSecondary}" FontSize="12" />
                 <Button x:Name="CheckUpdateButton" Content="检查修改器更新" Click="CheckUpdateButton_Click"
@@ -42,11 +44,16 @@
         <Border Grid.Row="1" x:Name="UpdateBanner" Visibility="Collapsed" Background="#ECFDF5" BorderBrush="#A7F3D0"
                 BorderThickness="1" CornerRadius="10" Padding="14,8" Margin="0,0,0,12">
             <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Ellipse Width="8" Height="8" Fill="{StaticResource OkBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
-                    <TextBlock x:Name="UpdateBannerText" Foreground="#065F46" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    <TextBlock x:Name="UpdateBannerText" Foreground="#065F46" FontWeight="SemiBold"
+                               VerticalAlignment="Center" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="12,0,0,0">
                     <Button Content="查看更新" Click="UpdateBannerButton_Click" Style="{StaticResource LinkButton}" />
                     <Button Content="忽略" Click="UpdateBannerDismiss_Click" Style="{StaticResource LinkButton}" Foreground="{StaticResource TextSecondary}" />
                 </StackPanel>
