@@ -35,7 +35,9 @@ async function readSummary(speed, id, file) {
   if (session.id !== id) return {};
   // A historical record without a closing event isn't evidence of live work.
   const m = session.meter;
-  return { ownerId: session.owner, avg: m.average(m.lastEvent), trend: m.trend(m.lastEvent), output: m.output, ...m.usage };
+  const counters = m.counters(m.lastEvent);
+  return { ownerId: session.owner, avg: m.average(m.lastEvent), trend: m.trend(m.lastEvent), output: m.output,
+    totalMs: counters.totalMs, totalTokens: counters.totalTokens, ...m.usage };
 }
 
 class ThreadHistory {

@@ -48,7 +48,6 @@ public static class Injector
                 ModifierLog.Warn(msg);
                 return OperationResult.Failure(msg, lines);
             }
-
             var targets = installs.Where(i => i.SelectableForInject &&
                 (options.TargetIds == null || options.TargetIds.Contains(i.Id))).ToList();
             var already = installs.Where(i => i.State == InstallState.Injected).ToList();
@@ -65,6 +64,18 @@ public static class Injector
                     : "没有可注入的受支持安装：" + string.Join("；", installs.Select(i => $"{i.DisplayName}: {i.Reason}"));
                 ModifierLog.Warn(msg);
                 return OperationResult.Failure(msg, lines);
+            }
+
+            try
+            {
+                if (ConfigRecovery.RecoverIfNeeded(L)) L("已清理上次运行残留的 config.toml 接管内容");
+            }
+            catch (Exception ex)
+            {
+                string msg = "检测到残留配置接管但无法安全清理：" + ex.Message;
+                ModifierLog.Warn(msg);
+                L(msg);
+                return OperationResult.Failure(msg + "。请先检查 config.toml 与 CodexPlugIn 恢复记录。", lines);
             }
 
             ModifierLog.Info($"开始注入，目标 {targets.Count} 个安装");
@@ -426,33 +437,39 @@ public static class Injector
 
             // Complete both backup checks before touching any installation, policy or profile.
             foreach (var r in state.Installs.Where(r => r.Mode == "inplace")) ValidateRestore(r);
-            var remaining = new List<InstalledPatchRecord>();
             int restoredCount = 0;
+            bool installsChanged = false;
+            var restoredRecords = new List<InstalledPatchRecord>();
             foreach (var rec in state.Installs.ToList())
             {
                 try
                 {
                     RestoreOne(rec, L);
+                    state.Installs.Remove(rec);
+                    restoredRecords.Add(rec);
+                    installsChanged = true;
                     restoredCount++;
                 }
                 catch (Exception ex)
                 {
                     ModifierLog.Error($"恢复失败 {rec.InstallLocation}：{ex}");
                     L($"恢复失败 {rec.InstallLocation}：{ex.Message}");
-                    remaining.Add(rec);
                 }
             }
 
-            bool policyOk = true;
-            if (remaining.Count != 0)
-                return OperationResult.Failure("有安装恢复失败，保留恢复记录、策略和备份以便重试", lines);
+            if (installsChanged) PatchStateStore.Save(state);
+            if (state.Installs.Count != 0)
+                return OperationResult.Failure($"有 {state.Installs.Count} 个安装恢复失败，保留其恢复记录、策略和备份以便重试", lines);
             DesktopLaunch.Restore(state, L);
+            bool policyOk = true;
             if (state.Policy != null)
             {
                 try
                 {
                     PolicyHelper.Restore(state.Policy);
                     L("已还原更新屏蔽策略（AutoDownload：" + PolicyHelper.Describe(state.Policy) + "）");
+                    state.Policy = null;
+                    PatchStateStore.Save(state);
                 }
                 catch (Exception ex)
                 {
@@ -473,11 +490,11 @@ public static class Injector
                 L("清理配置叠加失败：" + ex.Message);
             }
 
-            bool allOk = policyOk && configError.Length == 0;
+            bool allOk = policyOk && configError.Length == 0 && state.Installs.Count == 0 && state.Launch == null;
             if (allOk)
             {
                 PatchStateStore.Delete();
-                foreach (var record in state.Installs.Where(r => r.Mode == "inplace"))
+                foreach (var record in restoredRecords.Where(r => r.Mode == "inplace"))
                 {
                     try
                     {
@@ -490,14 +507,18 @@ public static class Injector
                 return OperationResult.Success($"恢复完成，已处理 {restoredCount} 条安装记录。原始文件已校验，工具设置的启动入口已还原。", lines);
             }
 
-            // Keep successful records until configuration and policy have also been recovered.
-            if (policyOk) state.Policy = null;
-            PatchStateStore.Save(state);
+            // Successfully restored installs have already been removed. Keep only
+            // unresolved launch/policy/install records so a later inject is not
+            // blocked by a configuration cleanup conflict.
+            if (state.Installs.Count == 0 && state.Policy == null && state.Launch == null)
+                PatchStateStore.Delete();
+            else
+                PatchStateStore.Save(state);
 
             var reasons = new List<string>();
             if (!policyOk) reasons.Add("更新屏蔽策略还原失败");
             if (configError.Length > 0) reasons.Add("config.toml 清理失败：" + configError);
-            return OperationResult.Failure($"恢复未完全成功（已还原 {restoredCount} 个安装）：{string.Join("；", reasons)}。失败项已保留，可重试一键恢复。", lines);
+            return OperationResult.Failure($"恢复未完全成功（已还原 {restoredCount} 个安装）：{string.Join("；", reasons)}。安装文件已还原，可重新注入；残留项可重试一键恢复。", lines);
         }
         catch (Exception ex)
         {

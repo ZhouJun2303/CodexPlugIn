@@ -382,6 +382,9 @@ if ($items.Count -eq 0) {
     // ---------- State evaluation ----------
 
     internal static void Evaluate(CodexInstallation inst, PatchState? state, bool forceCompat)
+        => Evaluate(inst, state, forceCompat, WritablePackage.VerifyPublisher);
+
+    internal static void Evaluate(CodexInstallation inst, PatchState? state, bool forceCompat, Action<string> verifyPublisher)
     {
         inst.Compatibility = "未评估";
         inst.AboutVersion = inst.HeaderSha256 = inst.ExeSha256 = inst.AsarSha256 = "";
@@ -419,14 +422,31 @@ if ($items.Count -eq 0) {
             if (rec != null)
             {
                 bool ours = rec.PatchedAsarSha256 == inst.AsarSha256 && rec.PatchedExeSha256 == inst.ExeSha256;
-                Reject(ours ? InstallState.Injected : InstallState.Modified,
-                    ours ? "已注入，可取消注入并恢复原始文件" : "安装状态已变化，请检查恢复记录");
-                if (ours && inst.IsUnregisteredLayout)
-                    inst.Reason += state?.Launch != null ? "。可从桌面或 Windows 搜索「Codex」启动。" : "。可点击「修复启动入口」创建快捷方式。";
+                if (ours)
+                {
+                    Reject(InstallState.Injected, "已注入，可取消注入并恢复原始文件");
+                    if (inst.IsUnregisteredLayout)
+                        inst.Reason += state?.Launch != null ? "。可从桌面或 Windows 搜索「Codex」启动。" : "。可点击「修复启动入口」创建快捷方式。";
+                    return;
+                }
+                if (rec.Status != "pending")
+                {
+                    // A previous restore may have put the official files back but
+                    // failed to remove patch-state.json (for example when CC Switch
+                    // edited config.toml). Do not let that stale record block a
+                    // reinstall or re-injection forever.
+                    EvaluateOriginal(inst, forceCompat, verifyPublisher);
+                    if (inst.State == InstallState.Ready)
+                    {
+                        inst.Reason = "检测到旧恢复记录，但当前文件已是可校验的官方版本；重新注入会更新恢复记录。";
+                        return;
+                    }
+                }
+                Reject(InstallState.Modified, "安装状态已变化，请检查恢复记录");
                 return;
             }
 
-            EvaluateOriginal(inst, forceCompat, WritablePackage.VerifyPublisher);
+            EvaluateOriginal(inst, forceCompat, verifyPublisher);
         }
         catch (Exception ex)
         {

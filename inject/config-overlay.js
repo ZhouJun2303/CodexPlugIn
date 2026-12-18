@@ -120,8 +120,7 @@ function recoverOverlay(text, original, appliedHash) {
   const first = tail.find(line => line.trim() && !line.trimStart().startsWith('#'));
   if (first && !first.trimStart().startsWith('[')) conflict();
   const parsed = parseTomlSafe(text);
-  if (!parsed.ok || parsed.value.model_provider !== PROVIDER_ID ||
-      !parsed.value.model_providers?.[PROVIDER_ID]) conflict();
+  if (!parsed.ok || !parsed.value.model_providers?.[PROVIDER_ID]) conflict();
   const providerLine = source => {
     const matches = [];
     for (let i = 0; i < source.length && !/^\s*\[/.test(source[i]); i++) {
@@ -131,12 +130,17 @@ function recoverOverlay(text, original, appliedHash) {
     return matches[0];
   };
   const before = splitLines(original);
-  const oldKey = providerLine(before), key = providerLine(lines);
-  if (lines[key] !== 'model_provider = "codex_plugin"') conflict();
+  const oldKey = providerLine(before);
   const prefix = lines.slice(0, start);
   if (prefix.at(-1) === '') prefix.pop(); // separator added by composeOverlay
-  if (oldKey === undefined) prefix.splice(key, 1);
-  else prefix[key] = before[oldKey];
+  const key = providerLine(prefix);
+  // CC Switch can change the active provider while our managed block is still
+  // present. Keep that external choice; only undo the selector we inserted.
+  if (parsed.value.model_provider === PROVIDER_ID) {
+    if (key === undefined || prefix[key] !== 'model_provider = "codex_plugin"') conflict();
+    if (oldKey === undefined) prefix.splice(key, 1);
+    else prefix[key] = before[oldKey];
+  }
   if (!original && prefix[0] === '') prefix.shift(); // empty preamble before the inserted key
   const eol = text.includes('\r\n') || original.includes('\r\n') ? '\r\n' : '\n';
   let base = prefix.concat(tail).join(eol);
@@ -144,8 +148,10 @@ function recoverOverlay(text, original, appliedHash) {
     base = prefix.join(eol) + (original.match(/(?:\r?\n)+$/)?.[0] || (original ? '' : eol));
   }
   const clean = parseTomlSafe(base), saved = parseTomlSafe(original);
+  const expectedProvider = parsed.value.model_provider === PROVIDER_ID
+    ? saved.value.model_provider : parsed.value.model_provider;
   if (!clean.ok || !saved.ok || hasManagedSection(base) || clean.value.model_providers?.[PROVIDER_ID] ||
-      clean.value.model_provider !== saved.value.model_provider) conflict();
+      clean.value.model_provider !== expectedProvider) conflict();
   return base;
 }
 

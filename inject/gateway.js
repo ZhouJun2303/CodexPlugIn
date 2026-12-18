@@ -662,6 +662,40 @@ function outputTokensFrom(value) {
   return Number.isFinite(tokens) && tokens >= 0 ? tokens : null;
 }
 
+// Streaming responses normally report usage only in response.completed. Count
+// streamed text with a small, dependency-free estimate so the HUD can sample
+// immediately; the authoritative usage replaces it when the request ends.
+function estimatedOutputTokens(text) {
+  if (typeof text !== 'string' || !text) return 0;
+  let tokens = 0, ascii = 0;
+  const flush = () => {
+    if (ascii > 0) { tokens += Math.ceil(ascii / 4); ascii = 0; }
+  };
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDBFF) {
+      if (++i < text.length) {
+        const low = text.charCodeAt(i);
+        if (low < 0xDC00 || low > 0xDFFF) i--;
+      }
+      flush();
+      tokens += 1;
+    } else if (c >= 0x2E80) {
+      flush();
+      tokens += 1;
+    } else if (c === 32 || c === 9 || c === 10 || c === 13) {
+      flush();
+    } else if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95) {
+      ascii++;
+    } else {
+      flush();
+      tokens += 1;
+    }
+  }
+  flush();
+  return tokens;
+}
+
 const CONTENT_DELTAS = new Set([
   'response.output_text.delta', 'response.refusal.delta',
   'response.reasoning_text.delta', 'response.reasoning_summary_text.delta',
@@ -669,9 +703,11 @@ const CONTENT_DELTAS = new Set([
 ]);
 
 class ResponseUsageObserver {
-  constructor(isSse, onFirstToken) {
+  constructor(isSse, onFirstToken, onProgress) {
     this.isSse = isSse;
     this.onFirstToken = onFirstToken;
+    this.onProgress = onProgress;
+    this.estimated = 0;
     this.tokens = null;
     this.size = 0;
     this.chunks = [];
@@ -689,15 +725,21 @@ class ResponseUsageObserver {
     const text = this.data.join('\n');
     this.data = [];
     if (!text || text === '[DONE]') return;
-    // After the first token, ordinary deltas cannot change the usage sample.
-    if (!this.onFirstToken && !text.includes('"usage"') &&
-        (eventName.endsWith('.delta') || text.includes('.delta"'))) return;
+    // Usage normally arrives only at completion. Parse content deltas for
+    // first-token timing and provisional samples; keep the fast path for other
+    // events so metadata/progress events are not JSON-parsed needlessly.
+    const isDelta = eventName.endsWith('.delta') || text.includes('.delta"');
+    if (!text.includes('"usage"') && !(isDelta && (this.onFirstToken || this.onProgress))) return;
     let data;
     try { data = JSON.parse(text); } catch (_) { return; }
     const type = data?.type || eventName;
-    if (this.onFirstToken && CONTENT_DELTAS.has(type) && typeof data?.delta === 'string' && data.delta.length) {
-      this.onFirstToken();
-      this.onFirstToken = null;
+    if (CONTENT_DELTAS.has(type) && typeof data?.delta === 'string' && data.delta.length) {
+      if (this.onFirstToken) {
+        this.onFirstToken();
+        this.onFirstToken = null;
+      }
+      this.estimated += estimatedOutputTokens(data.delta);
+      if (this.onProgress && this.estimated > 0) this.onProgress(this.estimated);
     }
     // Some relays send placeholder usage in response.created.
     this.tokens = outputTokensFrom(data) ?? this.tokens;
@@ -759,6 +801,7 @@ function createGateway(options) {
   const onRequestStart = typeof options.onRequestStart === 'function' ? options.onRequestStart : null;
   const onFirstToken = typeof options.onFirstToken === 'function' ? options.onFirstToken : null;
   const onRequestMetric = typeof options.onRequestMetric === 'function' ? options.onRequestMetric : null;
+  const onRequestProgress = typeof options.onRequestProgress === 'function' ? options.onRequestProgress : null;
   let requestSequence = 0;
   const prefix = '/' + token;
   let server = null;
@@ -908,16 +951,38 @@ function createGateway(options) {
         const firstToken = isSse && onFirstToken ? () => notify(onFirstToken, {
           threadId, requestId, firstTokenMs: Math.round(performance.now() - startClock),
         }) : null;
-        let usage = measure && statusCode === 200 && (isSse || isJson) && (onRequestMetric || firstToken)
-          ? new ResponseUsageObserver(isSse, firstToken) : null;
+        const trackProgress = !!(isSse && measure && statusCode === 200 && onRequestProgress && onRequestMetric);
+        let lastProgressAt = 0;
+        let reportedProgress = false;
+        const progress = trackProgress ? (tokens) => {
+          const now = Date.now();
+          if (reportedProgress && now - lastProgressAt < 250) return;
+          lastProgressAt = now;
+          reportedProgress = true;
+          notify(onRequestProgress, { threadId, turnId, providerId, requestId, started: upstreamStarted,
+            ended: Math.max(now, upstreamStarted + 1), tokens, provisional: true });
+        } : null;
+        const clearProgress = () => {
+          if (!reportedProgress) return;
+          reportedProgress = false;
+          notify(onRequestProgress, { threadId, requestId, cancelled: true });
+        };
+        let usage = measure && statusCode === 200 && (isSse || isJson) && (onRequestMetric || firstToken || progress)
+          ? new ResponseUsageObserver(isSse, firstToken, progress) : null;
         const reportMetric = () => {
           if (!usage) return;
           const outputTokens = usage.finish();
           usage = null;
-          if (outputTokens === null) return;
+          if (outputTokens === null) { clearProgress(); return; }
+          reportedProgress = false;
           notify(onRequestMetric, { threadId, turnId, providerId, requestId, started: upstreamStarted,
             ended: Math.max(Date.now(), upstreamStarted + 1), outputTokens });
         };
+        const dropMetric = () => {
+          usage = null;
+          clearProgress();
+        };
+        res.once('close', () => { if (!res.writableEnded) dropMetric(); });
         const observe = (chunk) => {
           if (!usage) return;
           usage.feed(chunk);
@@ -966,6 +1031,7 @@ function createGateway(options) {
             log(`gateway ${req.method} ${suffix} thread=${threadId || '-'} provider=${providerId} status=${statusCode} ${Date.now() - started}ms`);
           });
           upstreamRes.on('error', (err) => {
+            dropMetric();
             log(`gateway response error thread=${threadId || '-'} provider=${providerId}: ${err.message}`);
             try { res.destroy(err); } catch (_) { /* ignore */ }
           });
@@ -992,6 +1058,7 @@ function createGateway(options) {
             log(`gateway ${req.method} ${suffix} thread=${threadId || '-'} provider=${providerId} status=${statusCode} ${Date.now() - started}ms`);
           });
           upstreamRes.on('error', (err) => {
+            dropMetric();
             log(`gateway response error thread=${threadId || '-'} provider=${providerId}: ${err.message}`);
             try { res.destroy(err); } catch (_) { /* ignore */ }
           });
@@ -1010,6 +1077,7 @@ function createGateway(options) {
           log(`gateway ${req.method} ${suffix} thread=${threadId || '-'} provider=${providerId} status=${statusCode} ${Date.now() - started}ms`);
         });
         upstreamRes.on('error', (err) => {
+          dropMetric();
           log(`gateway response error thread=${threadId || '-'} provider=${providerId}: ${err.message}`);
           try { res.destroy(err); } catch (_) { /* ignore */ }
         });
@@ -1093,4 +1161,4 @@ function createGateway(options) {
   return { start, stop, activeThreads, get listening() { return listening; } };
 }
 
-module.exports = { createGateway };
+module.exports = { createGateway, estimatedOutputTokens };

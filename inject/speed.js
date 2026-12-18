@@ -17,6 +17,17 @@ function readTokens(usage) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
 }
 
+function readTotalTokens(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  if (typeof usage.total_tokens === 'number' && Number.isFinite(usage.total_tokens) && usage.total_tokens >= 0)
+    return usage.total_tokens;
+  const input = usage.input_tokens;
+  const output = usage.output_tokens;
+  if (typeof input === 'number' && Number.isFinite(input) && input >= 0 &&
+      typeof output === 'number' && Number.isFinite(output) && output >= 0) return input + output;
+  return typeof output === 'number' && Number.isFinite(output) && output >= 0 ? output : null;
+}
+
 function usageStats(info) {
   // Context is the last request's footprint. Summing requests counts shared
   // prompts repeatedly, which is useful only for the cache hit ratio.
@@ -55,6 +66,9 @@ class TurnMeter {
     this.completedMs = 0;
     this.completedAt = 0;
     this.finalized = true;
+    this.totalTokens = 0;
+    this._usageTotal = null;
+    this._fallbackUsageTotal = 0;
   }
 
   _finalize(at) {
@@ -109,6 +123,24 @@ class TurnMeter {
         const info = p.info;
         if (!info || typeof info !== 'object') break;
         this.usage = usageStats(info);
+        // total_token_usage is cumulative for the thread in Codex rollouts.
+        // Older/test records may reset it each turn, so a smaller value starts
+        // a new segment instead of subtracting from the previous turn.
+        const usageTotal = readTotalTokens(info.total_token_usage);
+        const usageLast = readTotalTokens(info.last_token_usage);
+        let totalDelta = null;
+        if (usageTotal != null) {
+          // Reconcile fallback samples already counted with the authoritative
+          // cumulative value. A smaller value means a new cumulative segment.
+          const base = this._usageTotal != null && usageTotal >= this._usageTotal ? this._usageTotal : 0;
+          totalDelta = usageTotal - base - this._fallbackUsageTotal;
+          this._usageTotal = usageTotal;
+          this._fallbackUsageTotal = 0;
+        } else if (usageLast != null) {
+          totalDelta = usageLast;
+          this._fallbackUsageTotal += usageLast;
+        }
+        if (totalDelta != null) this.totalTokens = Math.max(0, this.totalTokens + totalDelta);
         const total = readTokens(info.total_token_usage);
         const last = readTokens(info.last_token_usage);
         let delta;
@@ -167,6 +199,11 @@ class TurnMeter {
       +this._rateAt(count ? start + (end - start) * i / count : end).toFixed(3));
   }
 
+  counters(now) {
+    const liveMs = this.finalized ? 0 : Math.max(0, now - this.started);
+    return { totalMs: this.completedMs + liveMs, totalTokens: this.totalTokens };
+  }
+
   snapshot(now, request) {
     const running = this.running && now - this.lastEvent <= ACTIVE_MS;
     const at = running ? now : this.lastEvent;
@@ -180,6 +217,7 @@ class TurnMeter {
       ...speed,
       running,
       output: this.output,
+      ...this.counters(at),
       lastEvent: Math.max(this.lastEvent, request?.lastEvent || 0),
       ...this.usage,
     };
@@ -211,9 +249,12 @@ class RequestMeter {
     this.totalMs = 0;
     this.lastEvent = 0;
     this.firstTokenMs = null;
+    this.firstTokenTrend = [];
+    this.live = new Map();
   }
 
   note(turnId, at, requestId) {
+    if (this.requestId != null && this.requestId !== requestId) this.live.clear();
     this.requestId = requestId;
     // Keep the last measurement visible until this request produces content.
     this.awaitingFirstToken = true;
@@ -221,8 +262,38 @@ class RequestMeter {
     if (nextTurn && nextTurn !== this.turnId) {
       this.turnId = nextTurn;
       this.points = [];
+      this.live.clear();
     }
     if (Number.isFinite(at)) this.lastEvent = Math.max(this.lastEvent, at);
+  }
+
+  // Provisional samples arrive while an SSE response is still streaming. They
+  // are shown immediately with a tilde and replaced by exact usage when done.
+  progress(sample) {
+    const started = Number(sample && sample.started);
+    const ended = Number(sample && sample.ended);
+    const tokens = Number(sample && sample.tokens);
+    if (sample?.requestId == null || !Number.isFinite(started) || !Number.isFinite(ended) ||
+        ended <= started || !Number.isFinite(tokens) || tokens <= 0) return false;
+    if (sample.turnId && this.turnId && sample.turnId !== this.turnId) return true;
+    if (this.requestId != null && sample.requestId !== this.requestId) return true;
+    this.live.set(String(sample.requestId), { turnId: sample.turnId || '', started, ended, tokens });
+    this.lastEvent = Math.max(this.lastEvent, ended);
+    return true;
+  }
+
+  cancel(requestId) {
+    if (requestId == null) return false;
+    return this.live.delete(String(requestId));
+  }
+
+  _liveRate() {
+    let best = null;
+    for (const item of this.live.values()) {
+      if (this.turnId && item.turnId && item.turnId !== this.turnId) continue;
+      if (!best || item.started >= best.started) best = item;
+    }
+    return best ? +(best.tokens / (Math.max(1, best.ended - best.started) / 1000)).toFixed(3) : null;
   }
 
   accept(sample) {
@@ -232,6 +303,8 @@ class RequestMeter {
     if (!Number.isFinite(started) || !Number.isFinite(ended) || ended <= started ||
         !Number.isFinite(tokens) || tokens < 0) return false;
     // A retry or another turn can start before this response finishes.
+    // Only the active request may clear a newer request's live sample.
+    if (sample.requestId == null || this.requestId == null || sample.requestId === this.requestId) this.live.clear();
     if (sample.requestId == null || this.requestId == null) this.note(sample.turnId, started, sample.requestId);
     this.lastEvent = Math.max(this.lastEvent, ended);
     const elapsed = ended - started;
@@ -246,13 +319,17 @@ class RequestMeter {
 
   snapshot() {
     const rates = this.points.slice();
+    const liveRate = this._liveRate();
+    if (liveRate != null) rates.push(liveRate);
     return {
       rate: rates.length ? rates[rates.length - 1] : 0,
       avg: this.totalMs > 0 ? this.totalTokens / (this.totalMs / 1000) : 0,
       sampled: rates.length > 0,
+      provisional: liveRate != null,
       trend: rates,
       lastEvent: this.lastEvent,
       firstTokenMs: this.firstTokenMs,
+      firstTokenTrend: this.firstTokenTrend.slice(),
       speedSource: 'requests',
     };
   }
@@ -300,7 +377,16 @@ class SpeedMeter {
     if (!meter?.awaitingFirstToken || requestId !== meter.requestId ||
         !Number.isFinite(firstTokenMs) || firstTokenMs < 0) return;
     meter.firstTokenMs = firstTokenMs;
+    meter.firstTokenTrend.push(firstTokenMs);
+    if (meter.firstTokenTrend.length > MAX_REQUEST_POINTS) meter.firstTokenTrend.shift();
     meter.awaitingFirstToken = false;
+  }
+
+  noteRequestProgress(sample) {
+    const meter = sample?.cancelled ? this.requestMeters.get(sample.threadId) : this._requestMeter(sample && sample.threadId);
+    if (!meter) return false;
+    if (sample.cancelled) return meter.cancel(sample.requestId);
+    return meter.progress(sample);
   }
 
   acceptRequest(sample) {

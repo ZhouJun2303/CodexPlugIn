@@ -274,6 +274,9 @@ function start() {
     onRequestMetric(info) {
       if (speed) speed.acceptRequest(info);
     },
+    onRequestProgress(info) {
+      if (speed) speed.noteRequestProgress(info);
+    },
   });
   const listening = gateway.start();
 

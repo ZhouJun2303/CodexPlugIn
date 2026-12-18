@@ -144,21 +144,19 @@ public static class ConfigRecovery
 
         var before = SplitLines(original);
         int oldKey = FindProviderLine(before, Conflict);
-        int key = FindProviderLine(lines, Conflict);
-        if (key < 0 || lines[key] != "model_provider = \"" + ProviderId + "\"") throw Conflict();
-
         var prefix = lines.GetRange(0, start);
         if (prefix.Count > 0 && prefix[^1] == "") prefix.RemoveAt(prefix.Count - 1); // separator added by composeOverlay
-        if (oldKey < 0)
+        string currentProvider = TopLevelProviderToken(lines);
+        bool ours = currentProvider.Trim('"', '\'').Equals(ProviderId, StringComparison.Ordinal);
+        if (ours)
         {
-            if (key >= prefix.Count) throw Conflict();
-            prefix.RemoveAt(key);
+            int key = FindProviderLine(prefix, Conflict);
+            if (key < 0 || prefix[key] != "model_provider = \"" + ProviderId + "\"") throw Conflict();
+            if (oldKey < 0) prefix.RemoveAt(key);
+            else prefix[key] = before[oldKey];
         }
-        else
-        {
-            if (key >= prefix.Count) throw Conflict();
-            prefix[key] = before[oldKey];
-        }
+        // CC Switch can change the active provider while our managed block is
+        // still present. Keep that external choice; only undo our own selector.
         if (original.Length == 0 && prefix.Count > 0 && prefix[0] == "") prefix.RemoveAt(0); // empty preamble before the inserted key
         string eol = text.Contains("\r\n", StringComparison.Ordinal) || original.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
         var combined = new List<string>(prefix.Count + tail.Count);
@@ -176,7 +174,8 @@ public static class ConfigRecovery
         if (clean.Any(line => TrimStartJs(line).StartsWith("[", StringComparison.Ordinal) && !AnyTableHeaderRe.IsMatch(line)))
             throw Conflict();
         if (HasManagedSection(baseText) || ContainsManagedTable(baseText)) throw Conflict();
-        if (TopLevelProviderToken(clean) != TopLevelProviderToken(before)) throw Conflict();
+        string expectedProvider = ours ? TopLevelProviderToken(before) : currentProvider;
+        if (TopLevelProviderToken(clean) != expectedProvider) throw Conflict();
         return baseText;
     }
 

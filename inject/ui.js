@@ -52,6 +52,22 @@
     var n = Number(v) || 0;
     try { return n.toLocaleString('en-US'); } catch (_) { return String(n); }
   }
+  function fmtDuration(ms) {
+    var n = Number(ms);
+    if (!isFinite(n) || n < 0) return '—';
+    var seconds = Math.floor(n / 1000);
+    if (seconds < 60) return (n > 0 && seconds === 0 ? '1' : String(seconds)) + '秒';
+    var hours = Math.floor(seconds / 3600);
+    seconds -= hours * 3600;
+    var minutes = Math.floor(seconds / 60);
+    seconds -= minutes * 60;
+    if (hours > 0) return hours + '小时' + (minutes ? minutes + '分' : '');
+    return minutes + '分' + (seconds ? seconds + '秒' : '');
+  }
+  function fmtTokens(v) {
+    var n = Number(v);
+    return isFinite(n) && n >= 0 ? fmtInt(Math.round(n)) + ' tokens' : '—';
+  }
   function shortId(id) {
     var s = String(id || '');
     return s.length > 8 ? s.slice(0, 8) : s;
@@ -216,9 +232,14 @@
       total += task.rate;
       sampled++;
     }
+    var provisional = tasks.filter(function (task) {
+      return task.sampled !== false && Number.isFinite(task.rate) && task.rate >= 0 && task.provisional;
+    }).length;
     var title = tasks.length ? tasks.length + ' 个任务的合计输出速度' : '当前没有运行中的任务';
     if (sampled < tasks.length) title += '，其中 ' + (tasks.length - sampled) + ' 个等待首批数据';
-    return { value: sampled ? fmtRate(total) : tasks.length ? '…' : '—', count: tasks.length, title: title };
+    if (provisional) title += '，其中 ' + provisional + ' 个为流式估算，完成后校准';
+    return { value: sampled ? (provisional ? '~' : '') + fmtRate(total) : tasks.length ? '…' : '—',
+      count: tasks.length, title: title };
   }
 
   function updateEntryBadge() {
@@ -615,24 +636,73 @@
     return '<svg class="cp-trend" aria-hidden="true" viewBox="0 0 100 32" preserveAspectRatio="none">' + chart + '</svg>';
   }
 
+  function latencySparkline(sp, key) {
+    var raw = Array.isArray(sp.firstTokenTrend) ? sp.firstTokenTrend : [];
+    var values = raw.filter(function (v) { return Number.isFinite(v) && v >= 0; });
+    if (!values.length && Number.isFinite(sp.firstTokenMs) && sp.firstTokenMs >= 0) values = [sp.firstTokenMs];
+    if (!values.length) return '';
+    var sum = 0;
+    for (var i = 0; i < values.length; i++) sum += values[i];
+    var mean = sum / values.length;
+    var peak = Math.max(mean * 1.25, Math.max.apply(null, values), 1);
+    function y(ms) { return +(29 - 26 * ms / peak).toFixed(2); }
+    var chart = '';
+    var stroke = 'var(--cp-text-3)';
+    if (mean > 0) {
+      // Lower latency is faster: the top half is red and the bottom half green.
+      var slow = y(1.1 * mean), fast = y(0.9 * mean);
+      chart = '<defs><linearGradient id="' + key + '" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="32">' +
+        '<stop offset="' + slow / 32 + '" stop-color="var(--cp-danger)"/><stop offset="' + slow / 32 + '" stop-color="var(--cp-accent)"/>' +
+        '<stop offset="' + fast / 32 + '" stop-color="var(--cp-accent)"/><stop offset="' + fast / 32 + '" stop-color="var(--cp-ok)"/>' +
+        '</linearGradient></defs><path class="cp-mean" d="M0 ' + y(mean) + 'H100"/>';
+      stroke = 'url(#' + key + ')';
+    }
+    if (values.length > 1) {
+      var points = values.map(function (v, index) {
+        return +(3 + 93 * index / (values.length - 1)).toFixed(1) + ',' + y(v);
+      });
+      chart += '<polyline stroke="' + stroke + '" points="' + points.join(' ') + '"/>';
+    }
+    var last = values[values.length - 1];
+    var ratio = mean > 0 ? last / mean : 1;
+    var band = ratio < 0.9 ? 'cp-high' : ratio > 1.1 ? 'cp-low' : 'cp-near';
+    chart += '<circle class="' + band + '" cx="96" cy="' + y(last) + '" r="2.7" fill="currentColor"/>';
+    return '<svg class="cp-trend cp-latency-trend" aria-hidden="true" viewBox="0 0 100 32" preserveAspectRatio="none" title="首字耗时走势，越低越快">' +
+      chart + '</svg>';
+  }
+
+  function totalsHtml(sp) {
+    var hasTokens = Number.isFinite(sp.totalTokens) && sp.totalTokens >= 0;
+    var hasMs = Number.isFinite(sp.totalMs) && sp.totalMs >= 0;
+    if (!hasTokens && !hasMs) return '';
+    var parts = [];
+    if (hasTokens) parts.push('<span>累计 ' + fmtInt(Math.round(sp.totalTokens)) + ' tokens</span>');
+    if (hasMs) parts.push('<span>总耗时 ' + fmtDuration(sp.totalMs) + '</span>');
+    var tip = '本对话累计使用 ' + (hasTokens ? fmtInt(Math.round(sp.totalTokens)) + ' tokens' : '未知') +
+      '，总耗时 ' + (hasMs ? fmtDuration(sp.totalMs) : '未知');
+    return '<span class="cp-conversation-totals" title="' + esc(tip) + '">' + parts.join('') + '</span>';
+  }
+
   function contextRing(sp) {
     var known = Number.isFinite(sp.contextWindow) && sp.contextWindow > 0 && Number.isFinite(sp.contextLeft);
     var used = known ? Math.min(sp.contextWindow, Math.max(0, sp.contextWindow - sp.contextLeft)) : 0;
-    var pct = known ? +(100 * used / sp.contextWindow).toFixed(1) : 0;
-    var stroke = pct >= 90 ? 'var(--cp-danger)' : pct >= 80 ? 'var(--cp-context-warn)' :
-      pct >= 50 ? 'var(--cp-ok)' : 'var(--cp-accent)';
+    var pct = known ? Math.min(100, Math.max(0, +(100 * used / sp.contextWindow).toFixed(1))) : 0;
+    var tone = pct >= 90 ? 'danger' : pct >= 80 ? 'warn' : pct >= 50 ? 'ok' : 'accent';
+    var stroke = tone === 'warn' ? 'var(--cp-context-warn)' : 'var(--cp-' + tone + ')';
+    var shown = known ? Math.max(0, Math.min(100, Math.floor(pct))) : '—';
     var label = known ? '已用上下文 ' + pct + '%（' + fmtInt(used) + ' / ' +
       fmtInt(sp.contextWindow) + ' tokens）' : '暂无上下文用量';
-    var circle = '<circle cx="9" cy="9" r="7" pathLength="100" ';
+    var circle = '<circle cx="16" cy="16" r="13" pathLength="100" ';
     var active = sp.running && !sp.completedAt && !sp.loading;
     var motion = active ? ' data-cp-ring="' + esc(sp.id) + '"' : '';
-    return '<span class="cp-context"' + motion + ' title="' + label + '" aria-label="' + label + '" role="img">' +
-      '<svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke-width="2.6" aria-hidden="true">' +
+    var className = known ? 'cp-context cp-context-' + tone : 'cp-context cp-context-unknown';
+    return '<span class="' + className + '"' + motion + ' title="' + label + '" aria-label="' + label + '" role="img">' +
+      '<svg width="28" height="28" viewBox="0 0 32 32" fill="none" stroke-width="3" aria-hidden="true">' +
       circle + 'stroke="var(--cp-border-strong)"' + (known ? '' : ' stroke-dasharray="10 10"') +
       (active && !pct ? ' class="cp-ring-wait"' : '') + '/>' +
-      (known ? circle + 'transform="rotate(-90 9 9)" stroke="' + stroke + '" stroke-dasharray="' + pct + ' 100"' +
+      (known ? circle + 'transform="rotate(-90 16 16)" stroke="' + stroke + '" stroke-dasharray="' + pct + ' 100"' +
         (active && pct ? ' class="cp-ring-fill" style="--cp-used:' + pct + '"' : '') + '/>' : '') +
-      '</svg></span>';
+      '</svg><span class="cp-context-value" aria-hidden="true">' + shown + '</span></span>';
   }
 
   function requestProfileHtml(sp, current) {
@@ -658,10 +728,11 @@
     var current = sp.id === st.threadId;
     var title = (current && (ui.threadTitle || st.threadTitle)) || sp.title || '对话 ' + shortId(sp.id) + '…' + sp.id.slice(-4);
     var live = sp.running && sp.sampled !== false && Number.isFinite(sp.rate);
-    var rate = live ? fmtRate(sp.rate) : sp.running || sp.loading ? '…' : '—';
+    var provisional = !!(live && sp.provisional);
+    var rate = live ? (provisional ? '~' : '') + fmtRate(sp.rate) : sp.running || sp.loading ? '…' : '—';
     var avg = sp.avg > 0 ? fmtRate(sp.avg) : '—';
-    var band = live ? speedBand(sp.rate, sp.avg) : 'unknown';
-    var status = sp.loading ? '读取中…' : sp.running ? (live ? '生成中' : '等待采样') :
+    var band = live && !provisional ? speedBand(sp.rate, sp.avg) : 'unknown';
+    var status = sp.loading ? '读取中…' : sp.running ? (live ? (provisional ? '生成中 · 估算' : '生成中') : '等待采样') :
       sp.completedAt ? '已完成' : sp.archived ? '已归档' : '空闲';
     var output = sp.output != null ? '输出 ' + fmtInt(sp.output) : '';
     var meta = sp.loading || (sp.running && !live) ? status : output;
@@ -671,9 +742,13 @@
     var measured = Number.isFinite(ms) && ms >= 0;
     var latency = !measured ? '—' : ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(2) + ' s';
     var latencyTip = '最近测得的首字耗时' + (measured ? ' ' + ms + ' ms' : '暂不可用') +
-      '，从网关发出请求到收到首段正文、推理或工具参数';
-    var tip = title + ' · ' + sp.id + '\n' + status + ' · ' + rate + ' tok/s ' + bands[band].label +
-      ' · 请求均速 ' + avg + ' tok/s\n虚线为本对话请求均速，点击定位到对话';
+      '，从网关发出请求到收到首段正文、推理或工具参数；折线为历次请求首字耗时，越低越快（绿快红慢）';
+    var totalsTip = Number.isFinite(sp.totalTokens) || Number.isFinite(sp.totalMs)
+      ? '\n本对话累计 ' + fmtTokens(sp.totalTokens) + ' · 总耗时 ' + fmtDuration(sp.totalMs) : '';
+    var tip = title + ' · ' + sp.id + '\n' + status + ' · ' +
+      (provisional ? '~' + fmtRate(sp.rate) + ' tok/s（流式估算，完成后校准）' :
+        rate + ' tok/s ' + bands[band].label) + ' · 请求均速 ' + avg + ' tok/s' + totalsTip +
+      '\n虚线为请求均速/首字均线，点击定位到对话';
     return '<button class="cp-speed-row" data-cp-action="open-thread" data-id="' + esc(sp.id) +
       '" title="' + esc(tip) + '"' + (current ? ' aria-current="true"' : '') + '>' +
       '<span class="cp-thread-title">' + (current ? tag('当前', 'accent') : '') +
@@ -682,9 +757,11 @@
       '<span class="cp-thread-info"><span class="cp-thread-sub">' +
       contextRing(sp) + '<span title="' + cacheLabel + '">缓存 ' + cache + '</span>' +
       (meta ? '<span class="cp-output">· ' + esc(meta) + '</span>' : '') + '</span>' +
+      totalsHtml(sp) +
       requestProfileHtml(current ? currentProfile(st) : sp, current) + '</span>' +
       '<span class="cp-request-stats">' + sparkline(sp, 'cp-line-' + scope + '-' + esc(sp.id)) +
-      '<span title="' + latencyTip + '">首字 ' + latency + '</span></span>' +
+      latencySparkline(sp, 'cp-lat-' + scope + '-' + esc(sp.id)) +
+      '<span class="cp-latency-label" title="' + latencyTip + '">首字 ' + latency + '</span></span>' +
       '<span class="cp-rates cp-' + band + '">' + (!sp.running && !sp.loading ? '<span class="cp-idle">' + status :
       '<span class="hud-speed cp-' + band + '">' + bands[band].symbol + ' ' + rate) +
       '</span><span class="hud-avg">均 ' + avg + '</span></span></button>';
@@ -726,7 +803,7 @@
   function statsHtml(st) {
     var h = '<div class="cp-section">' + totalHtml(st) +
       liveRows(st, 'panel') + legendHtml() +
-      '<div class="cp-hint">速度按每次模型请求返回的输出 token 与请求耗时计算，工具执行和请求之间的等待不计入。</div>';
+      '<div class="cp-hint">速度按每次模型请求返回的输出 token 与请求耗时计算，工具执行和请求之间的等待不计入；流式期间以 ~ 显示估算速度，完成后用实际用量校准。首字折线为历次请求首字耗时，越低越快。</div>';
     if (st.threadId) {
       h += '<div class="cp-sub" style="margin-top:8px;">当前供应商：<b>' + esc(providerNameOf(st, effectiveProviderId(st)) || '—') +
         '</b>' + (st.bindingProviderId ? ' <span class="cp-muted">（已绑定）</span>' : '') + '</div>' +

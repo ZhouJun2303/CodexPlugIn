@@ -201,10 +201,16 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(overlay.recoverOverlay(edit(applied), original, hash), edit(original));
     const extra = '[projects.second]\ntrust_level = "trusted"\n';
     assert.strictEqual(overlay.recoverOverlay(applied + extra, original, hash), original + extra);
+    // CC Switch changes the top-level provider while the managed block remains.
+    // Recovery keeps that external choice instead of restoring the old selector.
+    const switched = edit(applied).replace('model_provider = "codex_plugin"', 'model_provider = "openai"') +
+      '[model_providers.openai]\nname = "OpenAI"\n';
+    const switchedExpected = edit(original).replace('model_provider = "demo" # active', 'model_provider = "openai"') +
+      '[model_providers.openai]\nname = "OpenAI"\n';
+    assert.strictEqual(overlay.recoverOverlay(switched, original, hash), switchedExpected);
     for (const bad of [
       applied.replace('49552', '9999'), applied.replace('temp', 'new'), applied.replace(overlay.START_MARK, ''),
       applied.replace(overlay.END_MARK, ''), applied + overlay.START_MARK, applied + 'extra = true\n',
-      applied.replace('model_provider = "codex_plugin"', 'model_provider = "different"'),
       'model_provider = "other"\n' + applied, applied + '[model_providers.codex_plugin.http_headers]\nfoo = "bad"',
       applied + '[unterminated',
     ]) assert.throws(() => overlay.recoverOverlay(bad, original, hash), /已保留/);
@@ -864,6 +870,62 @@ experimental_bearer_token = "sk-second"
         assert.strictEqual(metrics[count].requestId, first[count].requestId);
         assert.strictEqual(snapshot().firstTokenMs, latency);
       }
+    } finally {
+      await gateway.stop();
+      upstream.closeAllConnections();
+      await new Promise(resolve => upstream.close(resolve));
+    }
+  });
+
+  await test('gateway: streams provisional speed before usage and replaces it with exact usage', async () => {
+    const threadId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const speed = new SpeedMeter('');
+    const metrics = [];
+    let origin, progress = 0;
+    const upstream = http.createServer((req, res) => {
+      req.resume();
+      origin = res;
+      // Model upstream metadata can precede the first token; latency sampling
+      // must not JSON.parse every event while waiting for content.
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      for (let i = 0; i < 120; i++) res.write('event: response.in_progress\ndata: {"type":"response.in_progress","sequence_number":' + i + '}\n\n');
+    });
+    await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+    const provider = { name: 'Relay', baseUrl: 'http://127.0.0.1:' + upstream.address().port };
+    const gateway = createGateway({ port: 0, token: 'tok',
+      resolveRoute: () => ({ threadId, turnId: 'turn', providerId: 'relay', provider }),
+      onRequestStart: info => speed.noteRequest(info),
+      onFirstToken: info => speed.noteFirstToken(info),
+      onRequestProgress(info) { progress++; speed.noteRequestProgress(info); },
+      onRequestMetric(info) { metrics.push(info); speed.acceptRequest(info); },
+    });
+    try {
+      const { port } = await gateway.start();
+      const response = await fetch('http://127.0.0.1:' + port + '/tok/responses', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"stream":true}',
+        signal: AbortSignal.timeout(5000),
+      });
+      const reader = response.body.getReader();
+      let received = '';
+      origin.write('data: {"type":"response.output_text.delta","delta":"Hello world from the relay test."}\n\n');
+      while (!received.includes('relay test')) {
+        const { value, done } = await reader.read();
+        assert.ok(!done);
+        received += Buffer.from(value).toString();
+      }
+      const live = speed.snapshot(Date.now(), threadId)[threadId];
+      assert.ok(progress > 0);
+      assert.strictEqual(metrics.length, 0, 'exact usage has not arrived yet');
+      assert.ok(live.sampled && live.provisional);
+      assert.ok(live.rate > 0);
+      origin.end('data: {"type":"response.completed","response":{"usage":{"output_tokens":42}}}\n\n');
+      while (!(await reader.read()).done) { /* drain */ }
+      const done = speed.snapshot(Date.now(), threadId)[threadId];
+      assert.strictEqual(metrics.length, 1);
+      assert.strictEqual(metrics[0].outputTokens, 42);
+      assert.strictEqual(done.provisional, false);
+      assert.ok(Math.abs(done.rate - 42 / ((metrics[0].ended - metrics[0].started) / 1000)) < 0.002);
+      assert.deepStrictEqual(done.trend, [metrics[0].outputTokens / ((metrics[0].ended - metrics[0].started) / 1000)].map(v => +v.toFixed(3)));
     } finally {
       await gateway.stop();
       upstream.closeAllConnections();
@@ -1608,6 +1670,64 @@ experimental_bearer_token = "sk-second"
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  await test('speed: conversation totals count cumulative tokens and completed/live time', () => {
+    const m = new TurnMeter('t1');
+    const t0 = Date.parse('2026-12-16T10:00:00Z');
+    const ev = (type, extra, ms) => Object.assign({ timestamp: new Date(t0 + ms).toISOString(), type: 'event_msg', payload: Object.assign({ type }, extra || {}) }, {});
+    m.accept(ev('task_started', { turn_id: 'a' }, 0));
+    m.accept(ev('token_count', { turn_id: 'a', info: {
+      total_token_usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+      last_token_usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+    } }, 5000));
+    m.accept(ev('task_complete', { turn_id: 'a' }, 8000));
+    let totals = m.counters(t0 + 9000);
+    assert.strictEqual(totals.totalTokens, 120);
+    assert.strictEqual(totals.totalMs, 8000);
+    m.accept(ev('task_started', { turn_id: 'b' }, 10000));
+    m.accept(ev('token_count', { turn_id: 'b', info: {
+      total_token_usage: { input_tokens: 250, output_tokens: 50, total_tokens: 300 },
+      last_token_usage: { input_tokens: 150, output_tokens: 30, total_tokens: 180 },
+    } }, 15000));
+    m.accept(ev('token_count', { turn_id: 'b', info: {
+      total_token_usage: { input_tokens: 250, output_tokens: 50, total_tokens: 300 },
+    } }, 16000));
+    totals = m.counters(t0 + 20000);
+    assert.strictEqual(totals.totalTokens, 300, 'duplicate cumulative usage is not counted twice');
+    assert.strictEqual(totals.totalMs, 18000, 'completed turn plus live turn');
+    m.accept(ev('task_complete', { turn_id: 'b' }, 22000));
+    totals = m.counters(t0 + 50000);
+    assert.strictEqual(totals.totalTokens, 300);
+    assert.strictEqual(totals.totalMs, 20000);
+    // A cumulative counter that restarts at a new segment is still counted once.
+    m.accept(ev('task_started', { turn_id: 'c' }, 60000));
+    m.accept(ev('token_count', { turn_id: 'c', info: {
+      total_token_usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+    } }, 62000));
+    m.accept(ev('token_count', { turn_id: 'c', info: {
+      total_token_usage: { input_tokens: 180, output_tokens: 40, total_tokens: 220 },
+    } }, 64000));
+    assert.strictEqual(m.counters(t0 + 64000).totalTokens, 520);
+    // A last-only sample is provisional until the cumulative counter returns.
+    m.accept(ev('token_count', { turn_id: 'c', info: {
+      last_token_usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 },
+    } }, 65000));
+    assert.strictEqual(m.counters(t0 + 65000).totalTokens, 550);
+    m.accept(ev('token_count', { turn_id: 'c', info: {
+      total_token_usage: { input_tokens: 210, output_tokens: 60, total_tokens: 270 },
+    } }, 66000));
+    assert.strictEqual(m.counters(t0 + 66000).totalTokens, 570,
+      'cumulative return replaces the provisional delta instead of double-counting');
+    // The same reconciliation applies when a smaller cumulative value starts a new segment.
+    m.accept(ev('token_count', { turn_id: 'c', info: {
+      last_token_usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+    } }, 67000));
+    assert.strictEqual(m.counters(t0 + 67000).totalTokens, 585);
+    m.accept(ev('token_count', { turn_id: 'c', info: {
+      total_token_usage: { input_tokens: 80, output_tokens: 20, total_tokens: 100 },
+    } }, 68000));
+    assert.strictEqual(m.counters(t0 + 68000).totalTokens, 670);
+  });
+
   await test('speed: TurnMeter rolling rate and batch proration', () => {
     const m = new TurnMeter('t1');
     const t0 = Date.parse('2026-12-16T10:00:00Z');
@@ -1659,6 +1779,17 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(snap.sampled, false);
     assert.deepStrictEqual(snap.trend, []);
     assert.strictEqual(snap.avg, 160 / 6, 'conversation request average survives a new turn');
+    m.note('turn-2', 40000, 7);
+    assert.strictEqual(m.progress({ requestId: 7, turnId: 'turn-2', started: 40000, ended: 42000, tokens: 40 }), true);
+    snap = m.snapshot();
+    assert.strictEqual(snap.provisional, true);
+    assert.strictEqual(snap.rate, 20);
+    assert.deepStrictEqual(snap.trend, [20]);
+    m.accept({ requestId: 7, turnId: 'turn-2', started: 40000, ended: 42000, outputTokens: 40 });
+    snap = m.snapshot();
+    assert.strictEqual(snap.provisional, false);
+    assert.deepStrictEqual(snap.trend, [20]);
+    assert.strictEqual(snap.rate, 20);
   });
 
   await test('speed: late first tokens and completions cannot replace the newest request or replay rollout trends', () => {
@@ -1675,10 +1806,14 @@ experimental_bearer_token = "sk-second"
     speed.noteFirstToken({ ...older, firstTokenMs: 123 });
     assert.strictEqual(speed.snapshot(1200, threadId)[threadId].firstTokenMs, null);
     speed.noteFirstToken({ ...latest, firstTokenMs: 250 });
+    assert.strictEqual(speed.noteRequestProgress({ ...latest, ended: 1600, tokens: 12 }), true);
+    assert.strictEqual(speed.acceptRequest({ ...older, ended: 3000, outputTokens: 10 }), true);
+    assert.strictEqual(speed.snapshot(1600, threadId)[threadId].provisional, true,
+      'a late older completion must not clear the active request estimate');
     speed.acceptRequest({ ...latest, ended: 2000, outputTokens: 15 });
-    speed.acceptRequest({ ...older, ended: 3000, outputTokens: 10 });
     const row = speed.snapshot(4000, threadId)[threadId];
     assert.strictEqual(row.firstTokenMs, 250);
+    assert.deepStrictEqual(row.firstTokenTrend, [250]);
     assert.deepStrictEqual(row.trend, [15]);
     assert.strictEqual(row.output, 25);
   });
@@ -1703,6 +1838,8 @@ experimental_bearer_token = "sk-second"
     speed.noteFirstToken({ ...retry, firstTokenMs: 0 });
     speed.noteFirstToken({ ...retry, firstTokenMs: 200 });
     assert.strictEqual(latency(), 0, 'only the first valid sample replaces the previous value');
+    assert.deepStrictEqual(speed.snapshot(4000, threadId)[threadId].firstTokenTrend, [450, 0],
+      'each measured request contributes one latency point');
   });
 
   await test('speed: separate context remaining, cache hits and rolling speed across usage events', () => {
@@ -1793,6 +1930,8 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(summary.trend.at(-1), 5);
       assert.strictEqual(summary.contextLeft, 200);
       assert.strictEqual(summary.cacheHit, 0.6);
+      assert.strictEqual(summary.totalTokens, 300);
+      assert.strictEqual(summary.totalMs, 20000);
       const first = request('');
       assert.strictEqual(first.total, ids.length);
       assert.strictEqual(first.items[0].id, ids[3]);
@@ -1994,9 +2133,11 @@ experimental_bearer_token = "sk-second"
     const a = '12345678-1234-1234-1234-123456789abc';
     const b = '12345678-1234-1234-1234-123456789def';
     const activeThreads = [
-      { id: a, firstTokenMs: 1250, rate: 32.6, avg: 28.4, trend: [20, 27, 32.6], contextWindow: 1000, contextLeft: 555, cacheHit: 0.765,
+      { id: a, firstTokenMs: 1250, firstTokenTrend: [1180, 1250], totalTokens: 1826, totalMs: 370000,
+        rate: 32.6, avg: 28.4, trend: [20, 27, 32.6], contextWindow: 1000, contextLeft: 555, cacheHit: 0.765,
         model: 'gpt-6.3-astra', reasoningEffort: 'high', bindingProviderId: '__original__' },
-      { id: b, firstTokenMs: 430, rate: 17.5, avg: 22, title: 'Other <script>', trend: [25, 24, 17.5], bindingProviderId: 'other' },
+      { id: b, firstTokenMs: 430, firstTokenTrend: [410, 430], totalTokens: 600, totalMs: 5000,
+        rate: 17.5, avg: 22, title: 'Other <script>', trend: [25, 24, 17.5], bindingProviderId: 'other' },
     ];
     function render(view, extra = {}) {
       const result = view.window.__codexPluginDrain();
@@ -2031,16 +2172,28 @@ experimental_bearer_token = "sk-second"
       const hud = left.nodes['cp-hud'];
       assert.match(hud.innerHTML, /合计.*50\.1.*2 个生成中/);
       assert.match(hud.innerHTML, /最近测得的首字耗时 1250 ms.*首字 1\.25 s.*首字 430 ms/s);
+      assert.match(hud.innerHTML, /累计 1,826 tokens.*总耗时 6分10秒/);
+      assert.match(hud.innerHTML, /累计 600 tokens.*总耗时 5秒/);
       assert.strictEqual(hud.innerHTML.match(/class="cp-speed-row"/g).length, 2);
       assert.deepStrictEqual([...hud.innerHTML.matchAll(/class="cp-thread-provider" title="([^"]+)"/g)].map(m => m[1]),
         ['供应商 Local', '供应商 Remote &lt;DS&gt;']);
-      assert.strictEqual(hud.innerHTML.match(/class="cp-mean"/g).length, 2);
-      assert.strictEqual(hud.innerHTML.match(/<polyline /g).length, 2);
+      assert.strictEqual(hud.innerHTML.match(/class="cp-mean"/g).length, 4);
+      assert.strictEqual(hud.innerHTML.match(/cp-latency-trend/g).length, 2);
+      assert.strictEqual(hud.innerHTML.match(/<polyline /g).length, 4);
       assert.strictEqual(hud.innerHTML.match(/aria-current="true"/g).length, 1);
       assert.match(hud.innerHTML, /当前.*已用上下文 44\.5%（445 \/ 1,000 tokens）.*缓存 76\.5%.*输出 1,826.*模型 gpt-6\.3-astra · 思考 high.*cp-rates cp-high.*cp-high">↑ 32\.6.*均 28\.4/);
+      assert.match(hud.innerHTML, /class="cp-context cp-context-accent"[^>]*>.*<span class="cp-context-value" aria-hidden="true">44<\/span>/);
+      assert.match(hud.innerHTML, /class="cp-context cp-context-unknown"[^>]*>.*<span class="cp-context-value" aria-hidden="true">—<\/span>/);
       assert.match(hud.innerHTML, /Other &lt;script&gt;.*cp-low">↓ 17\.5.*均 22\.0.*Local.*全部对话/);
       assert.doesNotMatch(hud.innerHTML, /插件设置|最近完成/);
     }
+    activeThreads[0].provisional = true;
+    render(left);
+    assert.match(left.nodes['cp-hud'].innerHTML, /合计.*~50\.1/);
+    assert.match(left.nodes['cp-hud'].innerHTML, /~32\.6/);
+    assert.match(left.nodes['cp-hud'].innerHTML, /生成中 · 估算/);
+    delete activeThreads[0].provisional;
+    render(left);
     const ringHud = left.nodes['cp-hud'];
     assert.deepStrictEqual(delays, { [a]: '0ms', [b]: '0ms' });
     assert.match(ringHud.innerHTML, /stroke-dasharray="44\.5 100" class="cp-ring-fill" style="--cp-used:44\.5"/);
@@ -2057,17 +2210,24 @@ experimental_bearer_token = "sk-second"
     render(left, { speed: { ...activeThreads[0], running: true, contextLeft: 1000 } });
     assert.deepStrictEqual(delays, { [a]: '0ms', [b]: '-2650ms' });
     assert.strictEqual(ringHud.innerHTML.match(/class="cp-ring-wait"/g).length, 2);
-    for (const [used, color] of [
-      [0, 'accent'], [499, 'accent'], [500, 'ok'], [799, 'ok'],
-      [800, 'context-warn'], [899, 'context-warn'], [900, 'danger'], [1000, 'danger'],
+    for (const [used, color, tone] of [
+      [0, 'accent', 'accent'], [499, 'accent', 'accent'], [500, 'ok', 'ok'], [799, 'ok', 'ok'],
+      [800, 'context-warn', 'warn'], [899, 'context-warn', 'warn'], [900, 'danger', 'danger'], [1000, 'danger', 'danger'],
     ]) {
       render(left, { activeThreads: [], speed: { contextWindow: 1000, contextLeft: 1000 - used } });
       assert.doesNotMatch(ringHud.innerHTML, /data-cp-ring|cp-ring-fill|cp-ring-wait/);
       assert.ok(left.nodes['cp-hud'].innerHTML.includes(
         'stroke="var(--cp-' + color + ')" stroke-dasharray="' + used / 10 + ' 100"'), 'context usage ' + used / 10 + '%');
+      assert.ok(left.nodes['cp-hud'].innerHTML.includes('class="cp-context cp-context-' + tone + '"'), 'context tone ' + tone);
+      assert.ok(left.nodes['cp-hud'].innerHTML.includes(
+        '<span class="cp-context-value" aria-hidden="true">' + Math.floor(used / 10) + '</span>'), 'context number ' + Math.floor(used / 10));
     }
+    render(left, { activeThreads: [], speed: { contextWindow: 1000, contextLeft: -25 } });
+    assert.match(left.nodes['cp-hud'].innerHTML, /stroke="var\(--cp-danger\)" stroke-dasharray="100 100"/);
+    assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context cp-context-danger".*<span class="cp-context-value" aria-hidden="true">100<\/span>/);
     render(left, { speed: { contextWindow: 258400, contextLeft: 258400 - 211404 } });
     assert.match(left.nodes['cp-hud'].innerHTML, /已用上下文 81\.8%.*stroke="var\(--cp-context-warn\)" stroke-dasharray="81\.8 100"/);
+    assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context cp-context-warn".*<span class="cp-context-value" aria-hidden="true">81<\/span>/);
     assert.match(left.nodes['cp-hud'].innerHTML, /暂无上下文用量.*stroke-dasharray="10 10"/);
     render(left);
     const click = (id, action = 'open-thread') => left.nodes['cp-hud'].click({ target: { closest: () =>
@@ -2663,9 +2823,22 @@ experimental_bearer_token = "sk-second"
       tick('', [{ type: 'ccSwitchPreview' }], { ccOpen: true });
       assert.strictEqual(previews, 2);
 
-      fs.writeFileSync(config, edited.replace('["new"]', '["final"]'));
+      // CC Switch can switch to direct mode by changing the top-level provider
+      // while the plugin's managed section is still in config.toml. The watcher
+      // keeps that provider as user configuration and re-overlays the gateway.
+      const switched = fs.readFileSync(config, 'utf8')
+        .replace('model_provider = "codex_plugin"', 'model_provider = "openai"')
+        .replace('["updated"]', '["final"]');
+      assert.strictEqual(changed(switched).overlayOk, true);
+      assert.match(fs.readFileSync(config, 'utf8'), /model_provider = "codex_plugin"/);
+      assert.strictEqual((fs.readFileSync(config, 'utf8').match(/codex-plugin managed section >>>/g) || []).length, 1);
+      assert.match(fs.readFileSync(backup, 'utf8'), /model_provider = "openai"/);
+      assert.match(fs.readFileSync(backup, 'utf8'), /\["final"\]/);
       app.emit('will-quit');
-      assert.strictEqual(fs.readFileSync(config, 'utf8'), original.replace('old', 'final'));
+      const restored = fs.readFileSync(config, 'utf8');
+      assert.match(restored, /model_provider = "openai"/);
+      assert.match(restored, /\["final"\]/);
+      assert.ok(!restored.includes('codex-plugin managed section'));
     } finally {
       app.emit('will-quit');
       fs.rmSync(home, { recursive: true, force: true });

@@ -364,6 +364,26 @@ public static class SelfTest
         if (Check(version).SelectableForInject) throw new Exception("Mismatched executable and archive accepted");
         File.Copy(rec.BackupExe, rec.ExePath, true);
         if (Check(version).Manifest != ready.Manifest) throw new Exception("Re-evaluation lost original manifest");
+        // A failed config cleanup can leave an old injected record behind while
+        // the official files have already been restored (or reinstalled). The
+        // stale record must not make the original installation permanently
+        // unusable; a pending record still requires explicit recovery.
+        rec.Status = "injected";
+        var staleState = new PatchState { Installs = [rec] };
+        var reinstalled = new CodexInstallation
+        {
+            Version = version, AsarPath = rec.AsarPath, ExePath = rec.ExePath,
+            WebviewAsarPath = Path.Combine(rec.AppDir, "resources", "webview.asar"),
+        };
+        PackageLocator.Evaluate(reinstalled, staleState, true, FixturePublisher);
+        if (reinstalled.State != InstallState.Ready || !reinstalled.SelectableForInject ||
+            !reinstalled.Reason.Contains("旧恢复记录"))
+            throw new Exception("Stale record blocked an official reinstall: " + reinstalled.Reason);
+        rec.Status = "pending";
+        PackageLocator.Evaluate(reinstalled, staleState, true, FixturePublisher);
+        if (reinstalled.State != InstallState.PendingRecovery)
+            throw new Exception("Pending recovery record was bypassed");
+        rec.Status = "injected";
         File.WriteAllText(rec.BackupExe, "corrupt");
         try { Injector.ValidateCompatibleBackup(rec, FixturePublisher); throw new Exception("Corrupt backup accepted"); }
         catch (InvalidDataException) { }
@@ -603,6 +623,14 @@ public static class SelfTest
         Setup(original, applied, edited);
         if (!ConfigRecovery.Recover(config, dir, _ => {}) || File.ReadAllText(config) != original.Replace("\"old\"", "\"new\""))
             throw new Exception("External setting edit was not preserved");
+        // CC Switch can select another provider while the managed block is still present.
+        string switched = applied.Replace("model_provider = \"codex_plugin\"", "model_provider = \"openai\"") +
+            "[model_providers.openai]\nname = \"OpenAI\"\n";
+        string switchedExpected = original.Replace("model_provider = \"demo\"", "model_provider = \"openai\"") +
+            "[model_providers.openai]\nname = \"OpenAI\"\n";
+        Setup(original, applied, switched);
+        if (!ConfigRecovery.Recover(config, dir, _ => {}) || File.ReadAllText(config) != switchedExpected)
+            throw new Exception("External provider switch was not preserved");
         string extra = "[projects.second]\ntrust_level = \"trusted\"\n";
         Setup(original, applied, applied + extra);
         if (!ConfigRecovery.Recover(config, dir, _ => {}) || File.ReadAllText(config) != original + extra)
@@ -620,7 +648,6 @@ public static class SelfTest
         foreach (var bad in new[]
         {
             applied.Replace("57325", "9999"),
-            applied.Replace("model_provider = \"codex_plugin\"", "model_provider = \"different\""),
             "model_provider = \"other\"\n" + applied,
             applied + "extra = true\n",
             applied + "[model_providers.codex_plugin.http_headers]\nfoo = \"bad\"\n",
