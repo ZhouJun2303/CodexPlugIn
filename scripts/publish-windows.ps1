@@ -90,6 +90,7 @@ function Invoke-Tests {
     Invoke-Checked "node" @("scripts\check-versions.mjs")
     Invoke-Checked "dotnet" @("build", "CodexPlugIn.sln", "-c", "Release", "-v", "q")
     Invoke-Checked "node" @("tests\runtime.test.js")
+    Invoke-Checked "node" @("tests\desktop-monitor.test.js")
     Invoke-Checked "node" @("tests\update.test.js")
     Invoke-Checked "dotnet" @("src\CodexPlugIn.App\bin\Release\net9.0-windows\win-x64\CodexPlugIn.dll", "--self-test")
     & (Join-Path $PSScriptRoot "publish.test.ps1")

@@ -108,11 +108,11 @@
     'codex-auto-review': 'medium'
   };
   var DEEPSEEK_HUD_OPTIONS = [
-    ['auto', '自动（按 Codex 请求）'],
-    ['none', '关闭思考（none）'],
-    ['low', '轻度（low，最低思考）'],
-    ['high', '高强度（high）'],
-    ['max', '最大（max）']
+    ['auto', '自动'],
+    ['none', '关闭'],
+    ['low', '轻度'],
+    ['high', '高'],
+    ['max', '最大']
   ];
   function cleanEffort(value) {
     return String(value == null ? '' : value).trim().toLowerCase();
@@ -164,39 +164,47 @@
       deepseekAuto: manual === 'auto'
     };
   }
-  function deepseekMappingHtml(st, picker) {
-    if (!detectDeepSeek(st)) return '';
+  function deepseekEffortContext(st, picker) {
+    var state = st || {};
     var p = picker || {};
+    var isNew = !state.threadId;
     var rawCodexEffort = codexEffortValue(p.rawEffort || p.reasoningEffort ||
-      (st.codexDefaults && st.codexDefaults.reasoningEffort) || '');
-    var model = p.rawModel || p.model || (st.codexDefaults && st.codexDefaults.model) || 'Codex';
+      (state.codexDefaults && state.codexDefaults.reasoningEffort) || '');
+    var model = p.rawModel || p.model || (state.codexDefaults && state.codexDefaults.model) || '';
     var codexEffort = rawCodexEffort || codexDefaultEffort(model);
     var sourceEffort = rawCodexEffort || '默认';
-    var manual = cleanEffort(st.deepseekEffort) || 'auto';
+    var manual = cleanEffort(state.deepseekEffort || (isNew ? state.deepseekDefaultEffort : 'auto')) || 'auto';
+    if (!/^(?:auto|none|low|high|max)$/.test(manual)) manual = 'auto';
     var mapped = mapEffortForDeepSeek(codexEffort);
-    var pending = !!st.pendingDeepseekEffort;
-    var text = manual === 'auto'
-      ? 'Codex ' + sourceEffort + ' → DeepSeek ' + mapped + '（自动）'
-      : 'Codex ' + sourceEffort + ' → 自动 ' + mapped + ' · 当前固定 ' + manual;
-    if (pending) text += ' · 待本轮结束';
-    var tip = 'DeepSeek 官方模型 deepseek-flash / deepseek-v4-pro 支持 none / low / high / max（默认 high）。' +
-      '当前 Codex 模型 ' + model + '；对应关系：none → none，minimal / low → low，' +
-      'medium / high / xhigh → high，max / ultra → max。代码审查固定思考强度 low。';
-    return '<div class="cp-ds-mapping" data-cp-ds-mapping="1" title="' + esc(tip) + '">' +
-      '<span>' + esc(text) + '</span><span class="cp-ds-review">审查固定 low</span></div>';
+    var pending = cleanEffort(state.pendingDeepseekEffort);
+    var note = manual === 'auto' ? sourceEffort + ' → ' + mapped : '固定 ' + manual;
+    if (pending) note += ' · 待本轮后';
+    var tip = '自动按本次 Codex 请求匹配 DeepSeek：none→none，minimal/low→low，medium/high/xhigh→high，max/ultra→max。' +
+      '当前 ' + (model || 'Codex') + ' · ' + sourceEffort + ' → ' + mapped + '。代码审查固定 low。' +
+      (isNew ? '用于之后的新对话。' : '下一轮生效；生成中则本轮结束后生效。');
+    return { manual: manual, note: note, tip: tip, isNew: isNew, mapped: mapped, sourceEffort: sourceEffort };
   }
-  function deepseekHudControlHtml(st) {
-    if (!detectDeepSeek(st)) return '';
-    var isNew = !st.threadId;
-    var value = cleanEffort(st.deepseekEffort || (isNew ? st.deepseekDefaultEffort : 'auto')) || 'auto';
-    if (!DEEPSEEK_HUD_OPTIONS.some(function (item) { return item[0] === value; })) value = 'auto';
-    var options = DEEPSEEK_HUD_OPTIONS.map(function (item) {
-      return '<option value="' + esc(item[0]) + '"' + (item[0] === value ? ' selected' : '') + '>' + esc(item[1]) + '</option>';
+  function deepseekEffortOptionsHtml(value) {
+    var selected = cleanEffort(value) || 'auto';
+    if (!DEEPSEEK_HUD_OPTIONS.some(function (item) { return item[0] === selected; })) selected = 'auto';
+    return DEEPSEEK_HUD_OPTIONS.map(function (item) {
+      return '<option value="' + esc(item[0]) + '"' + (item[0] === selected ? ' selected' : '') + '>' + esc(item[1]) + '</option>';
     }).join('');
-    return '<div class="cp-hud-deepseek" data-cp-hud-deepseek="1">' +
-      '<label for="cp-hud-deepseek-effort">DeepSeek 思考强度</label>' +
-      '<select id="cp-hud-deepseek-effort" data-cp-hud-field="deepseek-effort" aria-label="DeepSeek 思考强度">' + options + '</select>' +
-      '<span class="cp-hud-deepseek-note">' + (isNew ? '新对话默认' : '下一轮生效') + ' · 审查固定 low</span></div>';
+  }
+  function deepseekMappingHtml(st, picker) {
+    if (!detectDeepSeek(st)) return '';
+    var ctx = deepseekEffortContext(st, picker);
+    return '<div class="cp-ds-mapping" data-cp-ds-mapping="1" title="' + esc(ctx.tip) + '">' +
+      '<span>' + esc(ctx.note) + '</span></div>';
+  }
+  function deepseekHudControlHtml(st, picker) {
+    if (!detectDeepSeek(st)) return '';
+    var ctx = deepseekEffortContext(st, picker);
+    return '<div class="cp-hud-deepseek" data-cp-hud-deepseek="1" title="' + esc(ctx.tip) + '">' +
+      '<label for="cp-hud-deepseek-effort">思考</label>' +
+      '<select id="cp-hud-deepseek-effort" data-cp-hud-field="deepseek-effort" aria-label="DeepSeek 思考强度" title="' + esc(ctx.tip) + '">' +
+      deepseekEffortOptionsHtml(ctx.manual) + '</select>' +
+      '<span class="cp-hud-deepseek-note">' + esc(ctx.note) + '</span></div>';
   }
   function effectiveProviderId(st) {
     if (!st) return '';
@@ -413,15 +421,15 @@
       '<span class="cp-thread-title">' + (current ? tag('当前', 'accent') : '') +
       '<span class="cp-name">' + esc(title) + '</span>' +
       threadProviderHtml(st, sp.bindingProviderId || (current && st.bindingProviderId)) + '</span>' +
-      '<span class="cp-thread-info"><span class="cp-thread-sub">' +
+      '<span class="cp-thread-sub">' +
       contextRing(sp, running) + '<span title="' + cacheLabel + '">缓存 ' + cache + '</span>' +
       (meta ? '<span class="cp-output">· ' + esc(meta) + '</span>' : '') + '</span>' +
-      totalsHtml(sp) + requestProfileHtml(profile, !lastProfile && current) + '</span>' +
       '<span class="cp-request-stats">' +
       '<span class="cp-speed-chart">' + sparkline(sp, 'cp-line-' + scope + '-' + esc(sp.id)) + '</span>' +
       '<span class="cp-rates cp-' + band + '">' + speedNumbers + '</span>' +
       '<span class="cp-latency-chart">' + latencySparkline(sp, 'cp-lat-' + scope + '-' + esc(sp.id)) + '</span>' +
       '<span class="cp-latency-label" title="' + latencyTip + '">首字 ' + latency + '</span></span>' +
+      totalsHtml(sp) + requestProfileHtml(profile, !lastProfile && current) +
       progress + '</button>';
   }
 
@@ -438,7 +446,6 @@
     else if (!st.pending) rows += '<div class="cp-draft-profile">' +
       requestProfileHtml(opts.currentProfile || currentProfile(st, opts.picker), true) +
       threadProviderHtml(st, '') + '</div>';
-    if (scope === 'hud' && !st.pending) rows += deepseekMappingHtml(st, opts.picker);
     var active = st.activeThreads || [];
     for (var i = 0; i < active.length; i++) {
       if (active[i].id !== st.threadId) rows += speedRow(st, Object.assign({ running: true }, active[i]), rowOpts);
@@ -501,7 +508,7 @@
     if (!opts.folded) {
       if (opts.afterHeaderHtml) html += opts.afterHeaderHtml;
       html += liveRows(st, opts);
-      if (opts.deepseekControl) html += deepseekHudControlHtml(st);
+      if (opts.deepseekControl) html += deepseekHudControlHtml(st, opts.picker);
       html += '<div class="hud-foot"><button class="hud-provider" data-cp-action="provider"' +
         (opts.providerMenu ? ' aria-haspopup="menu" aria-expanded="' + !!opts.providerExpanded + '"' : '') +
         ' title="' + esc(name) + '">' + icon('layers', 15) +
@@ -517,6 +524,7 @@
     effectiveProviderId: effectiveProviderId, isDeepSeekText: isDeepSeekText, detectDeepSeek: detectDeepSeek,
     codexEffortValue: codexEffortValue, mapEffortForDeepSeek: mapEffortForDeepSeek,
     codexDefaultEffort: codexDefaultEffort, deepseekProfile: deepseekProfile,
+    deepseekEffortContext: deepseekEffortContext, deepseekEffortOptionsHtml: deepseekEffortOptionsHtml,
     deepseekMappingHtml: deepseekMappingHtml, DEEPSEEK_EFFORT_MAP: DEEPSEEK_EFFORT_MAP,
     deepseekHudControlHtml: deepseekHudControlHtml,
     providerProfile: providerProfile, currentProfile: currentProfile,

@@ -57,16 +57,18 @@ Get-AppxPackage -AllUsers -Name OpenAI.Codex | Format-List PackageFullName, Inst
 `inject/` 仅存放项目自编写的运行时代码。构建产物不嵌入 OpenAI 应用代码。运行时模块通过本地模拟测试验证。
 
 - 侧栏「Codex 插件」和悬浮卡片显示所有生成中对话的合计 tok/s。只汇总已采样的速度，全部等待时显示省略号，空闲时显示短横线。拖动卡片顶部可移动，点击右上角箭头可收起或展开。
-- 主窗口的「打开悬浮监控」或 `CodexPlugIn.exe --monitor` 会启动独立的置顶桌面窗口，不需要把 Codex 放在前台。窗口单实例运行，重复启动会唤回已有窗口；拖动卡片顶部可移动并保存位置，右上角箭头可折叠，托盘菜单可显示/切回 Codex 内/打开半透明进度条设置/退出。Codex 关闭后保留最后一次快照并标记为非实时，重新启动 Codex 后自动恢复更新。独立程序只读取不含供应商密钥和请求头的监控快照。
-- 独立监控和 Codex 内悬浮卡片中的每个对话显示上下文百分比、输出速度、平均速度、首字耗时、缓存、累计用量和模型。可选的半透明上下文进度条按实际占用比例填充，颜色与圆环阈值一致；可在 `CodexPlugIn` 的「插件设置 → 显示」或独立窗口右键/底部供应商/托盘菜单中设置是否显示、10%–100% 不透明度和 2–14 px 高度。设置与窗口位置保存在 `%LOCALAPPDATA%\CodexPlugIn\monitor-ui.json`。
-- 悬浮卡片置顶标记当前对话，列出所有生成中的对话。Codex 内点击对话行可定位到该对话，独立窗口点击对话行或底部「全部对话」会通过 `codex://` 打开 Codex；独立窗口的「全部对话」不直接打开列表。Codex 内点击卡片底部「全部对话」直接打开对话列表，可按标题或 ID 搜索，按页读取本机当前 CODEX_HOME 的会话和归档日志，包括压缩日志。没有标题时显示缩写 ID。点击列表顶部的「插件设置」可进入设置面板。
+- 桌面悬浮监控是单独的程序 `CodexMonitor.exe`，不是 `CodexPlugIn.exe`，也不是修改器里的 WebView2 窗口。开关在 Codex 的「插件设置 → 显示 → 显示桌面悬浮监控」，默认关闭。开启后，Codex 最小化或隐藏时卡片仍留在屏幕上；关闭 Codex 会退出卡片。修改器窗口不会启动它，也不必保持打开。
+- 注入或重新注入会把 `CodexMonitor.exe` 复制到 `%LOCALAPPDATA%\CodexPlugIn\`，供 Codex 启动。卡片只读取不含凭据的快照 `monitor-snapshot.json`，看不到 API Key 或请求体。拖动卡片即可移动，位置和进度条设置保存在 `%LOCALAPPDATA%\CodexPlugIn\monitor-ui.json`。
+- 桌面卡片运行时独占显示，Codex 内的悬浮速度条会隐藏，避免两张卡片叠在一起。关闭「显示桌面悬浮监控」后，悬浮速度条按「显示悬浮速度条」的勾选恢复。桌面卡片显示标题、供应商、tok/s、上下文百分比、首字耗时和最近完成的对话，不打开 `codex://` 链接。
+- Codex 内悬浮卡片中的每个对话显示上下文百分比、输出速度、平均速度、首字耗时、缓存、累计用量和模型。可选的半透明上下文进度条按实际占用比例填充，颜色与圆环阈值一致。是否显示、10%–100% 不透明度和 2–14 px 高度在「插件设置 → 显示」里调整，并保存在 `monitor-ui.json`。桌面卡片本身半透明，并按同一份设置绘制半透明上下文进度条。Codex 正在运行时，点击桌面卡片上的对话会把 Codex 窗口带到前台并定位到该对话。
+- 悬浮卡片置顶标记当前对话，列出所有生成中的对话。Codex 内点击对话行可定位到该对话。Codex 内点击卡片底部「全部对话」直接打开对话列表，可按标题或 ID 搜索，按页读取本机当前 CODEX_HOME 的会话和归档日志，包括压缩日志。没有标题时显示缩写 ID。点击列表顶部的「插件设置」可进入设置面板。
 - 悬浮卡片默认按完成时间倒序展示最近正常完成的两个其他对话，点击「最近完成」可收起或展开。当前对话与生成中的对话不会重复列出，已停止、失败和后台审查任务不列入最近完成。已完成的对话不计入生成数量和合计速度。在「插件设置 → 显示」中可隐藏整组或选择显示 1 至 5 个，重启后保留设置。最近完成列表仅在内存中保留，启动时从近期会话日志恢复。
 - 悬浮卡片、插件设置和「全部对话」在每行标题右侧显示该对话的供应商，悬停可查看全名；每行也会显示该对话实际使用的模型和思考强度，包括最近完成列表与历史记录（从请求或会话日志的 `turn_context` 获取）。未绑定时显示当前默认供应商，待切换时保留本轮供应商。插件按会话来源识别并隐藏 Guardian review 后台审查任务，审查请求不计入对话速度或生成数量。
 - 在供应商的「编辑」或「编辑模型」中设置「跟随 Codex 的模型和思考强度」。新建和从 CC Switch 导入的供应商默认开启，网关原样转发 Codex 选择的模型与思考强度。关闭后可以单独指定模型和思考强度，例如 `deepseek-flash` 和 `max`。留空的项仍跟随 Codex。重新开启会保留已填的值，直到下次关闭才会使用。
-- DeepSeek 供应商（按名称、模型或地址识别，也识别 Codex 输入框当前选择的 `deepseek-*` 模型）会在悬浮快捷列表和详细设置中显示「DeepSeek 思考强度」下拉框。可选择自动匹配或固定 `none`（关闭思考）、`low`（轻度，最低思考）、`high`、`max`。DeepSeek 官方支持的模型为 `deepseek-flash` 和 `deepseek-v4-pro`，Responses API 的默认强度为 `high`。
-- 自动匹配按每次 Codex 实际请求的模型与 `reasoning.effort` 决定：`none → none`、`minimal / low → low`、`medium / high / xhigh → high`、`max / ultra → max`、`persistent → high`。/review、Guardian 审查和 `codex-auto-review` 请求固定使用最低思考强度 `low`，不受当前对话或新对话设置影响；审查请求也不计入对话速度与生成数量。切换 Codex 思考强度后，悬浮卡片、快捷列表、设置面板中的当前对应关系会立即刷新。
+- DeepSeek 供应商（按名称、模型或地址识别，也识别 Codex 输入框当前选择的 `deepseek-*` 模型）在悬浮卡片底部显示一个「思考」下拉框，插件设置里保留同一项，快捷列表不再重复。选项为自动、关闭、轻度、高、最大。悬停可查看匹配规则。DeepSeek 官方支持的模型为 `deepseek-flash` 和 `deepseek-v4-pro`，Responses API 的默认强度为 `high`。
+- 自动匹配按每次 Codex 实际请求的模型与 `reasoning.effort` 决定：`none → none`、`minimal / low → low`、`medium / high / xhigh → high`、`max / ultra → max`、`persistent → high`。/review、Guardian 审查和 `codex-auto-review` 请求固定使用最低思考强度 `low`，不受当前对话或新对话设置影响；审查请求也不计入对话速度与生成数量。切换 Codex 思考强度后，悬浮卡片和插件设置里的对应关系会立即刷新。
 - DeepSeek 当前对话的强度选择只影响该对话，生成中修改会保存为「待本轮结束后生效」，下一轮请求开始前自动应用；空闲时修改从下一次请求立即生效。新对话编辑阶段可单独设置默认强度，首条请求绑定真实对话时沿用该默认值，已有对话保持各自设置。
-- DeepSeek 对话在 HUD 和最近完成列表中显示「模型 … · 上次思考 …」，表示最近一次实际转发给 DeepSeek 的强度；当前选择与 Codex 选择的实时对应关系会另行显示，便于区分「当前选择」和「上次实际请求」。
+- DeepSeek 对话在 HUD 和最近完成列表中显示「模型 … · 上次思考 …」，表示最近一次实际转发给 DeepSeek 的强度。悬浮卡片只在下拉框旁显示一行当前对应关系，例如 `xhigh → high` 或 `固定 low`，用来区分「当前选择」和「上次实际请求」。
 - 升级时，旧版保存的 GPT、Codex 和 o 系列模型恢复跟随，已有的 DeepSeek 等自定义模型保留覆盖。之后以手动保存的开关为准。刷新或重新导入 CC Switch 不会改变开关。
 - DeepSeek 中转把 DSML 工具调用作为文本返回时，网关只转换位于消息末尾、完整且在代码块外的调用。支持请求中的命名空间和开发者声明的附加工具。未声明或同名且无法区分的调用保留原文。带工具的思考模式下，网关会为历史记录补齐缺失的 `reasoning_text`。
 - 每行右侧上排为 token 均速：左侧绘制本轮各次模型请求的速度曲线，右侧紧跟对应的当前速度与请求均速；空闲时保留最近一轮的曲线。速度使用上游实际返回的输出 token 数除以对应请求耗时，请求之间的工具执行和等待不计入。流式请求收到首段内容后先显示带 `~` 的估算速度，完成后用上游实际用量校准，首个内容到达前显示「等待采样」。虚线为本对话请求均速。绿色 ↑ 表示高于均速 10% 以上，红色 ↓ 表示低于均速 10% 以上，蓝色 ≈ 表示在均速上下 10% 以内，当前速度和均速会同步变色。
@@ -89,7 +91,6 @@ Get-AppxPackage -AllUsers -Name OpenAI.Codex | Format-List PackageFullName, Inst
 
 ~~~powershell
 CodexPlugIn.exe --status --json
-CodexPlugIn.exe --monitor                 打开独立悬浮监控窗口
 CodexPlugIn.exe --status --force-compat --json
 CodexPlugIn.exe --status --install-dir <目录>
 CodexPlugIn.exe --inject [--id <安装ID>] [--force-compat] [--no-launch-prompt]
@@ -131,7 +132,7 @@ dotnet publish src\CodexPlugIn.App\CodexPlugIn.App.csproj -c Release -r win-x64 
 - **下载与安装**：更新面板显示进度条、百分比、已下载/总大小与速度，可取消。下载完成先校验 SHA-256（不匹配立即丢弃），随后由已下载的新版 exe 以隐藏参数 `--apply-update` 等待旧进程退出 → 原子替换目标 exe → 校验哈希 → 重新启动。下载地址必须位于配置的 GitHub Release 资产前缀下且为安全的 `.exe` 文件名，拒绝任何其它来源；缺少 SHA-256 的版本只提供「打开发布页面」手动下载。
 - **发布流程（本地 `publish.bat`，参考 Gitnuro）**：
   1. 双击仓库根目录的 `publish.bat` 打开版本管理与发布菜单；也可直接传参：`publish.bat patch -Yes` / `minor -Yes` / `major -Yes` / `set -Version 2.1.0 -Yes` / `current -Yes`（也兼容 `publish.bat release -Version 2.1.0 -Notes "更新说明" -Yes`）、`publish.bat package-patch -Yes` / `package -Yes` / `build` / `test` / `status`；
-  2. 菜单 1–5 用于正式发布：patch / minor / major / 自定义版本 / 保持当前版本（用于续传）。版本号统一写入 `CodexPlugIn.App.csproj` 的 `<Version>`、`README.md` 的「当前版本」与 `latest.json` 的 `appVersion`，并自动提交 `chore: 版本 x.y.z`；新版本必须高于当前版本；
+  2. 菜单 1–5 用于正式发布：patch / minor / major / 自定义版本 / 保持当前版本（用于续传）。版本号统一写入 `CodexPlugIn.App.csproj` 与 `CodexMonitor.csproj` 的 `<Version>`、`README.md` 的「当前版本」与 `latest.json` 的 `appVersion`，并自动提交 `chore: 版本 x.y.z`；新版本必须高于当前版本；
   3. 发布时先向远程推送源分支，再创建或合入 `release` 分支（合并仅在 `latest.json` 冲突时保留 `release` 的已发布下载信息并更新版本号）；完成后自动切回原分支；脚本会自动识别 `CodexPlugIn` 或 `origin` 远程名；
   4. 发布流水线依次执行：版本检查 → 构建 → 运行时/更新测试 → 修改器自检 → `dotnet publish` 自包含单文件 exe → `write-latest.mjs` 计算 SHA-256/size 并递增 `appCode`，生成 `publish/latest.json`、`SHA256SUMS.txt`、`release-notes.md` → 提交 `latest.json` 并打标签 `v<版本>` → 创建 GitHub 草稿 Release，逐个上传 `CodexPlugIn.exe`、`latest.json`、`SHA256SUMS.txt`，全部完成后公开 Release 并推送 `release` 分支；
   5. 失败保护：在发布阶段前失败会撤回本次 `release` 合并并切回原分支；若草稿 Release 或标签已创建，重新运行 `publish.bat current -Yes` 可复用已有 tag、清单和程序，只补传缺失附件，不升高版本号，也不会重复构建；

@@ -533,11 +533,14 @@ experimental_bearer_token = "sk-second"
       const store = new ProviderStore({ dataDir });
       assert.strictEqual(store.settings.recentVisible, true);
       assert.strictEqual(store.settings.recentCount, 2);
+      assert.strictEqual(store.settings.desktopMonitor, false);
       store.setPrefs({ recentCount: 4 });
       store.setPrefs({ recentVisible: false });
       store.setPrefs({ recentCount: 999, recentVisible: 'true' });
+      store.setPrefs({ desktopMonitor: true });
+      store.setPrefs({ desktopMonitor: 'yes' });
       assert.deepStrictEqual(new ProviderStore({ dataDir }).settings,
-        { hudVisible: true, entrySpeedVisible: false, recentVisible: false, recentCount: 4 });
+        { hudVisible: true, entrySpeedVisible: false, recentVisible: false, recentCount: 4, desktopMonitor: true });
     } finally { fs.rmSync(dataDir, { recursive: true, force: true }); }
   });
 
@@ -1572,6 +1575,9 @@ experimental_bearer_token = "sk-second"
       'HUD shows used context and actual request profile');
     assert.ok(css.includes('.cp-rates.cp-high .hud-avg'), 'current and average request speeds share the speed band color');
     assert.ok(plugin.includes('onRequestMetric') && plugin.includes('requestProfiles'), 'runtime forwards measured requests and actual models to the UI');
+    assert.ok(ui.includes('data-cp-field="pref-desktop-monitor"') && ui.includes('显示桌面悬浮监控') &&
+      ui.includes('Codex 最小化或隐藏时仍显示，关闭 Codex 后退出。'), 'desktop floating monitor switch');
+    assert.ok(ui.includes('prefs: { desktopMonitor: !!t.checked }'), 'desktop monitor preference is saved from the checkbox');
   });
 
   await test('ui: confirm a new-chat default before a thread exists, bind only existing threads', () => {
@@ -1628,35 +1634,37 @@ experimental_bearer_token = "sk-second"
     assert.match(hud.innerHTML, /模型 6\.3 · 思考 medium/);
     window.__codexPluginApply({ ...state, defaultProviderId: 'cc:ds' });
     assert.match(hud.innerHTML, /模型 deepseek-flash · 思考 high/);
-    assert.match(hud.innerHTML, /Codex medium → DeepSeek high（自动）/);
+    assert.match(hud.innerHTML, /medium → high/);
     assert.match(hud.innerHTML, /data-cp-hud-field="deepseek-effort"/);
-    assert.match(hud.innerHTML, /轻度（low，最低思考）/);
+    assert.match(hud.innerHTML, /<option value="low">轻度<\/option>/);
+    assert.doesNotMatch(hud.innerHTML, /cp-ds-mapping|cp-ds-review|cp-hud-deepseek-note">[^<]*审查固定/);
     trigger['data-selected-reasoning-effort'] = 'max';
     label.textContent = '6.3';
     assert.strictEqual(window.__codexPluginDrain().needsApply, true,
       'DeepSeek mapping refreshes immediately when Codex changes reasoning effort');
     window.__codexPluginApply({ ...state, defaultProviderId: 'cc:ds' });
     assert.match(hud.innerHTML, /模型 deepseek-flash · 思考 max/);
-    assert.match(hud.innerHTML, /Codex max → DeepSeek max（自动）/);
+    assert.match(hud.innerHTML, /max → max/);
     hud.change({ target: { getAttribute: () => 'deepseek-effort', value: 'low' } });
     assert.deepStrictEqual(drain(), [{ type: 'setDeepseekEffort', effort: 'low' }]);
-    assert.match(hud.innerHTML, /当前固定 low/);
+    assert.match(hud.innerHTML, /value="low" selected/);
+    assert.match(hud.innerHTML, /固定 low/);
     hud.pointerdown({ button: 0, preventDefault() {} });
     hud.pointerup({});
-    assert.match(quick.innerHTML, /data-cp-quick-field="deepseek-effort"/);
-    assert.match(quick.innerHTML, /data-cp-quick-field="deepseek-effort"[^>]*>[\s\S]*value="low" selected/);
-    quick.change({ target: { getAttribute: () => 'deepseek-effort', value: 'high' } });
+    assert.doesNotMatch(quick.innerHTML, /data-cp-quick-field="deepseek-effort"|DeepSeek 思考强度/);
+    hud.change({ target: { getAttribute: () => 'deepseek-effort', value: 'high' } });
     assert.deepStrictEqual(drain(), [{ type: 'setDeepseekEffort', effort: 'high' }]);
-    assert.match(quick.innerHTML, /当前固定 high/);
+    assert.match(hud.innerHTML, /固定 high/);
     click(quick, { 'data-cp-action': 'open-panel' });
     assert.match(panel.innerHTML, /data-cp-field="deepseek-effort"/);
-    assert.match(panel.innerHTML, /Codex gpt-6\.3-astra · max → 自动 max · 当前固定 high/);
+    assert.match(panel.innerHTML, /固定 high/);
     click(panel, { 'data-cp-action': 'close-panel' });
     trigger['data-selected-reasoning-effort'] = 'xhigh';
     document.click({});
     assert.match(hud.innerHTML, /模型 deepseek-flash · 思考 high/,
       'Codex picker interaction refreshes the DeepSeek mapping without waiting for the bridge tick');
-    assert.match(hud.innerHTML, /Codex xhigh → 自动 high · 当前固定 high/);
+    assert.match(hud.innerHTML, /xhigh → high/);
+    assert.match(hud.innerHTML, /固定 high/);
     trigger['data-selected-reasoning-effort'] = 'medium';
     document.click({});
     window.__codexPluginApply(state);
@@ -2336,7 +2344,7 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(hud.innerHTML.match(/<polyline /g).length, 4);
       assert.strictEqual(hud.innerHTML.match(/aria-current="true"/g).length, 1);
       assert.match(hud.innerHTML, /cp-speed-chart.*cp-rates cp-.*cp-latency-chart.*cp-latency-label/);
-      assert.match(hud.innerHTML, /当前.*已用上下文 44\.5%（445 \/ 1,000 tokens）.*缓存 76\.5%.*输出 1,826.*模型 gpt-6\.3-astra · 思考 high.*cp-rates cp-high.*cp-high">↑ 32\.6.*均 28\.4/);
+      assert.match(hud.innerHTML, /当前.*已用上下文 44\.5%（445 \/ 1,000 tokens）.*缓存 76\.5%.*输出 1,826.*cp-rates cp-high.*cp-high">↑ 32\.6.*均 28\.4.*模型 gpt-6\.3-astra · 思考 high/);
       assert.match(hud.innerHTML, /class="cp-context cp-context-accent"[^>]*>.*<span class="cp-context-value" aria-hidden="true">44<\/span>/);
       assert.match(hud.innerHTML, /class="cp-context cp-context-unknown"[^>]*>.*<span class="cp-context-value" aria-hidden="true">—<\/span>/);
       assert.match(hud.innerHTML, /Other &lt;script&gt;.*cp-low">↓ 17\.5.*均 22\.0.*Local.*全部对话/);
@@ -2586,7 +2594,6 @@ experimental_bearer_token = "sk-second"
     assert.match(panel.innerHTML, /data-cp-field="pref-progress-show"(?! checked)/);
     assert.match(panel.innerHTML, /data-cp-output="pref-progress-opacity">75%<\/output>/);
     assert.match(panel.innerHTML, /data-cp-output="pref-progress-height">10 px<\/output>/);
-    panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'close-panel' }) } });
     left.nodes['cp-hud'].pointerdown({ button: 0, preventDefault() {} });
     left.nodes['cp-hud'].pointerup({});
     assert.strictEqual(left.nodes['cp-quick'].hidden, false);
@@ -2726,7 +2733,7 @@ experimental_bearer_token = "sk-second"
       release({ ok: false, error: 'unavailable' });
       await new Promise(resolve => setImmediate(resolve));
       assert.ok(fs.readFileSync(config).equals(bytes));
-      assert.deepStrictEqual(fs.readdirSync(home), ['config.toml']);
+      assert.deepStrictEqual(fs.readdirSync(home).sort(), ['config.toml']);
     } finally {
       app.emit('will-quit');
       fs.rmSync(home, { recursive: true, force: true });
@@ -3248,7 +3255,7 @@ experimental_bearer_token = "sk-second"
     assert.match(hud.deepseekMappingHtml({
       ...draft, deepseekActive: true, deepseekEffort: 'auto',
       codexDefaults: { model: 'gpt-6.2-sol', reasoningEffort: '' },
-    }, {}), /Codex 默认 → DeepSeek low（自动）/, 'model defaults map before any explicit Codex effort is chosen');
+    }, {}), /默认 → low/, 'model defaults map before any explicit Codex effort is chosen');
   });
 
   await test('monitor: shared preferences keep placement and normalize legacy fields', () => {

@@ -1,6 +1,6 @@
-// One version, taken from CodexPlugIn.App.csproj, must match the docs, manifest and tag.
+// One version, taken from CodexPlugIn.App.csproj, must match CodexMonitor, the docs, manifest and tag.
 // Usage: node scripts/check-versions.mjs [--tag v1.0.0] [--release]
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,6 +26,16 @@ const problems = [];
 
 const readmeVersion = read("README.md").match(/当前版本：(\d+\.\d+\.\d+)/)?.[1];
 if (readmeVersion !== csprojVersion) problems.push(`README.md 当前版本 is ${readmeVersion ?? "missing"}, expected ${csprojVersion}`);
+
+const monitorProject = "src/CodexMonitor/CodexMonitor.csproj";
+if (!existsSync(join(root, monitorProject))) {
+  problems.push("src/CodexMonitor/CodexMonitor.csproj is missing");
+} else {
+  const monitorVersion = read(monitorProject).match(/<Version>(\d+\.\d+\.\d+)<\/Version>/)?.[1];
+  if (monitorVersion !== csprojVersion) {
+    problems.push(`CodexMonitor.csproj <Version> is ${monitorVersion ?? "missing"}, expected ${csprojVersion}`);
+  }
+}
 
 try {
   const latest = JSON.parse(read("latest.json"));

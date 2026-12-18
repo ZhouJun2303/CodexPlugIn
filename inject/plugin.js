@@ -11,6 +11,7 @@
 
 const path = require('path');
 const fs = require('fs');
+const { spawn } = require('child_process');
 const { isDeepStrictEqual } = require('util');
 
 const util = require('./util');
@@ -26,6 +27,7 @@ const { SpeedMeter } = require('./speed');
 const { ThreadHistory } = require('./thread-history');
 const { installUiHooks } = require('./ui-inject');
 const monitorBridge = require('./monitor');
+const desktopMonitor = require('./desktop-monitor');
 const reasoningPolicy = require('./reasoning');
 
 function profileDataDir(home) {
@@ -86,6 +88,11 @@ function start() {
   let gateway = null;
   let uiHooks = null;
   let monitorPublisher = null;
+  let desktopChild = null;
+  let desktopTimer = null;
+  let desktopMissingNoted = false;
+  let commandWatcher = null;
+  let lastCommandSeq = 0;
   let currentMonitorThreadId = '';
   let currentPicker = {};
 
@@ -736,6 +743,7 @@ function start() {
       }
       case 'setPrefs': {
         s.setPrefs(action.prefs || {});
+        syncDesktopMonitor();
         break;
       }
       case 'setMonitorPrefs': {
@@ -757,6 +765,87 @@ function start() {
 
   uiHooks = installUiHooks({ app, log: util.log, getUiScript, onDrain: handleDrain, buildState });
   uiHooks.install();
+  const monitorCommandFile = path.join(util.DATA_DIR, 'monitor-command.json');
+  watchMonitorCommands();
+
+  function openMonitorThread(command) {
+    const parsed = desktopMonitor.parseCommand(command);
+    if (!parsed || parsed.seq === lastCommandSeq) return;
+    lastCommandSeq = parsed.seq;
+    const script = desktopMonitor.navigationScript(parsed.threadId);
+    if (!script || !uiHooks || !uiHooks.attached) return;
+    let chosen = null;
+    for (const entry of uiHooks.attached.values()) {
+      const wc = entry && entry.wc;
+      if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) continue;
+      if (!chosen) chosen = wc;
+      try {
+        const owner = typeof wc.getOwnerBrowserWindow === 'function' ? wc.getOwnerBrowserWindow() : null;
+        if (owner && typeof owner.isFocused === 'function' && owner.isFocused()) { chosen = wc; break; }
+      } catch (_) { /* keep the first live window */ }
+    }
+    if (!chosen) return;
+    try {
+      const owner = typeof chosen.getOwnerBrowserWindow === 'function' ? chosen.getOwnerBrowserWindow() : null;
+      if (owner) {
+        if (typeof owner.isMinimized === 'function' && owner.isMinimized() && typeof owner.restore === 'function') owner.restore();
+        if (typeof owner.show === 'function') owner.show();
+        if (typeof owner.focus === 'function') owner.focus();
+      }
+    } catch (_) { /* navigation still runs when the window handle is unavailable */ }
+    const run = chosen.executeJavaScript(script, false);
+    if (run && typeof run.catch === 'function') run.catch(() => {});
+  }
+
+  function watchMonitorCommands() {
+    try { fs.mkdirSync(path.dirname(monitorCommandFile), { recursive: true }); } catch (_) { return; }
+    try {
+      commandWatcher = fs.watch(path.dirname(monitorCommandFile), { persistent: false }, (_event, name) => {
+        if (name !== 'monitor-command.json') return;
+        openMonitorThread(util.readJson(monitorCommandFile, null));
+      });
+      if (commandWatcher.unref) commandWatcher.unref();
+    } catch (e) { util.log('monitor command watch failed', e.message); }
+  }
+
+  function syncDesktopMonitor() {
+    if (!store) return;
+    if (store.settings.desktopMonitor !== true) {
+      desktopMissingNoted = false;
+      if (desktopChild) {
+        desktopMonitor.stop(desktopChild, monitorControlFile);
+        desktopChild = null;
+      }
+      return;
+    }
+    if (desktopMonitor.alive(desktopChild)) return;
+    const exe = desktopMonitor.resolveExe({
+      env: process.env,
+      dataDir: util.DATA_DIR,
+      exists: fs.existsSync,
+    });
+    if (!exe) {
+      // The 5s restart loop must not toast the same missing-exe notice on every tick.
+      if (!desktopMissingNoted) {
+        desktopMissingNoted = true;
+        util.log('desktop monitor exe missing');
+        setNotice('未找到桌面监控程序，请重新注入后再打开。');
+      }
+      return;
+    }
+    desktopMissingNoted = false;
+    desktopChild = desktopMonitor.start({
+      exe,
+      parentPid: process.pid,
+      dataDir: util.DATA_DIR,
+      spawn,
+    });
+  }
+
+  if (typeof setInterval === 'function') {
+    desktopTimer = setInterval(syncDesktopMonitor, 5000);
+    if (desktopTimer && typeof desktopTimer.unref === 'function') desktopTimer.unref();
+  }
 
   // ---------- ready ----------
 
@@ -796,6 +885,7 @@ function start() {
         setNotice('本地网关启动失败：' + res.error);
       }
       util.log('store ready: providers=', store.providers.length, 'default=', store.defaultProviderId, 'settings=', JSON.stringify(store.settings));
+      syncDesktopMonitor();
     } catch (e) {
       await gateway.stop();
       restoreConfigSync();
@@ -807,6 +897,18 @@ function start() {
   }).catch((e) => util.log('whenReady failed', e.message));
 
   app.on('will-quit', () => {
+    if (desktopTimer) {
+      if (typeof clearInterval === 'function') clearInterval(desktopTimer);
+      desktopTimer = null;
+    }
+    if (commandWatcher) {
+      try { commandWatcher.close(); } catch (_) { /* already closed */ }
+      commandWatcher = null;
+    }
+    if (desktopChild) {
+      desktopMonitor.stop(desktopChild, monitorControlFile);
+      desktopChild = null;
+    }
     clearTimeout(configTimer);
     if (watcher) watcher.close();
     if (uiHooks) uiHooks.stop();

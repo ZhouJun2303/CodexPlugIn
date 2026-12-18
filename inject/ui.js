@@ -488,61 +488,14 @@
     return src || '';
   }
 
-  var DEEPSEEK_EFFORT_OPTIONS = [
-    ['auto', '自动（按 Codex 请求匹配）'],
-    ['none', '关闭思考（none）'],
-    ['low', '轻度（low，最低思考）'],
-    ['high', '高强度（high）'],
-    ['max', '最大（max）'],
-  ];
-  function deepseekEffortOptionsHtml(value) {
-    var selected = String(value || 'auto');
-    if (!DEEPSEEK_EFFORT_OPTIONS.some(function (item) { return item[0] === selected; })) selected = 'auto';
-    return DEEPSEEK_EFFORT_OPTIONS.map(function (item) {
-      return '<option value="' + esc(item[0]) + '"' + (item[0] === selected ? ' selected' : '') + '>' + esc(item[1]) + '</option>';
-    }).join('');
-  }
-  function deepseekMappingPreview(st) {
-    var picker = ui.picker || {};
-    var model = picker.rawModel || picker.model || (st.codexDefaults && st.codexDefaults.model) || '';
-    var codexEffort = H.codexEffortValue(picker.rawEffort || picker.reasoningEffort ||
-      (st.codexDefaults && st.codexDefaults.reasoningEffort) || '');
-    var manual = String(st.deepseekEffort || (st.threadId ? 'auto' : st.deepseekDefaultEffort) || 'auto');
-    var mapped = H.mapEffortForDeepSeek(codexEffort || H.codexDefaultEffort(model));
-    var source = (model ? model + ' · ' : '') + (codexEffort || '默认');
-    return manual === 'auto'
-      ? 'Codex ' + source + ' → DeepSeek ' + mapped + '（自动）'
-      : 'Codex ' + source + ' → 自动 ' + mapped + ' · 当前固定 ' + manual;
-  }
-  function deepseekEffortHtml(st, quickMode) {
+  function deepseekEffortHtml(st) {
     if (!H.detectDeepSeek(st)) return '';
-    var isNew = !st.threadId;
-    var value = st.deepseekEffort || (isNew ? st.deepseekDefaultEffort : 'auto') || 'auto';
-    var options = deepseekEffortOptionsHtml(value);
-    var preview = deepseekMappingPreview(st);
-    var mapping = 'DeepSeek 官方模型 deepseek-flash / deepseek-v4-pro 支持 none / low / high / max；' +
-      'Codex 对应：none→none · minimal/low→low · medium/high/xhigh→high · max/ultra→max；代码审查固定 low。';
-    var status = st.pendingDeepseekEffort
-      ? '待本轮结束后生效：' + st.pendingDeepseekEffort + ' · '
-      : (isNew ? '用于之后的新对话 · ' : '切换后下一轮立即生效 · ');
-    if (quickMode) {
-      return '<div class="cp-quick-effort">' +
-        '<label for="cp-quick-effort-select">DeepSeek 思考强度</label>' +
-        '<select id="cp-quick-effort-select" data-cp-quick-field="deepseek-effort" aria-label="DeepSeek 思考强度">' + options + '</select>' +
-        '<div class="cp-ds-mapping" title="' + esc(mapping) + '">' + esc(preview) + '</div>' +
-        '<div class="cp-quick-effort-hint" title="' + esc(mapping) + '">' + esc(status) +
-        ' · ' + esc(mapping) + ' · HUD 显示上次实际强度</div></div>';
-    }
+    var ctx = H.deepseekEffortContext(st, ui.picker);
     return '<div class="cp-card cp-deepseek-card" data-deepseek-effort-card="1">' +
-      '<div class="cp-between"><span class="cp-name">DeepSeek 思考强度</span>' +
-      tag(isNew ? '新对话' : '当前对话', 'accent') + '</div>' +
-      '<div class="cp-input-row" style="margin:8px 0 0"><label>' +
-      (isNew ? '新对话默认思考强度' : '当前对话思考强度（下一轮立即生效）') + '</label>' +
-      '<select data-cp-field="deepseek-effort" aria-label="DeepSeek 思考强度">' + options + '</select></div>' +
-      '<div class="cp-ds-mapping" data-cp-ds-mapping="1" title="' + esc(mapping) + '">' + esc(preview) + '</div>' +
-      '<div class="cp-hint" title="' + esc(mapping) + '">' + esc(mapping) + '</div>' +
-      '<div class="cp-hint">' + esc(status) + (isNew ? '之后新建的对话使用此设置；已有对话保持各自设置。' : '只影响当前对话下一轮请求。') +
-      '自动模式按 Codex 本次请求的模型与思考强度匹配 DeepSeek 的 none / low / high / max；代码审查固定用最低的 low。HUD 显示上次实际使用的强度。</div></div>';
+      '<div class="cp-input-row"><label for="cp-panel-deepseek-effort">思考强度</label>' +
+      '<select id="cp-panel-deepseek-effort" data-cp-field="deepseek-effort" aria-label="DeepSeek 思考强度" title="' +
+      esc(ctx.tip) + '">' + H.deepseekEffortOptionsHtml(ctx.manual) + '</select></div>' +
+      '<div class="cp-hint" title="' + esc(ctx.tip) + '">' + esc(ctx.note) + '</div></div>';
   }
   function sendDeepseekEffort(st, value) {
     var action = { type: 'setDeepseekEffort', effort: String(value || 'auto') };
@@ -737,7 +690,7 @@
   function panelHtml(st, stats) {
     var h = '<div id="cp-stats">' + stats + '</div>';
     if (st.pending) return h + '<div class="cp-hint">' + esc(st.selectionError || '正在识别当前对话，暂时无法切换供应商。') + '</div>';
-    var dsEffort = deepseekEffortHtml(st, false);
+    var dsEffort = deepseekEffortHtml(st);
     if (dsEffort) h += '<div class="cp-section" id="cp-deepseek-effort-section">' + dsEffort + '</div>';
     h += '<div class="cp-section"><div class="cp-section-head"><div class="cp-section-title">' +
       (st.threadId ? '供应商' : '新对话供应商') + '</div>';
@@ -768,6 +721,8 @@
     // Preferences
     h += '<div class="cp-section"><div class="cp-section-title">显示</div><div class="cp-card">' +
       '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-hud"' + (st.prefs && st.prefs.hudVisible ? ' checked' : '') + '> 显示悬浮速度条</label></div>' +
+      '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-desktop-monitor"' + (st.prefs && st.prefs.desktopMonitor ? ' checked' : '') + '> 显示桌面悬浮监控</label></div>' +
+      '<div class="cp-hint">Codex 最小化或隐藏时仍显示，关闭 Codex 后退出。</div>' +
       '<div class="cp-pref-row"><label><input type="checkbox" role="switch" data-cp-field="pref-recent"' +
       (st.prefs?.recentVisible !== false ? ' checked' : '') + '> 悬浮窗显示最近完成的对话</label></div>' +
       '<div class="cp-pref-row cp-between cp-recent-limit"><span id="cp-recent-label">最近完成的对话数</span>' +
@@ -995,7 +950,6 @@
     return '<div class="cp-quick-head"><span class="cp-quick-title">' + title + '</span>' +
       '<button class="cp-close" data-cp-action="close-quick" aria-label="关闭">' + icon('close', 16) + '</button></div>' +
       (st.threadId ? '<div class="cp-quick-sub">' + esc(threadText) + '</div>' : '') +
-      deepseekEffortHtml(st, true) +
       '<div class="cp-quick-list">' + rows + '</div>' +
       '<div class="cp-quick-foot"><span class="cp-quick-hint">' + esc(hint) + '</span>' +
       '<button class="cp-link" data-cp-action="open-panel">详细面板' + icon('arrow', 15) + '</button></div>';
@@ -1068,16 +1022,6 @@
     var step = ev.key === 'ArrowDown' ? 1 : -1;
     if (i < 0 && step < 0) i = 0;
     items[(i + step + items.length) % items.length].focus();
-  });
-
-  quick.addEventListener('change', function (ev) {
-    var field = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-cp-quick-field');
-    if (field !== 'deepseek-effort' || !state) return;
-    state.deepseekEffort = ev.target.value;
-    if (!state.threadId) state.deepseekDefaultEffort = ev.target.value;
-    sendDeepseekEffort(state, ev.target.value);
-    renderHud();
-    renderQuick(true);
   });
 
   document.addEventListener('pointerdown', function (ev) {
@@ -1269,6 +1213,7 @@
       return;
     }
     if (field === 'pref-hud') { send({ type: 'setPrefs', prefs: { hudVisible: !!t.checked } }); syncHudVisibility(); return; }
+    if (field === 'pref-desktop-monitor') { send({ type: 'setPrefs', prefs: { desktopMonitor: !!t.checked } }); return; }
     if (field === 'pref-recent') {
       ui.recentFolded = false;
       send({ type: 'setPrefs', prefs: { recentVisible: !!t.checked } });

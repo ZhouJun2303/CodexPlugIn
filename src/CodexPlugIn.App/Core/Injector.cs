@@ -167,6 +167,8 @@ public static class Injector
                 string detail = directoryMessage ?? "关闭并重新启动 Codex 后生效；之后每次启动都会自动生效。";
                 var success = OperationResult.Success($"注入成功（{okCount} 个安装）。{detail}", lines);
                 success.LaunchConfigured = directoryMessage != null;
+                MonitorInstall.TryCopy(out string monitorMessage);
+                if (monitorMessage.Length > 0) L(monitorMessage);
                 return success;
             }
             var allErrors = errors.Concat(policyErrors).ToList();
@@ -233,6 +235,8 @@ public static class Injector
                 completed++;
                 L("重新注入完成：" + inst.DisplayName);
             }
+            MonitorInstall.TryCopy(out string monitorMessage);
+            if (monitorMessage.Length > 0) L(monitorMessage);
             return OperationResult.Success($"已重新注入 {completed} 个安装。原始备份和启动入口已保留。", lines);
         }
         catch (Exception ex)

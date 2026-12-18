@@ -89,6 +89,7 @@ function Set-SingleJsonVersion([string]$path, [string]$newVersion) {
 function Set-ProjectVersion([string]$newVersion) {
     ConvertTo-Parts $newVersion | Out-Null
     $csprojPath = Join-Path $root "src\CodexPlugIn.App\CodexPlugIn.App.csproj"
+    $monitorPath = Join-Path $root "src\CodexMonitor\CodexMonitor.csproj"
     $readmePath = Join-Path $root "README.md"
     $latestPath = Join-Path $root "latest.json"
 
@@ -96,6 +97,11 @@ function Set-ProjectVersion([string]$newVersion) {
     $csprojPattern = [regex]'<Version>\d+\.\d+\.\d+</Version>'
     if (-not $csprojPattern.IsMatch($csproj)) { throw "csproj 中找不到 <Version>x.y.z</Version>" }
     $csprojUpdated = $csprojPattern.Replace($csproj, "<Version>$newVersion</Version>", 1)
+
+    if (-not (Test-Path -LiteralPath $monitorPath)) { throw "找不到 src\CodexMonitor\CodexMonitor.csproj" }
+    $monitor = [IO.File]::ReadAllText($monitorPath)
+    if (-not $csprojPattern.IsMatch($monitor)) { throw "CodexMonitor.csproj 中找不到 <Version>x.y.z</Version>" }
+    $monitorUpdated = $csprojPattern.Replace($monitor, "<Version>$newVersion</Version>", 1)
 
     $readme = [IO.File]::ReadAllText($readmePath)
     $readmePattern = [regex]'当前版本：\d+\.\d+\.\d+'
@@ -110,6 +116,7 @@ function Set-ProjectVersion([string]$newVersion) {
         $match.Index, $match.Groups[1].Value + $newVersion + $match.Groups[2].Value)
 
     [IO.File]::WriteAllText($csprojPath, $csprojUpdated, $utf8NoBom)
+    [IO.File]::WriteAllText($monitorPath, $monitorUpdated, $utf8NoBom)
     [IO.File]::WriteAllText($readmePath, $readmeUpdated, $utf8NoBom)
     [IO.File]::WriteAllText($latestPath, $latestUpdated, $utf8NoBom)
 }
@@ -455,7 +462,7 @@ function Invoke-ReleaseFlow {
         Write-PublishLog "更新版本号：$current -> $target"
         try {
             Set-ProjectVersion $target
-            Invoke-PublishGit @("add", "--", "src/CodexPlugIn.App/CodexPlugIn.App.csproj", "README.md", "latest.json") | Out-Null
+            Invoke-PublishGit @("add", "--", "src/CodexPlugIn.App/CodexPlugIn.App.csproj", "src/CodexMonitor/CodexMonitor.csproj", "README.md", "latest.json") | Out-Null
             Invoke-PublishGit @("commit", "-m", "chore: 版本 $target") | Out-Null
         } catch {
             Invoke-PublishGit @("reset", "--hard", $startCommit) -AllowFailure | Out-Null

@@ -24,12 +24,10 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
     <EmbeddedResource Include="..\..\inject\*.*" LogicalName="plugin-runtime/%(Filename)%(Extension)" />
-    <EmbeddedResource Include="Monitor\monitor.html" LogicalName="monitor-ui/monitor.html" />
-    <EmbeddedResource Include="Monitor\monitor.css" LogicalName="monitor-ui/monitor.css" />
-    <EmbeddedResource Include="Monitor\monitor.js" LogicalName="monitor-ui/monitor.js" />
+    <EmbeddedResource Include="..\CodexMonitor\bin\Release\net9.0\win-x64\publish\CodexMonitor.exe"
+                      LogicalName="codex-monitor/CodexMonitor.exe"
+                      Condition="Exists('..\CodexMonitor\bin\Release\net9.0\win-x64\publish\CodexMonitor.exe')" />
     <Resource Include="Assets\app.ico" />
   </ItemGroup>
 

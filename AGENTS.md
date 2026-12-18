@@ -10,6 +10,19 @@
 - 提交信息使用 `类型: 简短说明`（如 `fix:`、`feat:`、`perf:`、`docs:`），只暂存本次任务的文件；不要提交 `Temp/`、`publish/` 产物、本机配置或无关工作区改动。
 - 版本号只通过现有发布脚本或发布流程更新，避免手改其中一处导致版本不一致。
 
+## 分发
+
+改动必须在用户实际拿到的程序和安装形态上成立。`dotnet build` 的多文件输出只用于开发和自检，不能当作分发结果。
+
+用户环境是 Windows 10/11 x64，使用系统自带的 Windows PowerShell。修改器发布为自包含单文件 `CodexPlugIn.exe`，不要求另外安装 .NET 运行时。GitHub Release 只上传 `CodexPlugIn.exe`、`latest.json` 和 `SHA256SUMS.txt`。自动更新先校验 SHA-256，再按文件名原子替换正在运行的 `CodexPlugIn.exe`。本地 `publish/` 在打包结束时只保留该主程序和旁边的 Native AOT `CodexMonitor.exe`。`CodexMonitor.exe` 不单独作为 Release 附件；它嵌在 `CodexPlugIn.exe` 里，注入时解出到 `%LOCALAPPDATA%\CodexPlugIn\`。旁边或单文件解压目录里已有同名文件时优先用那个文件。
+
+- 不要依赖发布目录里的额外 dll、配置、脚本或松散资源。`inject/` 继续以 `plugin-runtime/*` 嵌入主程序。新增后必须到达用户机器的文件，要能从已发布的单文件中取出，或纳入现有打包、清单和更新替换。只出现在本地 `publish/` 旁边，不算已经分发。
+- 单文件发布里 `Assembly.Location` 为空。定位用户启动的程序用 `Environment.ProcessPath`，定位解压目录用 `AppContext.BaseDirectory`；两者不是同一目录。子进程命令行要承受空格路径，cmd 使用 UTF-8 并保留退出码。
+- `CodexMonitor` 使用 Native AOT。不要为它引入运行时反射、动态加载或无法裁剪的依赖。两个程序都保持自包含。
+- 注入目标包括目录安装、商店 MSIX、独立目录和已注册可写包。路径可能超过 260 字符、包含空格，或被其他账号的包身份占用。不要重新注册商店包，不要要求开发者模式，不要假定只有一种安装位置。检测和写入继续使用现有长路径与校验。
+- 桌面、开始菜单、`App Paths\Codex.exe` 和 `codex://` 按当前用户写入，并保留商店入口与外部改动。取消注入必须能撤回工具新增的入口。
+- 改版本、清单、发布资产组成或更新替换方式时，只走 `publish.bat` 和现有脚本，并同步 README 的分发说明。发布脚本改动要运行 `.\scripts\publish.test.ps1`。不要提交 `publish/` 产物。
+
 ## 性能原则与验收预算
 
 按“先降低用户可感知延迟，再提高吞吐，最后减少资源占用”的顺序取舍。优化不能改变协议兼容性、统计语义或错误处理。

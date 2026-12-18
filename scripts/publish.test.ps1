@@ -175,6 +175,9 @@ function New-ReleaseFixture([string]$Name) {
         downloads = [ordered]@{ windows = [ordered]@{ url = ""; sha256 = ""; size = 0 } }
     }
     [IO.File]::WriteAllText((Join-Path $work "latest.json"), (($fixtureLatest | ConvertTo-Json -Depth 5) + "`n"), $utf8NoBom)
+    $monitorProject = Join-Path $work "src/CodexMonitor/CodexMonitor.csproj"
+    New-Item -ItemType Directory -Path (Split-Path -Parent $monitorProject) -Force | Out-Null
+    [IO.File]::WriteAllText($monitorProject, "<Project Sdk=`"Microsoft.NET.Sdk`"><PropertyGroup><Version>$baseVersion</Version></PropertyGroup></Project>`n", $utf8NoBom)
     Invoke-TestGit $work @("add", ".") | Out-Null
     Invoke-TestGit $work @("commit", "--quiet", "-m", "test: seed fixture") | Out-Null
     Invoke-TestGit $work @("remote", "add", "CodexPlugIn", $remote) | Out-Null

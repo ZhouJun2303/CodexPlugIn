@@ -163,7 +163,7 @@ public static class Cli
         WriteLine("  CodexPlugIn.exe --inject [选项]          一键注入（自动检测并处理所有受支持的 Codex 安装）");
         WriteLine("  CodexPlugIn.exe --restore [选项]         一键恢复（还原文件、ACL、更新策略与 config.toml）");
         WriteLine("  CodexPlugIn.exe --status [--json]        显示检测结果与注入状态");
-        WriteLine("  CodexPlugIn.exe --monitor                打开独立悬浮监控窗口");
+        WriteLine("  CodexPlugIn.exe                          不打开桌面监控；桌面监控为 CodexMonitor.exe，在 Codex「插件设置」中开启");
         WriteLine("  CodexPlugIn.exe --repair-launch          为已注入独立目录设置当前用户的 Codex 快捷方式和协议");
         WriteLine("  CodexPlugIn.exe --choose-launch          打开 Windows 的 CODEX 默认应用选择框");
         WriteLine("  CodexPlugIn.exe --restore-launch         只还原工具管理的启动入口，保留注入");

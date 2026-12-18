@@ -34,11 +34,6 @@ public partial class MainWindow : Window
         Dispatcher.BeginInvoke(new Action(() => AppendLog(line)));
     }
 
-    private void MonitorButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (!MonitorLauncher.Launch(out string error)) AppendLog("无法打开悬浮监控：" + error);
-    }
-
     private void AppendLog(string line)
     {
         _logLines.Add(line);

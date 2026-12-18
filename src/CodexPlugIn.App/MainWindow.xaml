@@ -83,9 +83,6 @@
                                 Style="{StaticResource SecondaryButton}" Margin="10,0,0,0" MinWidth="116" />
                         <Button x:Name="RestoreButton" Content="取消注入" Click="RestoreButton_Click"
                                 Style="{StaticResource DangerButton}" Margin="10,0,0,0" MinWidth="116" />
-                        <Button x:Name="MonitorButton" Content="打开悬浮监控" Click="MonitorButton_Click"
-                                ToolTip="打开独立于 Codex 的置顶桌面窗口，关闭 Codex 后仍保留最后一次统计"
-                                Style="{StaticResource SecondaryButton}" Margin="10,0,0,0" MinWidth="116" />
                         <CheckBox x:Name="AutoRestartCheck" Content="操作成功后重启 Codex" IsChecked="False"
                                   VerticalAlignment="Center" Margin="18,0,0,0" Foreground="{StaticResource TextPrimary}" />
                     <TextBlock x:Name="BusyText" Margin="16,0,0,0" VerticalAlignment="Center"
