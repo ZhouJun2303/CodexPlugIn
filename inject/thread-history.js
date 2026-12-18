@@ -37,7 +37,9 @@ async function readSummary(speed, id, file) {
   const m = session.meter;
   const counters = m.counters(m.lastEvent);
   return { ownerId: session.owner, avg: m.average(m.lastEvent), trend: m.trend(m.lastEvent), output: m.output,
-    totalMs: counters.totalMs, totalTokens: counters.totalTokens, ...m.usage };
+    totalMs: counters.totalMs, totalTokens: counters.totalTokens,
+    ...(m.model ? { model: m.model } : {}),
+    ...(m.reasoningEffort ? { reasoningEffort: m.reasoningEffort } : {}), ...m.usage };
 }
 
 class ThreadHistory {

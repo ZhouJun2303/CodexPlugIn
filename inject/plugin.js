@@ -326,9 +326,11 @@ function start() {
     const profile = requestProfiles.get(id);
     const binding = store?.getBinding(stats?.ownerId || id);
     const row = { ...stats, bindingProviderId: view?.displayId(binding) || '' };
-    if (profile && profile.providerId === (binding || store?.defaultProviderId)) {
-      row.model = profile.model;
-      row.reasoningEffort = profile.reasoningEffort;
+    if (profile) {
+      const model = String(profile.model || profile.codex?.model || '').trim();
+      const effort = String(profile.reasoningEffort || profile.codex?.reasoningEffort || '').trim();
+      if (model) row.model = model;
+      if (effort) row.reasoningEffort = effort;
     }
     return row;
   }

@@ -193,7 +193,7 @@
 .cp-live-list::-webkit-scrollbar { width: 5px; }
 .cp-live-list::-webkit-scrollbar-thumb { border-radius: 6px; background: var(--cp-border-strong); }
 .cp-speed-row {
-  display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) minmax(78px, 29%) minmax(54px, auto);
+  display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) minmax(128px, 47%);
   width: 100%; gap: 2px 9px; padding: 7px 10px; border-radius: 10px; border: 0;
   background: transparent; text-align: left;
 }
@@ -252,21 +252,32 @@
 .cp-draft-profile .cp-request-profile { margin: 0; font-size: 12px; }
 .cp-follow { margin: 10px 0; }
 .cp-idle { font-size: 12px; line-height: 23px; color: var(--cp-text-2); }
-.cp-rates { display: grid; text-align: right; white-space: nowrap; transition: color 0.16s ease; }
-.hud-speed { font-size: 16px; font-weight: 650; letter-spacing: -0.2px; }
+.cp-rates {
+  display: grid; justify-items: end; align-content: center; gap: 1px;
+  line-height: 1.15; text-align: right; white-space: nowrap; transition: color 0.16s ease;
+}
+.hud-speed { font-size: 16px; font-weight: 650; line-height: 1.1; letter-spacing: -0.2px; }
+.hud-avg { line-height: 1.2; }
+.cp-rates .cp-idle { font-size: 11px; line-height: 1.25; }
+.cp-avg-main { color: var(--cp-text-2); font-size: 12px; font-weight: 600; }
 .cp-high { color: var(--cp-ok); }
 .cp-near { color: var(--cp-accent); }
 .cp-low { color: var(--cp-danger); }
 .cp-unknown { color: var(--cp-text-3); }
 .cp-rates.cp-high .hud-avg, .cp-rates.cp-near .hud-avg, .cp-rates.cp-low .hud-avg { color: inherit; }
 .cp-request-stats {
-  display: flex; flex-direction: column; align-items: stretch; gap: 1px;
-  color: var(--cp-text-3); text-align: center; font-size: 11px; font-variant-numeric: tabular-nums;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "speed-chart speed-rate" "latency-chart latency";
+  align-items: center; column-gap: 7px; row-gap: 2px;
+  color: var(--cp-text-3); text-align: right; font-size: 11px; font-variant-numeric: tabular-nums;
   white-space: nowrap; min-width: 0;
 }
+.cp-speed-chart { grid-area: speed-chart; min-width: 0; }
+.cp-latency-chart { grid-area: latency-chart; min-width: 0; }
+.cp-request-stats > .cp-rates { grid-area: speed-rate; min-width: 0; }
 .cp-trend { width: 100%; height: 20px; fill: none; }
 .cp-latency-trend { height: 15px; opacity: 0.92; }
-.cp-latency-label { display: block; line-height: 13px; }
+.cp-latency-label { grid-area: latency; display: block; justify-self: end; line-height: 15px; }
 .cp-trend polyline { stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
 .cp-mean { stroke: var(--cp-text-3); stroke-opacity: 0.72; stroke-dasharray: 3 3; }
 .cp-legend {

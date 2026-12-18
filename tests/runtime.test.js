@@ -1900,6 +1900,7 @@ experimental_bearer_token = "sk-second"
         JSON.stringify({ id: ids[0], thread_name: 'Renamed' }) + '\n{');
       ids.forEach((id, i) => {
         const text = JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n' +
+          (i === 0 ? JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6.3-astra', effort: 'xhigh' } }) + '\n' : '') +
           events('task_started', -500) + events('token_count', -490, { model_context_window: 500,
             last_token_usage: { output_tokens: 100, total_tokens: 300, input_tokens: 200, cached_input_tokens: 120 },
           }) + events('task_complete', -480);
@@ -1932,6 +1933,8 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(summary.cacheHit, 0.6);
       assert.strictEqual(summary.totalTokens, 300);
       assert.strictEqual(summary.totalMs, 20000);
+      assert.strictEqual(summary.model, 'gpt-6.3-astra');
+      assert.strictEqual(summary.reasoningEffort, 'xhigh');
       const first = request('');
       assert.strictEqual(first.total, ids.length);
       assert.strictEqual(first.items[0].id, ids[3]);
@@ -2048,6 +2051,9 @@ experimental_bearer_token = "sk-second"
     }) + '\n';
     const finish = (i, type, offset, extras = {}) => fs.writeFileSync(file(i),
       JSON.stringify({ type: 'session_meta', payload: { id: ids[i], ...extras } }) + '\n' +
+      (i === 0 || i === 2 ? JSON.stringify({ type: 'turn_context', payload: {
+        model: 'gpt-6.3-astra', effort: i === 2 ? 'xhigh' : 'low',
+      } }) + '\n' : '') +
       event('task_started', offset - 1000) + event(type, offset));
     const recent = (selected = '', speeds = {}, count = 2) =>
       meter.recentCompleted(selected, speeds, count).map(row => row.id);
@@ -2063,11 +2069,18 @@ experimental_bearer_token = "sk-second"
         parent_thread_id: ids[0], session_id: ids[0] });
       finish(7, 'task_complete', -3600000);
       fs.appendFileSync(file(1), event('token_count', -50));
-      meter.noteRequest({ threadId: ids[0], started: now - 2000, requestId: 1 });
+      meter.noteRequest({ threadId: ids[0], started: now - 2000, requestId: 1,
+        model: 'deepseek-flash', reasoningEffort: 'max' });
       meter.noteFirstToken({ threadId: ids[0], requestId: 1, firstTokenMs: 345 });
       meter.poll(now);
       assert.deepStrictEqual(recent(), [ids[0], ids[2]]);
-      assert.strictEqual(meter.recentCompleted('', {}, 1)[0].firstTokenMs, 345);
+      const firstRecent = meter.recentCompleted('', {}, 1)[0];
+      assert.strictEqual(firstRecent.firstTokenMs, 345);
+      assert.strictEqual(firstRecent.model, 'deepseek-flash', 'actual request model overrides rollout fallback');
+      assert.strictEqual(firstRecent.reasoningEffort, 'max');
+      const completedFromLog = meter.recentCompleted('', {}, 2)[1];
+      assert.strictEqual(completedFromLog.model, 'gpt-6.3-astra');
+      assert.strictEqual(completedFromLog.reasoningEffort, 'xhigh');
       assert.deepStrictEqual(recent(ids[0]), [ids[2], ids[1]]);
       assert.deepStrictEqual(recent('', { [ids[0]]: { running: true } }, 1), [ids[2]]);
       assert.deepStrictEqual(recent('', {}, 5), [ids[0], ids[2], ids[1]]);
@@ -2137,7 +2150,8 @@ experimental_bearer_token = "sk-second"
         rate: 32.6, avg: 28.4, trend: [20, 27, 32.6], contextWindow: 1000, contextLeft: 555, cacheHit: 0.765,
         model: 'gpt-6.3-astra', reasoningEffort: 'high', bindingProviderId: '__original__' },
       { id: b, firstTokenMs: 430, firstTokenTrend: [410, 430], totalTokens: 600, totalMs: 5000,
-        rate: 17.5, avg: 22, title: 'Other <script>', trend: [25, 24, 17.5], bindingProviderId: 'other' },
+        rate: 17.5, avg: 22, title: 'Other <script>', trend: [25, 24, 17.5], bindingProviderId: 'other',
+        model: 'deepseek-flash', reasoningEffort: 'max' },
     ];
     function render(view, extra = {}) {
       const result = view.window.__codexPluginDrain();
@@ -2172,7 +2186,7 @@ experimental_bearer_token = "sk-second"
       const hud = left.nodes['cp-hud'];
       assert.match(hud.innerHTML, /合计.*50\.1.*2 个生成中/);
       assert.match(hud.innerHTML, /最近测得的首字耗时 1250 ms.*首字 1\.25 s.*首字 430 ms/s);
-      assert.match(hud.innerHTML, /累计 1,826 tokens.*总耗时 6分10秒/);
+      assert.match(hud.innerHTML, /累计 1\.8K tokens.*总耗时 6分10秒/);
       assert.match(hud.innerHTML, /累计 600 tokens.*总耗时 5秒/);
       assert.strictEqual(hud.innerHTML.match(/class="cp-speed-row"/g).length, 2);
       assert.deepStrictEqual([...hud.innerHTML.matchAll(/class="cp-thread-provider" title="([^"]+)"/g)].map(m => m[1]),
@@ -2181,12 +2195,24 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(hud.innerHTML.match(/cp-latency-trend/g).length, 2);
       assert.strictEqual(hud.innerHTML.match(/<polyline /g).length, 4);
       assert.strictEqual(hud.innerHTML.match(/aria-current="true"/g).length, 1);
+      assert.match(hud.innerHTML, /cp-speed-chart.*cp-rates cp-.*cp-latency-chart.*cp-latency-label/);
       assert.match(hud.innerHTML, /当前.*已用上下文 44\.5%（445 \/ 1,000 tokens）.*缓存 76\.5%.*输出 1,826.*模型 gpt-6\.3-astra · 思考 high.*cp-rates cp-high.*cp-high">↑ 32\.6.*均 28\.4/);
       assert.match(hud.innerHTML, /class="cp-context cp-context-accent"[^>]*>.*<span class="cp-context-value" aria-hidden="true">44<\/span>/);
       assert.match(hud.innerHTML, /class="cp-context cp-context-unknown"[^>]*>.*<span class="cp-context-value" aria-hidden="true">—<\/span>/);
       assert.match(hud.innerHTML, /Other &lt;script&gt;.*cp-low">↓ 17\.5.*均 22\.0.*Local.*全部对话/);
       assert.doesNotMatch(hud.innerHTML, /插件设置|最近完成/);
     }
+    for (const [totalTokens, expected] of [
+      [1_234_567, '1.2M tokens'],
+      [2_345_678_901, '2.3B tokens'],
+      [3_456_789_012_345, '3.5T tokens'],
+      [999_600, '1M tokens'],
+    ]) {
+      render(left, { speed: { ...activeThreads[0], totalTokens } });
+      assert.match(left.nodes['cp-hud'].innerHTML, new RegExp('\u7d2f\u8ba1 ' + expected.replace('.', '\\.') + '.*\u603b\u8017\u65f6'));
+      assert.match(left.nodes['cp-hud'].innerHTML, new RegExp('\u672c\u5bf9\u8bdd\u7d2f\u8ba1\u4f7f\u7528 ' + expected.replace('.', '\\.') + '\uff0c\u603b\u8017\u65f6'));
+    }
+    render(left);
     activeThreads[0].provisional = true;
     render(left);
     assert.match(left.nodes['cp-hud'].innerHTML, /合计.*~50\.1/);
@@ -2246,12 +2272,15 @@ experimental_bearer_token = "sk-second"
     const recentThreads = ['abc123', 'def456'].map((suffix, i) => ({
       id: '12345678-1234-1234-1234-123456' + suffix, title: 'Finished ' + i,
       firstTokenMs: 600, rate: 150, avg: 80, running: false, completedAt: Date.now() - i,
-      contextWindow: 1000, contextLeft: 350,
+      contextWindow: 1000, contextLeft: 350, model: i ? 'deepseek-flash' : 'gpt-6.3-astra',
+      reasoningEffort: i ? 'max' : 'high',
     }));
     const hud = left.nodes['cp-hud'];
     render(left, { recentThreads });
     assert.match(hud.innerHTML, /50\.1.*2 个生成中.*最近完成 · 2.*Finished 0.*首字 600 ms.*已完成.*Finished 1/s);
     const finished = hud.innerHTML.split('最近完成 · 2')[1];
+    assert.match(finished, /Finished 0.*模型 gpt-6\.3-astra · 思考 high/);
+    assert.match(finished, /Finished 1.*模型 deepseek-flash · 思考 max/);
     assert.strictEqual(finished.match(/stroke-dasharray="65 100"/g).length, 2);
     assert.doesNotMatch(finished, /data-cp-ring|cp-ring-fill|cp-ring-wait/);
     assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
@@ -2783,7 +2812,8 @@ experimental_bearer_token = "sk-second"
       const status = tick('').status;
       assert.ok(status.overlayOk, status.overlayError);
       gatewayOptions.onRequestStart({ threadId: visible, turnId: 'turn-visible', providerId: '__original__',
-        started: 1000, model: 'gpt-6.3-astra', reasoningEffort: 'high' });
+        started: 1000, codexModel: 'gpt-6.3-astra', codexEffort: 'low',
+        model: 'gpt-6.3-astra', reasoningEffort: 'high' });
       gatewayOptions.onRequestMetric({ threadId: visible, turnId: 'turn-visible', providerId: '__original__',
         started: 1000, ended: 3000, outputTokens: 50 });
       const actual = tick(visible).speed;
@@ -2804,6 +2834,8 @@ experimental_bearer_token = "sk-second"
 
       tick(visible);
       tick('', [{ type: 'setDefaultProvider', providerId: 'cfg:demo' }]);
+      assert.strictEqual(tick(visible).speed.model, 'gpt-6.3-astra', 'profile survives a later default-provider change');
+      assert.strictEqual(tick(visible).speed.reasoningEffort, 'high');
       for (const id of [old, visible, archive]) {
         assert.strictEqual(tick(id).bindingProviderId, '__original__');
         assert.strictEqual(route({ session_id: id }).providerId, '__original__');

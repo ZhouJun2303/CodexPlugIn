@@ -69,6 +69,8 @@ class TurnMeter {
     this.totalTokens = 0;
     this._usageTotal = null;
     this._fallbackUsageTotal = 0;
+    this.model = '';
+    this.reasoningEffort = '';
   }
 
   _finalize(at) {
@@ -81,7 +83,22 @@ class TurnMeter {
   }
 
   accept(entry) {
-    if (!entry || entry.type !== 'event_msg' || !entry.payload || typeof entry.payload.type !== 'string') return;
+    if (!entry || !entry.payload || typeof entry.payload !== 'object') return;
+    if (entry.type === 'turn_context') {
+      const p = entry.payload;
+      if (typeof p.model === 'string' && p.model.trim()) this.model = p.model.trim().slice(0, 200);
+      const effort = [p.effort, p.reasoning_effort, p.reasoningEffort, p.model_reasoning_effort]
+        .find(v => typeof v === 'string' && v.trim());
+      if (effort) this.reasoningEffort = effort.trim().slice(0, 200);
+      return;
+    }
+    if (entry.type === 'token_usage_record') {
+      if (!this.model && typeof entry.payload.model === 'string' && entry.payload.model.trim()) {
+        this.model = entry.payload.model.trim().slice(0, 200);
+      }
+      return;
+    }
+    if (entry.type !== 'event_msg' || typeof entry.payload.type !== 'string') return;
     const at = Date.parse(entry.timestamp);
     if (!Number.isFinite(at)) return;
     const p = entry.payload;
@@ -214,6 +231,8 @@ class TurnMeter {
       sampled: this.sampled, trend: this.trend(at),
     };
     return {
+      ...(this.model ? { model: this.model } : {}),
+      ...(this.reasoningEffort ? { reasoningEffort: this.reasoningEffort } : {}),
       ...speed,
       running,
       output: this.output,
@@ -251,9 +270,17 @@ class RequestMeter {
     this.firstTokenMs = null;
     this.firstTokenTrend = [];
     this.live = new Map();
+    this.model = '';
+    this.reasoningEffort = '';
   }
 
-  note(turnId, at, requestId) {
+  note(turnId, at, requestId, profile) {
+    if (profile && typeof profile === 'object') {
+      const model = String(profile.model || profile.codexModel || '').trim().slice(0, 200);
+      const effort = String(profile.reasoningEffort || profile.codexEffort || '').trim().slice(0, 200);
+      this.model = model;
+      this.reasoningEffort = effort;
+    }
     if (this.requestId != null && this.requestId !== requestId) this.live.clear();
     this.requestId = requestId;
     // Keep the last measurement visible until this request produces content.
@@ -322,6 +349,8 @@ class RequestMeter {
     const liveRate = this._liveRate();
     if (liveRate != null) rates.push(liveRate);
     return {
+      ...(this.model ? { model: this.model } : {}),
+      ...(this.reasoningEffort ? { reasoningEffort: this.reasoningEffort } : {}),
       rate: rates.length ? rates[rates.length - 1] : 0,
       avg: this.totalMs > 0 ? this.totalTokens / (this.totalMs / 1000) : 0,
       sampled: rates.length > 0,
@@ -369,7 +398,7 @@ class SpeedMeter {
     const meter = this._requestMeter(sample && sample.threadId);
     if (!meter) return;
     this._removeCompleted(meter.threadId);
-    meter.note(sample.turnId, Number(sample.started) || Date.now(), sample.requestId);
+    meter.note(sample.turnId, Number(sample.started) || Date.now(), sample.requestId, sample);
   }
 
   noteFirstToken({ threadId, requestId, firstTokenMs }) {
@@ -651,7 +680,7 @@ class SpeedMeter {
       } catch (_) { /* ignore malformed line */ }
       return;
     }
-    if (!line.includes('"event_msg"')) return;
+    if (!line.includes('"event_msg"') && !line.includes('"turn_context"') && !line.includes('"token_usage_record"')) return;
     try { session.meter.accept(JSON.parse(line)); } catch (_) { /* ignore malformed line */ }
   }
 

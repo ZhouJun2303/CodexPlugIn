@@ -66,7 +66,23 @@
   }
   function fmtTokens(v) {
     var n = Number(v);
-    return isFinite(n) && n >= 0 ? fmtInt(Math.round(n)) + ' tokens' : '—';
+    if (!isFinite(n) || n < 0) return '—';
+    n = Math.round(n);
+    if (n < 1000) return fmtInt(n) + ' tokens';
+    var units = ['K', 'M', 'B', 'T'];
+    var unit = -1;
+    var value = n;
+    while (value >= 1000 && unit < units.length - 1) {
+      value /= 1000;
+      unit++;
+    }
+    var text = (value >= 100 ? value.toFixed(0) : value.toFixed(1));
+    if (Number(text) >= 1000 && unit < units.length - 1) {
+      value /= 1000;
+      unit++;
+      text = (value >= 100 ? value.toFixed(0) : value.toFixed(1));
+    }
+    return text.replace(/\.0$/, '') + units[unit] + ' tokens';
   }
   function shortId(id) {
     var s = String(id || '');
@@ -676,9 +692,9 @@
     var hasMs = Number.isFinite(sp.totalMs) && sp.totalMs >= 0;
     if (!hasTokens && !hasMs) return '';
     var parts = [];
-    if (hasTokens) parts.push('<span>累计 ' + fmtInt(Math.round(sp.totalTokens)) + ' tokens</span>');
+    if (hasTokens) parts.push('<span>累计 ' + fmtTokens(sp.totalTokens) + '</span>');
     if (hasMs) parts.push('<span>总耗时 ' + fmtDuration(sp.totalMs) + '</span>');
-    var tip = '本对话累计使用 ' + (hasTokens ? fmtInt(Math.round(sp.totalTokens)) + ' tokens' : '未知') +
+    var tip = '本对话累计使用 ' + (hasTokens ? fmtTokens(sp.totalTokens) : '未知') +
       '，总耗时 ' + (hasMs ? fmtDuration(sp.totalMs) : '未知');
     return '<span class="cp-conversation-totals" title="' + esc(tip) + '">' + parts.join('') + '</span>';
   }
@@ -749,6 +765,11 @@
       (provisional ? '~' + fmtRate(sp.rate) + ' tok/s（流式估算，完成后校准）' :
         rate + ' tok/s ' + bands[band].label) + ' · 请求均速 ' + avg + ' tok/s' + totalsTip +
       '\n虚线为请求均速/首字均线，点击定位到对话';
+    var speedNumbers = sp.loading ? '<span class="cp-idle">' + status + '</span>' :
+      sp.running ? '<span class="hud-speed cp-' + band + '">' + (bands[band].symbol ? bands[band].symbol + ' ' : '') +
+        rate + '</span><span class="hud-avg">均 ' + avg + '</span>' :
+      sp.avg > 0 ? '<span class="hud-avg cp-avg-main">均 ' + avg + '</span><span class="cp-idle">' + status + '</span>' :
+      '<span class="cp-idle">' + status + '</span>';
     return '<button class="cp-speed-row" data-cp-action="open-thread" data-id="' + esc(sp.id) +
       '" title="' + esc(tip) + '"' + (current ? ' aria-current="true"' : '') + '>' +
       '<span class="cp-thread-title">' + (current ? tag('当前', 'accent') : '') +
@@ -759,12 +780,11 @@
       (meta ? '<span class="cp-output">· ' + esc(meta) + '</span>' : '') + '</span>' +
       totalsHtml(sp) +
       requestProfileHtml(current ? currentProfile(st) : sp, current) + '</span>' +
-      '<span class="cp-request-stats">' + sparkline(sp, 'cp-line-' + scope + '-' + esc(sp.id)) +
-      latencySparkline(sp, 'cp-lat-' + scope + '-' + esc(sp.id)) +
-      '<span class="cp-latency-label" title="' + latencyTip + '">首字 ' + latency + '</span></span>' +
-      '<span class="cp-rates cp-' + band + '">' + (!sp.running && !sp.loading ? '<span class="cp-idle">' + status :
-      '<span class="hud-speed cp-' + band + '">' + bands[band].symbol + ' ' + rate) +
-      '</span><span class="hud-avg">均 ' + avg + '</span></span></button>';
+      '<span class="cp-request-stats">' +
+      '<span class="cp-speed-chart">' + sparkline(sp, 'cp-line-' + scope + '-' + esc(sp.id)) + '</span>' +
+      '<span class="cp-rates cp-' + band + '">' + speedNumbers + '</span>' +
+      '<span class="cp-latency-chart">' + latencySparkline(sp, 'cp-lat-' + scope + '-' + esc(sp.id)) + '</span>' +
+      '<span class="cp-latency-label" title="' + latencyTip + '">首字 ' + latency + '</span></span></button>';
   }
 
   function liveRows(st, scope) {
