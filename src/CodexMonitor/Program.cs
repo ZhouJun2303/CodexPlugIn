@@ -23,6 +23,7 @@ static class Program
     const uint WsExNoRedirection = 0x00200000;
     const uint WmNcHitTest = 0x0084;
     const uint WmLButtonUp = 0x0202;
+    const uint WmTrayMenu = 0x8002;
     const int HtTransparent = -1;
     const int HtClient = 1;
     const uint SwpNoMove = 0x0002;
@@ -63,12 +64,22 @@ static class Program
     static List<CardLine> _lines = [];
     static long _lastHeartbeat;
     static bool _released;
+    static bool _cardVisible = true;
+    static IntPtr _trayHwnd;
+    static long _trayClickTick;
+    static long _trayMenuTick;
     static int _width = BaseWidth;
     static int _height = HeaderHeight + RowHeight + Pad;
 
     static int Main(string[] args)
     {
-        if (Has(args, "--self-test")) return Card.SelfTest();
+        if (Has(args, "--self-test"))
+        {
+            int card = Card.SelfTest();
+            if (card != 0) return card;
+            if (!ParentAlive(Environment.ProcessId)) return 4;
+            return Tray.SelfTest();
+        }
         if (!TryParent(args, out _parentPid) || !ParentAlive(_parentPid)) return 2;
         _dataDir = ArgValue(args, "--data");
         if (string.IsNullOrWhiteSpace(_dataDir)) _dataDir = DataFiles.DefaultDirectory();
@@ -83,6 +94,7 @@ static class Program
             if (!CreateCardWindow()) return 3;
             PlaceInitial();
             ShowWindow(_hwnd, SwShowNoActivate);
+            if (CreateTrayWindow()) Tray.Add(_trayHwnd);
             Refresh(force: true);
             DataFiles.WriteControl(DataFiles.ControlPath(_dataDir), "external", Environment.ProcessId);
             _lastHeartbeat = Environment.TickCount64;
@@ -98,6 +110,7 @@ static class Program
         }
         finally
         {
+            Tray.Remove(_trayHwnd == IntPtr.Zero ? _hwnd : _trayHwnd);
             Release("codex");
             try { mutex.ReleaseMutex(); } catch (ApplicationException) { /* not owned */ }
         }
@@ -123,7 +136,7 @@ static class Program
     static bool ParentAlive(int pid)
     {
         IntPtr handle = OpenProcess(ProcessQueryLimited, false, (uint)pid);
-        if (handle == IntPtr.Zero) return false;
+        if (handle == IntPtr.Zero) return Marshal.GetLastWin32Error() == 5;
         try
         {
             return GetExitCodeProcess(handle, out uint code) && code == StillActive;
@@ -147,6 +160,15 @@ static class Program
         _hwnd = CreateWindowEx(WsExTopmost | WsExToolWindow | WsExLayered, wc.lpszClassName, "Codex",
             WsPopup, 80, 80, _width, _height, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
         return _hwnd != IntPtr.Zero;
+    }
+
+    static bool CreateTrayWindow()
+    {
+        _trayHwnd = CreateWindowEx(WsExToolWindow, "CodexMonitorCard", "Codex",
+            WsPopup, -32000, -32000, 0, 0, IntPtr.Zero, IntPtr.Zero, GetModuleHandle(null), IntPtr.Zero);
+        if (_trayHwnd == IntPtr.Zero) return false;
+        ShowWindow(_trayHwnd, SwShowNoActivate);
+        return true;
     }
 
     static void PlaceInitial()
@@ -196,7 +218,22 @@ static class Program
         if (!force && visual == _visual) return;
         _visual = visual;
         _lines = lines;
-        Surface.Present(_hwnd, lines, _style, _dpi, ref _width, ref _height);
+        Tray.SetTip(_trayHwnd == IntPtr.Zero ? _hwnd : _trayHwnd, lines.Count == 0 ? "Codex 悬浮监控" : lines[0].Text);
+        if (_cardVisible)
+            Surface.Present(_hwnd, lines, _style, _dpi, ref _width, ref _height);
+    }
+
+    public static void ShowCard()
+    {
+        _cardVisible = true;
+        ShowWindow(_hwnd, SwShowNoActivate);
+        Refresh(force: true);
+    }
+
+    public static void HideCard()
+    {
+        _cardVisible = false;
+        ShowWindow(_hwnd, 0);
     }
 
     static bool Touch(string path, ref long stamp)
@@ -276,6 +313,26 @@ static class Program
             return new IntPtr(HtClient);
         if (point.Y < Surface.HeaderHeight) return new IntPtr(HtCaption);
         return new IntPtr(HtClient);
+    }
+
+    static void OnTray(IntPtr mouse)
+    {
+        int message = mouse.ToInt32() & 0xFFFF;
+        long now = Environment.TickCount64;
+        if (message == 0x0202)
+        {
+            if (now - _trayClickTick < 400) return;
+            _trayClickTick = now;
+            if (_cardVisible) HideCard();
+            else ShowCard();
+        }
+        else if (message is 0x0205 or 0x007B)
+        {
+            if (now - _trayMenuTick < 400) return;
+            _trayMenuTick = now;
+            IntPtr owner = _trayHwnd == IntPtr.Zero ? _hwnd : _trayHwnd;
+            PostMessage(owner, WmTrayMenu, IntPtr.Zero, IntPtr.Zero);
+        }
     }
 
     static void OpenRow(IntPtr packed)
@@ -370,6 +427,12 @@ static class Program
             case WmLButtonUp:
                 OpenRow(lParam);
                 return IntPtr.Zero;
+            case Tray.CallbackMessage:
+                OnTray(lParam);
+                return IntPtr.Zero;
+            case WmTrayMenu:
+                Tray.ShowMenu(hwnd, _cardVisible);
+                return IntPtr.Zero;
             case WmExitSizeMove:
                 Clamp();
                 SavePosition();
@@ -383,6 +446,9 @@ static class Program
                 else Heartbeat();
                 return IntPtr.Zero;
             case WmDestroy:
+                if (hwnd != _hwnd) return IntPtr.Zero;
+                Tray.Remove(_trayHwnd == IntPtr.Zero ? hwnd : _trayHwnd);
+                if (_trayHwnd != IntPtr.Zero) DestroyWindow(_trayHwnd);
                 Surface.Release();
                 Release("codex");
                 PostQuitMessage(0);
@@ -460,7 +526,7 @@ static class Program
     }
 
     [DllImport("kernel32")] static extern IntPtr GetModuleHandle(string? name);
-    [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32")] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
     [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("user32")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
@@ -486,6 +552,7 @@ static class Program
     [DllImport("user32")] static extern bool TranslateMessage(ref Msg message);
     [DllImport("user32")] static extern IntPtr DispatchMessage(ref Msg message);
     [DllImport("user32")] static extern void PostQuitMessage(int code);
+    [DllImport("user32")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32")] static extern IntPtr DefWindowProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32")] static extern IntPtr BeginPaint(IntPtr hwnd, ref PaintStruct ps);
     [DllImport("user32")] static extern bool EndPaint(IntPtr hwnd, ref PaintStruct ps);

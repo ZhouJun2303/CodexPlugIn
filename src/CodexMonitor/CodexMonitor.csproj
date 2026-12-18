@@ -19,6 +19,7 @@
     <StripSymbols>true</StripSymbols>
     <DebuggerSupport>false</DebuggerSupport>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\CodexPlugIn.App\Assets\app.ico</ApplicationIcon>
   </PropertyGroup>
 
 </Project>
