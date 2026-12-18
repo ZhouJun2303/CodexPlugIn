@@ -57,6 +57,7 @@ function start() {
   const configFile = path.join(codexHome, 'config.toml');
   const authFile = path.join(codexHome, 'auth.json');
   const originalBackupFile = path.join(dataDir, 'original-config.toml');
+  const pendingConfigBackupFile = path.join(dataDir, 'original-config.next.toml');
   const overlayStateFile = path.join(dataDir, 'overlay-state.json');
   const monitorControlFile = path.join(util.DATA_DIR, 'monitor-control.json');
   const monitorUiFile = path.join(util.DATA_DIR, 'monitor-ui.json');
@@ -75,6 +76,8 @@ function start() {
   };
   const seenThreads = new Set();
   const retiredTurns = new Map();
+  const MAX_RETIRED_TURNS = 32;
+  const MAX_RETIRED_THREADS = 512;
   const requestProfiles = new Map();
 
   let store = null;
@@ -90,6 +93,7 @@ function start() {
   let uiHooks = null;
   let monitorPublisher = null;
   let desktopChild = null;
+  let desktopControlActive = false;
   let desktopTimer = null;
   let desktopMissingNoted = false;
   let commandWatcher = null;
@@ -144,6 +148,7 @@ function start() {
   function applyConfigOverlay(reason, raw = readConfigRaw()) {
     let baseText;
     let existed;
+    let priorDescriptor = null;
     if (raw !== null && overlay.hasManagedSection(raw)) {
       const previous = util.readJson(overlayStateFile, {});
       if (!previous.appliedHash || typeof previous.existed !== 'boolean')
@@ -153,14 +158,57 @@ function start() {
         catch (err) { if (err.code === 'ESRCH') previous.pid = null; }
         if (previous.pid) throw new Error('该配置目录正由另一个实例使用');
       }
-      existed = previous.existed;
-      baseText = existed ? util.readText(originalBackupFile) : '';
-      if (baseText === null || util.sha256Hex(baseText) !== previous.originalHash)
-        throw new Error('原始配置备份损坏，未接管');
-      if (lastAppliedText !== null && (previous.appliedHash !== util.sha256Hex(lastAppliedText) ||
-          baseText !== originalConfigText)) throw new Error('配置恢复记录已变化，未接管');
-      baseText = overlay.recoverOverlay(raw, baseText, previous.appliedHash);
-      existed = existed || baseText.length > 0;
+      const candidates = [];
+      if (previous.pending && typeof previous.pending === 'object' &&
+          previous.pending.appliedHash && typeof previous.pending.existed === 'boolean') {
+        candidates.push({
+          existed: previous.pending.existed,
+          originalHash: previous.pending.originalHash,
+          appliedHash: previous.pending.appliedHash,
+          backupFile: pendingConfigBackupFile,
+          pending: true,
+        });
+      }
+      candidates.push({
+        existed: previous.existed,
+        originalHash: previous.originalHash,
+        appliedHash: previous.appliedHash,
+        backupFile: originalBackupFile,
+        pending: false,
+      });
+      let chosen = null;
+      let lastError = null;
+      for (const candidate of candidates) {
+        try {
+          if (!candidate.originalHash || typeof candidate.originalHash !== 'string')
+            throw new Error('配置恢复记录无效，未接管');
+          const backupText = candidate.existed ? util.readText(candidate.backupFile) : '';
+          if (backupText === null || util.sha256Hex(backupText) !== candidate.originalHash)
+            throw new Error('原始配置备份损坏，未接管');
+          if (lastAppliedText !== null && (candidate.appliedHash !== util.sha256Hex(lastAppliedText) ||
+              backupText !== originalConfigText)) throw new Error('配置恢复记录已变化，未接管');
+          const recovered = overlay.recoverOverlay(raw, backupText, candidate.appliedHash);
+          chosen = { candidate, baseText: recovered, backupText };
+          break;
+        } catch (e) { lastError = e; }
+      }
+      if (!chosen) throw lastError || new Error('配置已变化或存在旧版接管记录，请先恢复');
+      baseText = chosen.baseText;
+      existed = chosen.candidate.existed || baseText.length > 0;
+      if (chosen.candidate.pending) {
+        // Finish an interrupted apply before staging the next transaction.
+        if (chosen.candidate.existed) util.writeTextAtomic(originalBackupFile, chosen.backupText);
+        util.writeJsonAtomic(overlayStateFile, {
+          existed: chosen.candidate.existed, modelProvider: previous.modelProvider, at: Date.now(), pid: process.pid,
+          originalHash: chosen.candidate.originalHash, appliedHash: chosen.candidate.appliedHash,
+        });
+        try { fs.unlinkSync(pendingConfigBackupFile); } catch (_) { /* ignore */ }
+      }
+      priorDescriptor = {
+        existed: chosen.candidate.existed,
+        originalHash: chosen.candidate.originalHash,
+        appliedHash: chosen.candidate.appliedHash,
+      };
     } else if (raw === null) {
       baseText = '';
       existed = false;
@@ -186,13 +234,44 @@ function start() {
       util.log('warning: original api_key provider has no resolvable key');
     }
     if (readConfigRaw() !== raw) throw new Error('接管时配置已变化');
-    if (existed) util.writeTextAtomic(originalBackupFile, baseText);
-    util.writeJsonAtomic(overlayStateFile, { existed, modelProvider: analysis.modelProvider, at: Date.now(),
-      pid: process.pid, originalHash: util.sha256Hex(baseText), appliedHash: util.sha256Hex(next) });
-    if (next !== raw) writeConfigAtomically(next);
-    originalConfigText = baseText;
-    originalConfigExisted = existed;
-    lastAppliedText = next;
+    const nextDescriptor = {
+      existed,
+      originalHash: util.sha256Hex(baseText),
+      appliedHash: util.sha256Hex(next),
+    };
+    const modelProvider = analysis.modelProvider;
+    if (priorDescriptor) {
+      // Keep the old committed record valid while staging the new one, so a
+      // crash before or after config.toml is written can recover either side.
+      if (nextDescriptor.existed) util.writeTextAtomic(pendingConfigBackupFile, baseText);
+      else { try { fs.unlinkSync(pendingConfigBackupFile); } catch (_) { /* ignore */ } }
+      util.writeJsonAtomic(overlayStateFile, {
+        existed: priorDescriptor.existed, modelProvider, at: Date.now(), pid: process.pid,
+        originalHash: priorDescriptor.originalHash, appliedHash: priorDescriptor.appliedHash,
+        pending: nextDescriptor,
+      });
+      if (next !== raw) writeConfigAtomically(next);
+      originalConfigText = baseText;
+      originalConfigExisted = existed;
+      lastAppliedText = next;
+      if (nextDescriptor.existed) util.writeTextAtomic(originalBackupFile, baseText);
+      util.writeJsonAtomic(overlayStateFile, {
+        existed, modelProvider, at: Date.now(), pid: process.pid,
+        originalHash: nextDescriptor.originalHash, appliedHash: nextDescriptor.appliedHash,
+      });
+      try { fs.unlinkSync(pendingConfigBackupFile); } catch (_) { /* ignore */ }
+    } else {
+      try { fs.unlinkSync(pendingConfigBackupFile); } catch (_) { /* ignore */ }
+      if (nextDescriptor.existed) util.writeTextAtomic(originalBackupFile, baseText);
+      util.writeJsonAtomic(overlayStateFile, {
+        existed, modelProvider, at: Date.now(), pid: process.pid,
+        originalHash: nextDescriptor.originalHash, appliedHash: nextDescriptor.appliedHash,
+      });
+      if (next !== raw) writeConfigAtomically(next);
+      originalConfigText = baseText;
+      originalConfigExisted = existed;
+      lastAppliedText = next;
+    }
     const config = parsed.value;
     const profile = config.profiles?.[config.profile];
     state.codexDefaults = {
@@ -253,6 +332,24 @@ function start() {
 
   // ---------- gateway ----------
 
+  function retireTurn(thread, turnId) {
+    if (!thread || !turnId) return;
+    let turns = retiredTurns.get(thread);
+    if (turns) {
+      retiredTurns.delete(thread);
+    } else {
+      if (retiredTurns.size >= MAX_RETIRED_THREADS) retiredTurns.delete(retiredTurns.keys().next().value);
+      turns = new Set();
+    }
+    retiredTurns.set(thread, turns);
+    turns.add(String(turnId));
+    if (turns.size > MAX_RETIRED_TURNS) turns.delete(turns.values().next().value);
+  }
+
+  function isRetiredTurn(thread, turnId) {
+    return !!(turnId && retiredTurns.get(thread)?.has(String(turnId)));
+  }
+
   function resolveRoute(headers, request) {
     const s = ensureStore();
     const route = router.resolveRoute(s, headers, request, identities, (source, turnId) => {
@@ -262,7 +359,7 @@ function start() {
         util.log('subtask route', 'thread=' + source, 'owner=' + thread);
       }
       applyPendingSwitch(thread, true);
-      if (turnId && turnId === retiredTurns.get(thread)) {
+      if (isRetiredTurn(thread, turnId)) {
         throw Object.assign(new Error('已停止的旧轮次不能重试到新供应商'), { status: 409 });
       }
       return thread;
@@ -281,6 +378,7 @@ function start() {
     onRequestStart(info) {
       if (!info || !UUID_RE.test(info.threadId)) return;
       if (speed) speed.noteRequest(info);
+      requestProfiles.delete(info.threadId);
       requestProfiles.set(info.threadId, {
         providerId: info.providerId,
         codex: { model: info.codexModel, reasoningEffort: info.codexEffort },
@@ -288,6 +386,7 @@ function start() {
         reasoningEffort: String(info.reasoningEffort || '').slice(0, 200),
         deepseek: !!info.deepseek,
       });
+      if (requestProfiles.size > 512) requestProfiles.delete(requestProfiles.keys().next().value);
     },
     onFirstToken(info) {
       speed.noteFirstToken(info);
@@ -316,22 +415,20 @@ function start() {
     const providerReady = !!change && !(meter.running && meter.turnId === change.turnId);
     const effortReady = !!effortChange && !(meter.running && meter.turnId === effortChange.turnId);
     if (!providerReady && !effortReady) return;
+    if (effortReady) {
+      const effort = store.applyPendingEffort(thread);
+      util.log('DeepSeek effort activated', 'thread=' + thread, 'effort=' + effort);
+      setNotice('对话 ' + thread.slice(0, 8) + ' 的 DeepSeek 思考强度已设为 ' + effort);
+    }
+    if (!providerReady) return;
     if (gateway.activeThreads().includes(thread)) {
       if (routing) throw Object.assign(new Error('上一轮请求尚未关闭，请稍后重试'), { status: 503 });
       return;
     }
-    if (providerReady) {
-      store.bindThread(thread, change.providerId);
-      retiredTurns.set(thread, change.turnId);
-      util.log('binding activated', 'thread=' + thread, 'provider=' + change.providerId);
-      setNotice('对话 ' + thread.slice(0, 8) + ' 已切换到「' + providerName(change.providerId) + '」');
-    }
-    if (effortReady) {
-      const effort = store.applyPendingEffort(thread);
-      retiredTurns.set(thread, effortChange.turnId);
-      util.log('DeepSeek effort activated', 'thread=' + thread, 'effort=' + effort);
-      setNotice('对话 ' + thread.slice(0, 8) + ' 的 DeepSeek 思考强度已设为 ' + effort);
-    }
+    store.bindThread(thread, change.providerId);
+    retireTurn(thread, change.turnId);
+    util.log('binding activated', 'thread=' + thread, 'provider=' + change.providerId);
+    setNotice('对话 ' + thread.slice(0, 8) + ' 已切换到「' + providerName(change.providerId) + '」');
   }
 
   // ---------- UI / state ----------
@@ -430,19 +527,27 @@ function start() {
       speeds[currentId] = history.summary(currentId, speed.historyFiles.get(currentId));
     }
     const active = Object.entries(speeds)
-      .filter(([, stats]) => stats && stats.running)
-      .slice(0, 12)
+      .filter(([, stats]) => stats && stats.running);
+    const summary = {
+      runningCount: active.length,
+      totalRate: active.reduce((sum, [, stats]) => {
+        if (stats.sampled === false) return sum;
+        const rate = Number(stats.rate);
+        return sum + (Number.isFinite(rate) ? Math.max(0, rate) : 0);
+      }, 0),
+    };
+    const activeRows = active.slice(0, 12)
       .map(([id, stats]) => ({ id, stats }));
     const settings = store?.settings || { hudVisible: true, entrySpeedVisible: true, recentVisible: true, recentCount: 2 };
     const recentVisible = settings.recentVisible !== false;
     const recentCount = Math.max(1, Math.min(5, Number(settings.recentCount) || 2));
     const recent = recentVisible ? speed.recentCompleted(currentId, speeds, recentCount).map((stats) => ({ id: stats.id, stats })) : [];
-    if (currentId || active.length || recent.length) history.refreshNames(now);
+    if (currentId || activeRows.length || recent.length) history.refreshNames(now);
     const view = store ? ccswitch.providerView(store, state.ccPreview, currentId) : null;
     const defaultProviderId = view?.defaultProviderId || ORIGINAL_ID;
     const providers = publicProviders(view);
 
-    const activeThreads = active.map(({ id, stats }) => ({
+    const activeThreads = activeRows.map(({ id, stats }) => ({
       id, title: history.names.get(id) || '', ...conversationStats(id, stats, view),
     }));
     const recentThreads = recent.map(({ id, stats }) => ({
@@ -516,9 +621,9 @@ function start() {
         provider?.name || '', requestStats));
     };
     if (currentId) addRow(currentId, speeds[currentId] || { sampled: false });
-    for (const { id, stats } of active) addRow(id, stats);
+    for (const { id, stats } of activeRows) addRow(id, stats);
     for (const { id, stats } of recent) addRow(id, stats);
-    return monitorBridge.snapshot({ now, rows, codexHome, currentThreadId: currentId, hud });
+    return monitorBridge.snapshot({ now, rows, codexHome, currentThreadId: currentId, hud, summary });
   }
 
   function buildState(entry) {
@@ -689,7 +794,7 @@ function start() {
           setNotice('已取消待切换，当前使用「' + providerName(s.getBinding(thread)) + '」');
           break;
         }
-        if (meter?.turnId && priorProvider !== s.getBinding(thread)) retiredTurns.set(thread, meter.turnId);
+        if (meter?.turnId && priorProvider !== s.getBinding(thread)) retireTurn(thread, meter.turnId);
         util.log('binding saved', 'thread=' + thread, 'provider=' + s.getBinding(thread));
         setNotice(`当前对话已切换到「${providerName(s.getBinding(thread))}」`);
         break;
@@ -832,13 +937,19 @@ function start() {
     if (!store) return;
     if (store.settings.desktopMonitor !== true) {
       desktopMissingNoted = false;
-      if (desktopChild) {
+      if (desktopChild || desktopControlActive || monitorBridge.externalActive(monitorControlFile, Date.now())) {
         desktopMonitor.stop(desktopChild, monitorControlFile);
         desktopChild = null;
+        desktopControlActive = false;
       }
       return;
     }
-    if (desktopMonitor.alive(desktopChild)) return;
+    if (!desktopMonitor.alive(desktopChild)) desktopChild = null;
+    if (desktopChild) { desktopControlActive = true; return; }
+    if (monitorBridge.externalActive(monitorControlFile, Date.now())) {
+      desktopControlActive = true;
+      return;
+    }
     const exe = desktopMonitor.resolveExe({
       env: process.env,
       dataDir: util.DATA_DIR,
@@ -860,6 +971,7 @@ function start() {
       dataDir: util.DATA_DIR,
       spawn,
     });
+    desktopControlActive = !!desktopChild;
   }
 
   if (typeof setInterval === 'function') {
@@ -925,9 +1037,10 @@ function start() {
       try { commandWatcher.close(); } catch (_) { /* already closed */ }
       commandWatcher = null;
     }
-    if (desktopChild) {
+    if (desktopChild || desktopControlActive || store?.settings?.desktopMonitor === true) {
       desktopMonitor.stop(desktopChild, monitorControlFile);
       desktopChild = null;
+      desktopControlActive = false;
     }
     clearTimeout(configTimer);
     if (watcher) watcher.close();

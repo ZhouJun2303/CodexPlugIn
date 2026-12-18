@@ -24,7 +24,18 @@ internal static class MonitorInstall
             Directory.CreateDirectory(destDir);
             string dest = Path.Combine(destDir, "CodexMonitor.exe");
             if (!SamePath(source, dest))
-                File.Copy(source, dest, overwrite: true);
+            {
+                string temp = dest + ".tmp-" + Environment.ProcessId + "-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    File.Copy(source, temp, overwrite: true);
+                    File.Move(temp, dest, overwrite: true);
+                }
+                finally
+                {
+                    try { if (File.Exists(temp)) File.Delete(temp); } catch { /* best effort */ }
+                }
+            }
             if (restarted)
                 Relaunch(dest, destDir);
             long size = new FileInfo(dest).Length;
@@ -154,9 +165,16 @@ internal static class MonitorInstall
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodexPlugIn");
         Directory.CreateDirectory(dir);
         string dest = Path.Combine(dir, "CodexMonitor.exe");
-        string temp = dest + ".tmp-" + Environment.ProcessId;
-        using (var file = File.Create(temp)) stream.CopyTo(file);
-        File.Move(temp, dest, true);
+        string temp = dest + ".tmp-" + Environment.ProcessId + "-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            using (var file = File.Create(temp)) stream.CopyTo(file);
+            File.Move(temp, dest, true);
+        }
+        finally
+        {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch { /* best effort */ }
+        }
         return dest;
     }
 

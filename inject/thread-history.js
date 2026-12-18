@@ -49,30 +49,87 @@ class ThreadHistory {
     this.summaries = new Map();
     this.loading = 0;
     this.lastCheck = -Infinity;
+    this.stamp = '';
+    this.ino = null;
+    this.mtimeMs = 0;
+    this.offset = 0;
+    this.pending = Buffer.alloc(0);
+    this.refreshing = null;
   }
 
-  refreshNames(now) {
-    if (now - this.lastCheck < 3000) return;
-    this.lastCheck = now;
-    const file = path.join(this.speed.codexHome, 'session_index.jsonl');
+  _acceptNameLine(names, rawLine) {
+    if (!rawLine.length) return;
     try {
-      const stat = fs.statSync(file);
-      const stamp = [stat.ino, stat.mtimeMs, stat.size].join(':');
-      if (stamp === this.stamp) return;
-      const names = new Map();
-      for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-        if (!line) continue;
-        try {
-          const row = JSON.parse(line);
-          const id = canonicalThreadId(row.id);
-          if (id && typeof row.thread_name === 'string') {
-            names.set(id, row.thread_name.trim().slice(0, 160));
-          }
-        } catch { /* Skip partial records. */ }
+      const row = JSON.parse(rawLine.toString('utf8'));
+      const id = canonicalThreadId(row.id);
+      if (id && typeof row.thread_name === 'string') {
+        names.set(id, row.thread_name.trim().slice(0, 160));
       }
-      this.names = names;
+    } catch { /* Skip partial records. */ }
+  }
+
+  refreshNames(now = Date.now()) {
+    if (now - this.lastCheck < 3000) return this.refreshing || Promise.resolve(false);
+    if (this.refreshing) return this.refreshing;
+    this.lastCheck = now;
+    this.refreshing = this._refreshNames().finally(() => { this.refreshing = null; });
+    return this.refreshing;
+  }
+
+  async _refreshNames() {
+    const file = path.join(this.speed.codexHome, 'session_index.jsonl');
+    let stat;
+    try { stat = await fs.promises.stat(file); } catch { return false; }
+    const stamp = [stat.ino, stat.mtimeMs, stat.size].join(':');
+    if (stamp === this.stamp) return false;
+    const reset = this.ino === null || stat.ino !== this.ino || stat.size < this.offset ||
+      (stat.size === this.offset && this.mtimeMs !== stat.mtimeMs);
+    let parsed = new Map();
+    let pending = reset ? Buffer.alloc(0) : this.pending;
+    let offset = reset ? 0 : this.offset;
+    let skipLine = false;
+    let handle = null;
+    try {
+      handle = await fs.promises.open(file, 'r');
+      const chunk = Buffer.allocUnsafe(128 * 1024);
+      while (offset < stat.size) {
+        const length = Math.min(chunk.length, stat.size - offset);
+        const { bytesRead } = await handle.read(chunk, 0, length, offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+        let data = chunk.subarray(0, bytesRead);
+        if (skipLine) {
+          const nl = data.indexOf(10);
+          if (nl < 0) continue;
+          skipLine = false;
+          data = data.subarray(nl + 1);
+        }
+        const combined = pending.length ? Buffer.concat([pending, data]) : data;
+        let start = 0;
+        let newline;
+        while ((newline = combined.indexOf(10, start)) >= 0) {
+          this._acceptNameLine(parsed, combined.subarray(start, newline));
+          start = newline + 1;
+        }
+        pending = start < combined.length ? Buffer.from(combined.subarray(start)) : Buffer.alloc(0);
+        if (pending.length > 1024 * 1024) {
+          pending = Buffer.alloc(0);
+          skipLine = true;
+        }
+      }
+      if (reset) this.names = parsed;
+      else for (const [id, name] of parsed) this.names.set(id, name);
+      this.pending = pending;
+      this.offset = offset;
+      this.ino = stat.ino;
+      this.mtimeMs = stat.mtimeMs;
       this.stamp = stamp;
-    } catch { /* The title index is optional. */ }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (handle) { try { await handle.close(); } catch (_) { /* ignore */ } }
+    }
   }
 
   summary(id, file) {

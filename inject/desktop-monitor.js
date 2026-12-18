@@ -28,12 +28,13 @@ function start({ exe, parentPid, dataDir, spawn } = {}) {
   }
   try {
     if (child && typeof child.unref === 'function') child.unref();
+    if (child && typeof child.on === 'function') child.on('error', () => { /* handled by alive/restart loop */ });
   } catch (_) { /* a live child still counts if unref fails */ }
   return child;
 }
 
 function alive(child) {
-  return !!child && child.exitCode === null && child.killed !== true;
+  return !!child && child.exitCode === null && child.signalCode == null && child.killed !== true;
 }
 
 const THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

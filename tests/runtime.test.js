@@ -2129,7 +2129,7 @@ experimental_bearer_token = "sk-second"
         if (!i) fs.writeFileSync(file + '.zst', zstdCompressSync(text));
         else fs.writeFileSync(file, text);
       });
-      history.refreshNames(now);
+      await history.refreshNames(now);
       const guardian = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
       meter.acceptLine({}, JSON.stringify({ type: 'session_meta', payload: { id: guardian, thread_source: 'guardian_review' } }));
       assert.ok(meter.guardianThreads.has(guardian));
@@ -2152,7 +2152,7 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(summary.trend.at(-1), 5);
       assert.strictEqual(summary.contextLeft, 200);
       assert.strictEqual(summary.cacheHit, 0.6);
-      assert.strictEqual(summary.totalTokens, 300);
+      assert.strictEqual(summary.totalTokens, 100, 'last-only fallback adds output tokens without repeating shared input');
       assert.strictEqual(summary.totalMs, 20000);
       assert.strictEqual(summary.model, 'gpt-6.3-astra');
       assert.strictEqual(summary.reasoningEffort, 'xhigh');
@@ -2675,8 +2675,8 @@ experimental_bearer_token = "sk-second"
       prefs: { hudVisible: true },
       monitor: { external: true, prefs: { showProgressBars: true, progressOpacity: 0.75, progressHeight: 10 } },
     });
-    assert.strictEqual(left.nodes['cp-hud'].hidden, false, 'desktop monitor does not hide the in-Codex card');
-    assert.strictEqual(left.nodes['cp-quick'].hidden, false);
+    assert.strictEqual(left.nodes['cp-hud'].hidden, true, 'desktop monitor hides the in-Codex card');
+    assert.strictEqual(left.nodes['cp-quick'].hidden, true);
     assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context-progress" style="height:10px;opacity:0\.75;color:/);
   });
 
@@ -3569,6 +3569,307 @@ experimental_bearer_token = "sk-second"
       app.emit('will-quit');
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+
+  await test('reasoning/gateway: fallback mapping, effective model and dormant DeepSeek model isolation', async () => {
+    const choose = reasoningPolicy.chooseDeepSeekEffort;
+    assert.strictEqual(choose({ fallback: 'minimal' }), 'low');
+    assert.strictEqual(choose({ fallback: 'medium' }), 'high');
+    assert.strictEqual(choose({ fallback: 'xhigh' }), 'high');
+    assert.strictEqual(choose({ fallback: 'ultra' }), 'max');
+    assert.strictEqual(choose({ fallback: 'persistent' }), 'high');
+    assert.strictEqual(choose({ model: 'gpt-6.3-astra' }), 'high');
+    assert.strictEqual(choose({}), 'high');
+
+    const received = [];
+    const starts = [];
+    const upstream = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => body += c);
+      req.on('end', () => {
+        received.push({ headers: req.headers, body });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"output":[]}');
+      });
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const baseUrl = `http://127.0.0.1:${upstream.address().port}`;
+    const threadId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const gw = createGateway({
+      port: 0, token: 'tok',
+      resolveRoute: (headers) => ({
+        threadId, turnId: 'turn', providerId: headers['x-mode'] === 'override' ? 'override' : 'dormant',
+        provider: headers['x-mode'] === 'override'
+          ? { name: 'DeepSeek Override', kind: 'forward', baseUrl, followCodex: false,
+              model: 'gpt-6.3-astra', reasoningEffort: '' }
+          : { name: 'Relay', kind: 'forward', baseUrl, followCodex: true,
+              model: 'deepseek-flash', reasoningEffort: 'max' },
+      }),
+      onRequestStart: (info) => starts.push(info),
+    });
+    try {
+      const { port } = await gw.start();
+      const call = (mode, body) => new Promise((resolve, reject) => {
+        const payload = JSON.stringify(body);
+        const req = http.request({ host: '127.0.0.1', port, path: '/tok/responses', method: 'POST', headers: {
+          'content-type': 'application/json', 'content-length': Buffer.byteLength(payload), 'x-mode': mode,
+        } }, (res) => { res.resume(); res.on('end', resolve); });
+        req.on('error', reject); req.end(payload);
+      });
+      const dormant = { model: 'gpt-6.3-astra', input: 'hi', reasoning: { effort: 'low' } };
+      await call('dormant', dormant);
+      assert.strictEqual(received[0].body, JSON.stringify(dormant), 'follow mode forwards unchanged despite saved model');
+      assert.notStrictEqual(received[0].headers['accept-encoding'], 'identity');
+      assert.strictEqual(starts[0].deepseek, false, 'dormant model override must not enable DeepSeek repair');
+      assert.strictEqual(starts[0].model, 'gpt-6.3-astra');
+
+      await call('override', { model: 'gpt-6.2-sol', input: 'hi' });
+      const overridden = JSON.parse(received[1].body);
+      assert.strictEqual(overridden.model, 'gpt-6.3-astra');
+      assert.strictEqual(overridden.reasoning.effort, 'high', 'default effort follows the effective provider model');
+    } finally {
+      await gw.stop();
+      await new Promise((r) => upstream.close(r));
+    }
+  });
+
+  await test('speed: fallback totals, rollback, aborted turns, cancellation and bounded maps', () => {
+    const t0 = Date.parse('2026-12-16T10:00:00Z');
+    const ev = (m, type, extra, ms) => m.accept({
+      timestamp: new Date(t0 + ms).toISOString(), type: 'event_msg',
+      payload: Object.assign({ type, turn_id: 't' }, extra || {}),
+    });
+
+    const repeated = new TurnMeter('t1');
+    ev(repeated, 'task_started', {}, 0);
+    ev(repeated, 'token_count', { info: { total_token_usage: { output_tokens: 100 } } }, 1000);
+    ev(repeated, 'token_count', { info: { last_token_usage: { output_tokens: 40 } } }, 2000);
+    ev(repeated, 'token_count', { info: { total_token_usage: { output_tokens: 140 } } }, 3000);
+    assert.strictEqual(repeated.output, 140, 'cumulative return replaces the provisional last-only delta');
+    ev(repeated, 'token_count', { info: { total_token_usage: { output_tokens: 50 } } }, 4000);
+    assert.strictEqual(repeated.output, 190, 'shrinking cumulative starts a new segment without losing its delta');
+    ev(repeated, 'token_count', { info: { total_token_usage: { output_tokens: 70 } } }, 5000);
+    assert.strictEqual(repeated.output, 210);
+
+    const totals = new TurnMeter('t2');
+    ev(totals, 'task_started', {}, 0);
+    ev(totals, 'token_count', { info: { last_token_usage: { input_tokens: 200, output_tokens: 10, total_tokens: 210 } } }, 1000);
+    ev(totals, 'token_count', { info: { last_token_usage: { input_tokens: 200, output_tokens: 20, total_tokens: 220 } } }, 2000);
+    assert.strictEqual(totals.counters(t0 + 2000).totalTokens, 30, 'last-only fallback avoids repeating shared input');
+    ev(totals, 'token_count', { info: { total_token_usage: { input_tokens: 400, output_tokens: 50, total_tokens: 450 } } }, 3000);
+    assert.strictEqual(totals.counters(t0 + 3000).totalTokens, 450, 'cumulative total reconciles prior fallback samples');
+
+    const rollback = new TurnMeter('t3');
+    ev(rollback, 'task_started', {}, 0);
+    ev(rollback, 'token_count', { info: { total_token_usage: { output_tokens: 100 } } }, 5000);
+    ev(rollback, 'token_count', { info: { total_token_usage: { output_tokens: 150 } } }, 1000);
+    assert.strictEqual(rollback.output, 150, 'tokens from a clock-rollback record are still counted');
+    assert.strictEqual(rollback.lastEvent, t0 + 5000);
+    ev(rollback, 'token_count', { info: { total_token_usage: { output_tokens: 200 } } }, 6000);
+    assert.strictEqual(rollback.output, 200);
+    assert.ok(Number.isFinite(rollback.rate(t0 + 6000)) && rollback.rate(t0 + 6000) >= 0);
+
+    const average = new TurnMeter('t4');
+    ev(average, 'task_started', { turn_id: 'a' }, 0);
+    ev(average, 'token_count', { turn_id: 'a', info: { total_token_usage: { output_tokens: 50 } } }, 1000);
+    ev(average, 'task_complete', { turn_id: 'a' }, 5000);
+    ev(average, 'task_started', { turn_id: 'b' }, 10000);
+    ev(average, 'turn_aborted', { turn_id: 'b' }, 15000);
+    assert.strictEqual(average.average(t0 + 20000), 10, 'zero-output aborted turns do not lower the average');
+
+    const threadId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const speed = new SpeedMeter('');
+    speed.noteRequest({ threadId, turnId: 'a', requestId: 1, started: 1000 });
+    speed.noteFirstToken({ threadId, requestId: 1, firstTokenMs: 300 });
+    speed.acceptRequest({ threadId, turnId: 'a', requestId: 1, started: 1000, ended: 2000, outputTokens: 10 });
+    speed.noteRequest({ threadId, turnId: 'b', requestId: 2, started: 2000 });
+    speed.noteFirstToken({ threadId, requestId: 2, firstTokenMs: 500 });
+    assert.strictEqual(speed.noteRequestProgress({ threadId, turnId: 'b', requestId: 2, started: 2000, ended: 2200, tokens: 5 }), true);
+    assert.strictEqual(speed.snapshot(2200, threadId)[threadId].provisional, true);
+    assert.strictEqual(speed.noteRequestProgress({ threadId, requestId: 2, cancelled: true }), true);
+    const cancelled = speed.snapshot(2200, threadId)[threadId];
+    assert.strictEqual(cancelled.provisional, false, 'cancelled request provisional speed is removed');
+    assert.strictEqual(cancelled.firstTokenMs, 300, 'cancelled request first-token sample is removed');
+    assert.deepStrictEqual(cancelled.firstTokenTrend, [300]);
+    assert.strictEqual(speed.requestMeters.get(threadId).awaitingFirstToken, false);
+
+    for (let i = 0; i < 300; i++) {
+      const id = '00000000-0000-4000-8000-' + i.toString(16).padStart(12, '0');
+      speed.noteRequest({ threadId: id, turnId: 'x', requestId: i + 1, started: Date.now() });
+    }
+    assert.ok(speed.requestMeters.size <= 256, 'request meters stay bounded');
+    assert.ok(speed.requestMeters.size > 0);
+    for (let i = 0; i < 1100; i++) {
+      const id = '11111111-0000-4000-8000-' + i.toString(16).padStart(12, '0');
+      speed.acceptLine({}, JSON.stringify({ type: 'session_meta', payload: { id, thread_source: 'guardian_review' } }));
+    }
+    assert.ok(speed.guardianThreads.size <= 1024, 'guardian thread set stays bounded');
+
+    const dir = tmpDir('owner-nested');
+    try {
+      const nested = new SpeedMeter(dir);
+      const folder = nested._folders(Date.now())[0];
+      fs.mkdirSync(folder, { recursive: true });
+      const top = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const mid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      const child = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+      const writeRollout = (id, meta) => fs.writeFileSync(
+        path.join(folder, 'rollout-test-' + id + '.jsonl'), JSON.stringify({ type: 'session_meta', payload: meta }) + '\n');
+      writeRollout(top, { id: top });
+      writeRollout(mid, { id: mid, parent_thread_id: top, source: { subagent: { other: 'worker' } } });
+      writeRollout(child, { id: child, parent_thread_id: mid, source: { subagent: { other: 'worker' } } });
+      assert.strictEqual(nested.ownerOf(child), top, 'nested and legacy parent-only subtasks inherit the root owner');
+      assert.strictEqual(nested.snapshot(Date.now(), child)[child].ownerId, top);
+      nested.stop();
+      assert.strictEqual(nested.requestMeters.size, 0);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await test('monitor/thread-history: locked preferences, async publisher and chunked index reads', async () => {
+    const { ThreadHistory } = require('../inject/thread-history');
+    const dir = tmpDir('monitor-prefs-lock');
+    try {
+      const file = path.join(dir, 'monitor-ui.json');
+      fs.writeFileSync(file, JSON.stringify({ left: 123, top: 45, showProgressBars: false, custom: 'keep' }));
+      monitor.writeUiPrefs(file, { progressOpacity: 0.8 });
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.strictEqual(saved.left, 123);
+      assert.strictEqual(saved.top, 45);
+      assert.strictEqual(saved.custom, 'keep');
+      assert.strictEqual(saved.progressOpacity, 0.8);
+      assert.strictEqual(fs.existsSync(file + '.lock'), false);
+      assert.ok(!fs.readdirSync(dir).some((name) => name.includes('.tmp-')));
+
+      fs.writeFileSync(file, '{');
+      assert.throws(() => monitor.writeUiPrefs(file, { progressOpacity: 0.5 }));
+      assert.strictEqual(fs.readFileSync(file, 'utf8'), '{', 'corrupt preferences are not overwritten');
+
+      fs.writeFileSync(file, JSON.stringify({ showProgressBars: false }));
+      fs.writeFileSync(file + '.lock', 'stale');
+      const old = new Date(Date.now() - 20000);
+      fs.utimesSync(file + '.lock', old, old);
+      monitor.writeUiPrefs(file, { showProgressBars: true });
+      assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).showProgressBars, true);
+      assert.strictEqual(fs.existsSync(file + '.lock'), false);
+
+      const snapFile = path.join(dir, 'monitor-snapshot.json');
+      const base = { version: 1, updatedAt: 10, codexHome: '', currentThreadId: '', runningCount: 1, totalRate: 5,
+        rows: [{ id: 'thread-1', title: 'Live', running: true, rate: 5 }] };
+      const publisher = monitor.createPublisher({ file: snapFile, capture: () => base });
+      const written = await publisher.publishAsync();
+      assert.strictEqual(written.rows[0].id, 'thread-1');
+      assert.strictEqual(JSON.parse(fs.readFileSync(snapFile, 'utf8')).rows[0].running, true);
+      publisher.stop();
+      const idle = monitor.createPublisher({ file: snapFile, intervalMs: 100,
+        capture: () => ({ ...base, updatedAt: 20, runningCount: 0, totalRate: 0, rows: [] }) });
+      const kept = await idle.publishAsync();
+      assert.strictEqual(kept.rows.length, 1);
+      assert.strictEqual(kept.rows[0].running, false);
+      idle.stop();
+      assert.ok(!fs.readdirSync(dir).some((name) => name.includes('.tmp-')));
+
+      const indexDir = path.join(dir, 'history');
+      fs.mkdirSync(indexDir);
+      const indexFile = path.join(indexDir, 'session_index.jsonl');
+      let prefix = '';
+      for (let i = 0; i < 260; i++) {
+        const id = '22222222-2222-4222-8222-' + i.toString(16).padStart(12, '0');
+        const line = JSON.stringify({ id, thread_name: 'Line ' + i });
+        prefix += line + ' '.repeat(1000 - Buffer.byteLength(line) - 1) + '\n';
+      }
+      const longId = '33333333-3333-4333-8333-333333333333';
+      const longTitle = 'A'.repeat(5000);
+      const lastLine = JSON.stringify({ id: longId, thread_name: longTitle });
+      fs.writeFileSync(indexFile, prefix + lastLine + '\n');
+      const now = Date.now();
+      const fakeSpeed = { codexHome: indexDir, lastIndex: now, historyFiles: new Map(),
+        guardianThreads: new Set(), requestMeters: new Map(), indexThreads() {} };
+      const history = new ThreadHistory(fakeSpeed);
+      await history.refreshNames(now);
+      assert.strictEqual(history.names.get(longId), 'A'.repeat(160),
+        'a line crossing the 256KB chunk boundary is parsed completely');
+      const appendedId = '44444444-4444-4444-8444-444444444444';
+      fs.appendFileSync(indexFile, JSON.stringify({ id: appendedId, thread_name: 'Appended' }) + '\n');
+      await history.refreshNames(now + 4000);
+      assert.strictEqual(history.names.get(appendedId), 'Appended', 'appended index lines are read incrementally');
+      assert.strictEqual(history.names.get(longId), 'A'.repeat(160));
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await test('ui: pending conversation holds queued binding and keeps the saving overlay', () => {
+    const nodes = {};
+    const view = { loading: false };
+    function element() {
+      return {
+        style: {}, classList: { add() {}, remove() {}, contains() { return false; } },
+        setAttribute(name, value) { if (name === 'id') nodes[value] = this; this[name] = value; },
+        getAttribute(name) { return this[name]; },
+        addEventListener(name, fn) { this[name] = fn; },
+        appendChild() {}, focus() {}, querySelector() { return null; }, querySelectorAll() { return []; },
+        closest() { return this; },
+        insertAdjacentElement(p, el) { this.nextElementSibling = el; el.isConnected = true; },
+        getBoundingClientRect() { return { right: 400, top: 400, bottom: 440 }; },
+      };
+    }
+    const location = { pathname: '/local/11111111-2222-3333-4444-555555555555' };
+    const window = { addEventListener() {}, innerWidth: 1000, innerHeight: 800, location };
+    const document = Object.assign(element(), {
+      createElement: element, documentElement: element(),
+      querySelector(q) {
+        if (q.includes('data-thread-opening-pending') && view.loading) return { hidden: true };
+        return null;
+      },
+      querySelectorAll() { return []; },
+    });
+    require('vm').runInNewContext(
+      fs.readFileSync(path.join(RT, 'hud.js'), 'utf8') + '\n;' + fs.readFileSync(path.join(RT, 'ui.js'), 'utf8'), {
+        window, document, setInterval() {}, location, console,
+      });
+    const threadId = '11111111-2222-3333-4444-555555555555';
+    const otherId = '66666666-2222-3333-4444-555555555555';
+    const quick = nodes['cp-quick'], hud = nodes['cp-hud'], modal = nodes['cp-modal'];
+    modal.querySelector = element;
+    const click = (node, attrs) => node.click({ target: { closest: () => Object.assign(element(), attrs) } });
+    const drain = () => JSON.parse(JSON.stringify(window.__codexPluginDrain()));
+    const state = {
+      threadId, pending: false, providers: [
+        { id: '__original__', name: 'Original', isOriginal: true, followCodex: true, model: 'gpt-6.3-astra', reasoningEffort: 'low' },
+        { id: 'cc:local', name: 'Local', followCodex: true, model: 'gpt-6.3-astra', reasoningEffort: 'low' },
+      ],
+    };
+    const selectLocal = () => {
+      hud.pointerdown({ button: 0, preventDefault() {} });
+      hud.pointerup({});
+      click(quick, { 'data-cp-quick-provider': 'cc:local' });
+    };
+    window.__codexPluginApply(state);
+    selectLocal();
+    click(modal, { 'data-cp-confirm': 'ok' });
+    assert.match(modal.innerHTML, /正在保存/);
+    view.loading = true;
+    const pendingDrain = drain();
+    assert.deepStrictEqual(pendingDrain.actions, [], 'queued binding waits while the conversation is unresolved');
+    assert.strictEqual(modal.hidden, false);
+    window.__codexPluginApply({ ...state, pending: true, threadId: '', clientThreadId: '' });
+    assert.strictEqual(modal.hidden, false, 'pending state must not close the saving overlay');
+    assert.strictEqual(modal.innerHTML, modal.innerHTML);
+    assert.match(modal.innerHTML, /正在保存/);
+    view.loading = false;
+    const resolved = drain();
+    assert.deepStrictEqual(resolved.actions, [{ type: 'bindThread', threadId, providerId: 'cc:local' }]);
+    window.__codexPluginApply({ ...state, pending: false });
+    assert.strictEqual(modal.hidden, true, 'overlay closes after the held binding is delivered');
+
+    selectLocal();
+    click(modal, { 'data-cp-confirm': 'ok' });
+    view.loading = true;
+    assert.deepStrictEqual(drain().actions, []);
+    view.loading = false;
+    location.pathname = '/local/' + otherId;
+    assert.deepStrictEqual(drain().actions, [], 'navigation during pending drops the queued binding');
+    window.__codexPluginApply({ ...state, threadId: otherId });
+    assert.strictEqual(modal.hidden, true);
   });
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

@@ -63,6 +63,23 @@ function writeJsonAtomic(file, value) {
   writeTextAtomic(file, JSON.stringify(value, null, 2) + '\n');
 }
 
+async function writeTextAtomicAsync(file, text) {
+  const fsPromises = fs.promises;
+  await fsPromises.mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    await fsPromises.writeFile(tmp, text, 'utf8');
+    await fsPromises.rename(tmp, file);
+  } catch (e) {
+    try { await fsPromises.unlink(tmp); } catch (_) { /* ignore */ }
+    throw e;
+  }
+}
+
+async function writeJsonAtomicAsync(file, value) {
+  await writeTextAtomicAsync(file, JSON.stringify(value, null, 2) + '\n');
+}
+
 function sha256Hex(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
@@ -140,6 +157,8 @@ module.exports = {
   writeTextAtomic,
   readJson,
   writeJsonAtomic,
+  writeTextAtomicAsync,
+  writeJsonAtomicAsync,
   sha256Hex,
   randomToken,
   isPlainObject,

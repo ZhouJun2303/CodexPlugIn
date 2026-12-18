@@ -89,7 +89,22 @@
     var s = String(id || '');
     return s.length > 8 ? s.slice(0, 8) : s;
   }
+  var actionOrigins = typeof WeakMap === 'function' ? new WeakMap() : null;
+  function selectionAction(a) {
+    if (!a) return false;
+    if (a.type === 'bindThread') return true;
+    if (a.type === 'setDefaultProvider' || a.type === 'setDeepseekEffort') {
+      return !!a.threadId || saving === 'queued';
+    }
+    return false;
+  }
   function send(action) {
+    if (actionOrigins && selectionAction(action)) {
+      actionOrigins.set(action, {
+        threadId: state && state.threadId ? String(state.threadId) : '',
+        clientThreadId: state && state.clientThreadId ? String(state.clientThreadId) : '',
+      });
+    }
     outbox.push(action);
   }
   function isDarkTheme() {
@@ -702,7 +717,7 @@
           (n === (st.prefs?.recentCount || 2) ? ' checked' : '') + '><span>' + n + '</span></label>';
       }).join('') + '</div></div>' +
       '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-entry"' + (!st.prefs || st.prefs.entrySpeedVisible !== false ? ' checked' : '') + '> 侧栏显示运行中任务的总速度</label></div>' +
-      '<div class="cp-hint">点击桌面悬浮卡片右上角的齿轮，可调整卡片背景和两处的上下文进度条。两个开关可以同时打开。</div>' +
+      '<div class="cp-hint">点击桌面悬浮卡片右上角的齿轮，可调整卡片背景和两处的上下文进度条。桌面悬浮监控显示时，页内悬浮速度条会自动隐藏。</div>' +
       '</div></div>';
 
     // Status footer
@@ -728,22 +743,138 @@
     }
   }
 
-  // Keep the list's scroll position and keyboard focus during speed updates.
+  function domNodeKey(node) {
+    if (!node || node.nodeType !== 1 || !node.getAttribute) return '';
+    var id = node.getAttribute('id');
+    if (id) return '#' + id;
+    var field = node.getAttribute('data-cp-hud-field') || node.getAttribute('data-cp-field');
+    if (field) return '@' + field;
+    if (node.getAttribute('data-cp-hud-deepseek')) return '@hud-deepseek';
+    var ring = node.getAttribute('data-cp-ring');
+    if (ring) return '@ring:' + ring;
+    var card = node.getAttribute('data-provider-card');
+    if (card) return '@provider:' + card;
+    var action = node.getAttribute('data-cp-action');
+    if (action) return '@action:' + action + ':' + (node.getAttribute('data-id') || '');
+    if (node.classList && typeof node.classList.contains === 'function' && node.classList.contains('cp-live-list')) return '.cp-live-list';
+    return '';
+  }
+
+  function morphAttributes(cur, nxt) {
+    var i, attr;
+    for (i = cur.attributes.length - 1; i >= 0; i--) {
+      attr = cur.attributes[i];
+      if (attr && !nxt.hasAttribute(attr.name)) cur.removeAttribute(attr.name);
+    }
+    for (i = 0; i < nxt.attributes.length; i++) {
+      attr = nxt.attributes[i];
+      if (cur.getAttribute(attr.name) !== attr.value) cur.setAttribute(attr.name, attr.value);
+    }
+  }
+
+  function morphChildren(curParent, nextParent) {
+    var curNodes = Array.prototype.slice.call(curParent.childNodes || []);
+    var nextNodes = Array.prototype.slice.call(nextParent.childNodes || []);
+    var used = [];
+    var i, j;
+    for (i = 0; i < curNodes.length; i++) used[i] = false;
+    function sameNodeType(a, b) {
+      if (a.nodeType !== b.nodeType) return false;
+      if (a.nodeType !== 1) return true;
+      return a.tagName === b.tagName && a.namespaceURI === b.namespaceURI;
+    }
+    var desired = [];
+    for (i = 0; i < nextNodes.length; i++) {
+      var nxt = nextNodes[i];
+      var match = -1;
+      var key = domNodeKey(nxt);
+      if (key) {
+        for (j = 0; j < curNodes.length; j++) {
+          if (!used[j] && domNodeKey(curNodes[j]) === key) { match = j; break; }
+        }
+      }
+      if (match < 0 && i < curNodes.length && !used[i] && sameNodeType(curNodes[i], nxt)) match = i;
+      if (match < 0) {
+        for (j = 0; j < curNodes.length; j++) {
+          if (!used[j] && sameNodeType(curNodes[j], nxt)) { match = j; break; }
+        }
+      }
+      if (match >= 0) {
+        used[match] = true;
+        desired.push(morphNode(curNodes[match], nxt));
+      } else {
+        desired.push(nxt);
+      }
+    }
+    for (j = 0; j < curNodes.length; j++) {
+      if (!used[j]) curParent.removeChild(curNodes[j]);
+    }
+    var ref = curParent.firstChild;
+    for (i = 0; i < desired.length; i++) {
+      var node = desired[i];
+      if (node === ref) ref = ref.nextSibling;
+      else curParent.insertBefore(node, ref);
+    }
+  }
+
+  function morphNode(cur, nxt) {
+    if (cur.nodeType !== nxt.nodeType) return nxt;
+    if (cur.nodeType === 3 || cur.nodeType === 8) {
+      if (cur.nodeValue !== nxt.nodeValue) cur.nodeValue = nxt.nodeValue;
+      return cur;
+    }
+    if (cur.nodeType !== 1) return cur;
+    if (cur.tagName !== nxt.tagName || cur.namespaceURI !== nxt.namespaceURI) return nxt;
+    morphAttributes(cur, nxt);
+    var tag = String(cur.tagName || '').toUpperCase();
+    if (tag === 'SELECT') {
+      morphChildren(cur, nxt);
+      if (cur.value !== nxt.value) cur.value = nxt.value;
+      return cur;
+    }
+    if (tag === 'TEXTAREA') {
+      if (cur.value !== nxt.value) cur.value = nxt.value;
+      return cur;
+    }
+    morphChildren(cur, nxt);
+    return cur;
+  }
+
+  function canMorphDom(target) {
+    return !!(target && target.nodeType === 1 && typeof target.replaceChild === 'function' &&
+      typeof target.insertBefore === 'function' && typeof document !== 'undefined' &&
+      typeof document.createElement === 'function');
+  }
+
+  // Keep the list's scroll position, focus and form controls during speed updates.
   function updateSpeeds(target, html) {
     if (!target || target.__html === html) return;
     var list = target.querySelector('.cp-live-list');
     var focused = shadow.activeElement;
     var selector = '';
-    if (focused && target.contains(focused) && focused.hasAttribute('data-cp-action')) {
-      selector = '[data-cp-action="' + focused.getAttribute('data-cp-action') + '"]';
-      if (focused.hasAttribute('data-id')) selector += '[data-id="' + focused.getAttribute('data-id') + '"]';
+    if (focused && target.contains && target.contains(focused)) {
+      if (focused.hasAttribute('data-cp-action')) {
+        selector = '[data-cp-action="' + focused.getAttribute('data-cp-action') + '"]';
+        if (focused.hasAttribute('data-id')) selector += '[data-id="' + focused.getAttribute('data-id') + '"]';
+      } else if (focused.hasAttribute('data-cp-hud-field')) {
+        selector = '[data-cp-hud-field="' + focused.getAttribute('data-cp-hud-field') + '"]';
+      }
     }
     var top = list && list.scrollTop;
-    target.innerHTML = html;
+    var morph = canMorphDom(target);
+    if (morph) {
+      var holder = document.createElement('div');
+      holder.innerHTML = html;
+      morphChildren(target, holder);
+    } else {
+      target.innerHTML = html;
+    }
     syncContextRings(target);
     target.__html = html;
     if (top && (list = target.querySelector('.cp-live-list'))) list.scrollTop = top;
-    if (selector) target.querySelector(selector)?.focus({ preventScroll: true });
+    if (selector && !(morph && focused && target.contains(focused) && shadow.activeElement === focused)) {
+      target.querySelector(selector)?.focus({ preventScroll: true });
+    }
   }
 
   function renderBrowse(force) {
@@ -1260,6 +1391,7 @@
 
   function syncHudVisibility() {
     var visible = !state?.prefs || state.prefs.hudVisible !== false || state.monitor?.autoShowHud === true;
+    if (state && state.monitor && state.monitor.external) visible = false;
     hud.hidden = !visible;
     if (!visible && ui.quickOpen) {
       ui.quickOpen = false;
@@ -1398,6 +1530,23 @@
     }
   };
 
+  function actionMatchesThread(a, info) {
+    if (!a || a.type === 'bindThread' ||
+        ((a.type === 'setDefaultProvider' || a.type === 'setDeepseekEffort') && a.threadId)) {
+      if (!info || info.pending) return false;
+      var target = String(a.threadId || '').toLowerCase();
+      if (!target) return false;
+      if (info.id) return String(info.id).toLowerCase() === target;
+      var origin = actionOrigins && actionOrigins.get(a);
+      if (info.clientThreadId && origin && origin.clientThreadId &&
+          origin.clientThreadId.toLowerCase() === String(info.clientThreadId).toLowerCase() &&
+          (!origin.threadId || origin.threadId.toLowerCase() === target)) return true;
+      return !!(state && !state.pending && info.clientThreadId &&
+        state.clientThreadId === info.clientThreadId &&
+        state.threadId && String(state.threadId).toLowerCase() === target);
+    }
+    return true;
+  }
   window.__codexPluginDrain = function () {
     var actions = outbox.splice(0, outbox.length);
     var info = detectThread();
@@ -1410,14 +1559,23 @@
         !host.isConnected || !lightStyle.isConnected) ensureEntry();
     var theme = isDarkTheme() ? 'dark' : 'light';
     if (layer.getAttribute('data-theme') !== theme) layer.setAttribute('data-theme', theme);
-    if (saving === 'queued') saving = 'sent';
-    if (!sameSelection(info)) {
-      actions = actions.filter(function (a) {
-        if (a.type === 'bindThread') return false;
-        if ((a.type === 'setDefaultProvider' || a.type === 'setDeepseekEffort') && a.threadId) return false;
-        return true;
-      });
+    var holding = false;
+    if (info.pending) {
+      var held = [];
+      var remaining = [];
+      for (var i = 0; i < actions.length; i++) {
+        if (selectionAction(actions[i])) held.push(actions[i]);
+        else remaining.push(actions[i]);
+      }
+      if (held.length) {
+        outbox = held.concat(outbox);
+        holding = true;
+      }
+      actions = remaining;
+    } else {
+      actions = actions.filter(function (a) { return actionMatchesThread(a, info); });
     }
+    if (saving === 'queued' && !holding) saving = 'sent';
     ui.threadTitle = info.title;
     return { threadId: info.id, theme: theme, clientThreadId: info.clientThreadId || '', hasMessages: !!info.hasMessages,
       browse: ui.browse,
@@ -1436,7 +1594,7 @@
     }
     if (state && (next.threadId !== state.threadId || next.pending !== state.pending ||
         next.clientThreadId !== state.clientThreadId || next.pendingProviderId !== state.pendingProviderId)) {
-      closeConfirm();
+      if (saving !== 'queued') closeConfirm();
       toggleQuick(false);
     }
     if (!ui.ccOpen) next.ccSwitch = null;

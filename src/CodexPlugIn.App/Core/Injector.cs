@@ -27,13 +27,14 @@ public sealed class InjectOptions
 
 public static class Injector
 {
-    public static OperationResult Inject(InjectOptions? options = null)
+    public static OperationResult Inject(InjectOptions? options = null, CancellationToken cancellationToken = default)
     {
         options ??= new InjectOptions();
         var lines = new List<string>();
         void L(string m) { lines.Add(m); try { ModifierLog.Info(m); } catch { } }
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var state = PatchStateStore.Load() ?? new PatchState();
             var installs = PackageLocator.Locate(state, options.OverrideDirectories, options.ForceCompat);
             if (installs.Count == 0)
@@ -66,6 +67,15 @@ public static class Injector
                 return OperationResult.Failure(msg, lines);
             }
 
+            if (!MonitorInstall.TryCopy(out string monitorMessage))
+            {
+                L(monitorMessage);
+                ModifierLog.Warn("注入前安装桌面监控失败：" + monitorMessage);
+                return OperationResult.Failure("无法安装桌面监控程序，未开始注入：" + monitorMessage, lines);
+            }
+            if (monitorMessage.Length > 0) L(monitorMessage);
+            cancellationToken.ThrowIfCancellationRequested();
+
             try
             {
                 if (ConfigRecovery.RecoverIfNeeded(L)) L("已清理上次运行残留的 config.toml 接管内容");
@@ -87,6 +97,7 @@ public static class Injector
             var errors = new List<string>();
             foreach (var target in targets)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
                     var working = target;
@@ -103,7 +114,7 @@ public static class Injector
                         if (CodexProcesses.IsAppRunning([working.ExePath]))
                             throw new InvalidOperationException("请先退出独立目录中的 Codex。");
                     }
-                    var rec = InjectOne(working, state, L);
+                    var rec = InjectOne(working, state, L, cancellationToken: cancellationToken);
                     state.Installs.RemoveAll(r => SameInstall(r, rec));
                     state.Installs.Add(rec);
                     PatchStateStore.Save(state);
@@ -126,6 +137,7 @@ public static class Injector
                     }
                     else applyStorePolicy = true;
                 }
+                catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
                     ModifierLog.Error($"注入失败 {target.DisplayName}：{ex}");
@@ -167,12 +179,16 @@ public static class Injector
                 string detail = directoryMessage ?? "关闭并重新启动 Codex 后生效；之后每次启动都会自动生效。";
                 var success = OperationResult.Success($"注入成功（{okCount} 个安装）。{detail}", lines);
                 success.LaunchConfigured = directoryMessage != null;
-                MonitorInstall.TryCopy(out string monitorMessage);
-                if (monitorMessage.Length > 0) L(monitorMessage);
                 return success;
             }
             var allErrors = errors.Concat(policyErrors).ToList();
             return OperationResult.Failure($"注入未完全成功：成功 {okCount} 个，失败 {errors.Count + policyErrors.Count} 项。{string.Join("；", allErrors)}", lines);
+        }
+        catch (OperationCanceledException)
+        {
+            ModifierLog.Info("注入已取消");
+            lines.Add("注入已取消，已完成的部分会保留记录。");
+            return OperationResult.Failure("注入已取消，已完成的部分会保留记录。", lines);
         }
         catch (Exception ex)
         {
@@ -193,9 +209,14 @@ public static class Injector
             if (inst == null || !inst.SelectableForReinject)
                 throw new InvalidOperationException("所选安装已变化或需要恢复，请重新检测。");
             var rec = state.Installs.SingleOrDefault(r => SameInstall(r, inst));
-            if (rec == null || rec.Mode != "inplace" || rec.Status != "injected" || rec.Id != id ||
-                !LegacyCopy.Same(rec.AsarPath, inst.AsarPath) || !LegacyCopy.Same(rec.ExePath, inst.ExePath) ||
-                rec.PatchedAsarSha256 != inst.AsarSha256 || rec.PatchedExeSha256 != inst.ExeSha256)
+            bool resumableReinject = rec != null && rec.Mode == "inplace" &&
+                rec.Status == "pending" && rec.Reinjecting;
+            if (rec == null || rec.Mode != "inplace" ||
+                (rec.Status != "injected" && !resumableReinject) || rec.Id != id ||
+                !LegacyCopy.Same(rec.AsarPath, inst.AsarPath) || !LegacyCopy.Same(rec.ExePath, inst.ExePath))
+                throw new InvalidDataException("所选安装与注入记录不匹配，请重新检测。");
+            if (!resumableReinject &&
+                (rec.PatchedAsarSha256 != inst.AsarSha256 || rec.PatchedExeSha256 != inst.ExeSha256))
                 throw new InvalidDataException("所选安装与注入记录不匹配，请重新检测。");
             ValidateRestoreSource(rec);
             ValidateRestore(rec);
@@ -204,40 +225,55 @@ public static class Injector
         return targets;
     }
 
-    internal static OperationResult Reinject(IReadOnlyCollection<string> ids)
+    internal static OperationResult Reinject(IReadOnlyCollection<string> ids, CancellationToken cancellationToken = default)
     {
         var lines = new List<string>();
         void L(string message) { lines.Add(message); ModifierLog.Info(message); }
         int completed = 0;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var state = PatchStateStore.Load() ?? throw new InvalidOperationException("未找到注入记录。");
             var installs = PackageLocator.Locate(state);
             var targets = CheckReinjectTargets(state, installs, ids);
             if (targets.Any(t => t.Install.IsUnregisteredLayout)) WritablePackage.InspectRegistrations();
+            if (!MonitorInstall.TryCopy(out string monitorMessage))
+            {
+                L(monitorMessage);
+                ModifierLog.Warn("重新注入前安装桌面监控失败：" + monitorMessage);
+                return OperationResult.Failure("无法安装桌面监控程序，未开始重新注入：" + monitorMessage, lines);
+            }
+            if (monitorMessage.Length > 0) L(monitorMessage);
             var known = KnownExePaths(installs, state);
             foreach (var (inst, rec) in targets)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (CodexProcesses.IsAppRunning(known))
                     throw new InvalidOperationException("Codex 正在运行，请退出后重新注入。");
                 // Only restore the selected files. Keep the original backup,
                 // shortcuts, policy and other installation records in place.
                 L("重新注入：" + inst.DisplayName);
                 rec.Status = "pending";
+                rec.Reinjecting = true;
                 PatchStateStore.Save(state);
-                RestoreOne(rec, L);
+                RestoreOne(rec, L, cancellationToken);
                 PackageLocator.Evaluate(inst, null, forceCompat: false);
                 if (!inst.SelectableForInject || inst.AsarSha256 != rec.OriginalAsarSha256 ||
                     inst.ExeSha256 != rec.OriginalExeSha256)
                     throw new InvalidDataException("恢复后的安装未通过原始构建校验：" + inst.Reason);
-                InjectOne(inst, state, L, reuseBackup: true);
+                InjectOne(inst, state, L, reuseBackup: true, reinjecting: true,
+                    cancellationToken: cancellationToken);
                 PatchStateStore.Save(state);
                 completed++;
                 L("重新注入完成：" + inst.DisplayName);
             }
-            MonitorInstall.TryCopy(out string monitorMessage);
-            if (monitorMessage.Length > 0) L(monitorMessage);
             return OperationResult.Success($"已重新注入 {completed} 个安装。原始备份和启动入口已保留。", lines);
+        }
+        catch (OperationCanceledException)
+        {
+            ModifierLog.Info("重新注入已取消");
+            lines.Add($"重新注入已取消，已完成 {completed} 个安装。");
+            return OperationResult.Failure($"重新注入已取消，已完成 {completed} 个安装。", lines);
         }
         catch (Exception ex)
         {
@@ -247,8 +283,9 @@ public static class Injector
     }
 
     private static InstalledPatchRecord InjectOne(CodexInstallation inst, PatchState state, Action<string> L,
-        bool reuseBackup = false)
+        bool reuseBackup = false, bool reinjecting = false, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (inst.Protected || !inst.SelectableForInject)
             throw new InvalidOperationException("未通过安装及更新控制验证");
         var manifest = inst.Manifest ?? throw new InvalidOperationException("没有匹配的版本清单");
@@ -270,6 +307,7 @@ public static class Injector
 
         L("正在构建补丁（app.asar + Electron 完整性资源）…");
         var built = PatchBuilder.Build(origAsar, origExe, manifest, runtimeFiles);
+        cancellationToken.ThrowIfCancellationRequested();
 
         string backupDir = "", backupAsar = "", backupExe = "";
         string asarSddl = "", exeSddl = "";
@@ -323,6 +361,7 @@ public static class Injector
             ExeSddl = exeSddl,
             Mode = "inplace",
             Status = "pending",
+            Reinjecting = reinjecting,
         };
 
         // Persist the pending record (with backups + ACL snapshot) before touching the installation.
@@ -336,18 +375,22 @@ public static class Injector
         {
             L("写入 app.asar（修补后的体积 " + built.PatchedAsarSize + " 字节）…");
             asarTouched = true;
-            AclHelper.WithWriteAccess(inst.AsarPath, asarSddl, () => AclHelper.WriteInPlace(inst.AsarPath, built.PatchedAsar));
+            AclHelper.WithWriteAccess(inst.AsarPath, asarSddl, () =>
+                AclHelper.WriteInPlace(inst.AsarPath, built.PatchedAsar, asarSddl, cancellationToken));
             VerifyOnDisk(inst.AsarPath, built.PatchedAsarSha256, "app.asar");
 
+            cancellationToken.ThrowIfCancellationRequested();
             L("写入 ChatGPT.exe 完整性资源…");
             exeTouched = true;
-            AclHelper.WithWriteAccess(inst.ExePath, exeSddl, () => AclHelper.WriteInPlace(inst.ExePath, built.PatchedExe));
+            AclHelper.WithWriteAccess(inst.ExePath, exeSddl, () =>
+                AclHelper.WriteInPlace(inst.ExePath, built.PatchedExe, exeSddl, cancellationToken));
             VerifyOnDisk(inst.ExePath, built.PatchedExeSha256, "ChatGPT.exe");
 
             VerifyAclRestored(inst.AsarPath, asarSddl, "app.asar", L);
             VerifyAclRestored(inst.ExePath, exeSddl, "ChatGPT.exe", L);
 
             rec.Status = "injected";
+            rec.Reinjecting = false;
             rec.InjectedAt = DateTime.UtcNow.ToString("o");
             return rec;
         }
@@ -358,7 +401,8 @@ public static class Injector
             {
                 if (asarTouched)
                 {
-                    AclHelper.WithWriteAccess(inst.AsarPath, asarSddl, () => AclHelper.WriteInPlace(inst.AsarPath, origAsar));
+                    AclHelper.WithWriteAccess(inst.AsarPath, asarSddl, () =>
+                        AclHelper.WriteInPlace(inst.AsarPath, origAsar, asarSddl, CancellationToken.None));
                     VerifyOnDisk(inst.AsarPath, asarSha, "app.asar");
                 }
             }
@@ -367,7 +411,8 @@ public static class Injector
             {
                 if (exeTouched)
                 {
-                    AclHelper.WithWriteAccess(inst.ExePath, exeSddl, () => AclHelper.WriteInPlace(inst.ExePath, origExe));
+                    AclHelper.WithWriteAccess(inst.ExePath, exeSddl, () =>
+                        AclHelper.WriteInPlace(inst.ExePath, origExe, exeSddl, CancellationToken.None));
                     VerifyOnDisk(inst.ExePath, exeSha, "ChatGPT.exe");
                 }
             }
@@ -376,12 +421,51 @@ public static class Injector
             bool rolledBack = SafeHash(inst.AsarPath) == asarSha && SafeHash(inst.ExePath) == exeSha;
             if (rolledBack)
             {
-                RestoreMetadata(inst.AsarPath, rec.AsarAttributes, rec.AsarWrittenUtc);
-                RestoreMetadata(inst.ExePath, rec.ExeAttributes, rec.ExeWrittenUtc);
-                state.Installs.RemoveAll(r => SameInstall(r, rec));
-                try { PatchStateStore.Save(state); } catch { /* ignore */ }
+                bool metadataOk = true;
+                try { RestoreMetadata(inst.AsarPath, rec.AsarAttributes, rec.AsarWrittenUtc); }
+                catch (Exception rex) { metadataOk = false; L("回滚 app.asar 元数据失败：" + rex.Message); }
+                try { RestoreMetadata(inst.ExePath, rec.ExeAttributes, rec.ExeWrittenUtc); }
+                catch (Exception rex) { metadataOk = false; L("回滚 ChatGPT.exe 元数据失败：" + rex.Message); }
+                bool aclOk = EnsureAclMatches(inst.AsarPath, asarSddl, "app.asar", L) &&
+                    EnsureAclMatches(inst.ExePath, exeSddl, "ChatGPT.exe", L);
+                if (metadataOk && aclOk)
+                {
+                    state.Installs.RemoveAll(r => SameInstall(r, rec));
+                    try { PatchStateStore.Save(state); } catch { /* ignore */ }
+                }
+                else
+                {
+                    rec.Status = "pending";
+                    try { PatchStateStore.Save(state); } catch { /* keep pending record */ }
+                    L("原始文件内容已还原，但 ACL/属性未完全恢复；保留恢复记录以便重试恢复。");
+                }
+            }
+            else
+            {
+                L("未能完全回滚注入文件；保留未完成记录，请执行恢复以校验并还原备份。");
+                try { PatchStateStore.Save(state); } catch { /* pending record already persisted */ }
             }
             throw;
+        }
+    }
+
+    private static bool EnsureAclMatches(string path, string originalSddl, string label, Action<string> L)
+    {
+        if (string.IsNullOrWhiteSpace(originalSddl)) return true;
+        try
+        {
+            if (AclHelper.SameSddl(AclHelper.CaptureSddl(path), originalSddl))
+                return true;
+            AclHelper.RestoreSddl(path, originalSddl);
+            if (AclHelper.SameSddl(AclHelper.CaptureSddl(path), originalSddl))
+                return true;
+            L($"{label} 的 ACL 未能还原到注入前状态");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            L($"{label} 的 ACL 还原/复核失败：{ex.Message}");
+            return false;
         }
     }
 
@@ -390,7 +474,7 @@ public static class Injector
         try
         {
             string cur = AclHelper.CaptureSddl(path);
-            if (!string.Equals(cur, originalSddl, StringComparison.OrdinalIgnoreCase))
+            if (!AclHelper.SameSddl(cur, originalSddl))
                 L($"提示：{label} 写入后 ACL 与注入前记录存在规范形式差异（如后续恢复异常请检查日志）");
         }
         catch (Exception ex)
@@ -414,13 +498,14 @@ public static class Injector
 
     // ---------- Restore ----------
 
-    public static OperationResult Restore(InjectOptions? options = null)
+    public static OperationResult Restore(InjectOptions? options = null, CancellationToken cancellationToken = default)
     {
         options ??= new InjectOptions();
         var lines = new List<string>();
         void L(string m) { lines.Add(m); try { ModifierLog.Info(m); } catch { } }
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var state = PatchStateStore.Load();
             var installs = PackageLocator.Locate(state, options.OverrideDirectories, options.ForceCompat);
             if (CodexProcesses.IsAppRunning(KnownExePaths(installs, state)))
@@ -443,16 +528,23 @@ public static class Injector
             foreach (var r in state.Installs.Where(r => r.Mode == "inplace")) ValidateRestore(r);
             int restoredCount = 0;
             bool installsChanged = false;
+            bool canceled = false;
             var restoredRecords = new List<InstalledPatchRecord>();
             foreach (var rec in state.Installs.ToList())
             {
+                if (cancellationToken.IsCancellationRequested) { canceled = true; break; }
                 try
                 {
-                    RestoreOne(rec, L);
+                    RestoreOne(rec, L, cancellationToken);
                     state.Installs.Remove(rec);
                     restoredRecords.Add(rec);
                     installsChanged = true;
                     restoredCount++;
+                }
+                catch (OperationCanceledException)
+                {
+                    canceled = true;
+                    break;
                 }
                 catch (Exception ex)
                 {
@@ -462,6 +554,11 @@ public static class Injector
             }
 
             if (installsChanged) PatchStateStore.Save(state);
+            if (canceled)
+            {
+                L($"恢复已取消，已处理 {restoredCount} 个安装。");
+                return OperationResult.Failure($"恢复已取消，已完成 {restoredCount} 个安装。可稍后继续恢复。", lines);
+            }
             if (state.Installs.Count != 0)
                 return OperationResult.Failure($"有 {state.Installs.Count} 个安装恢复失败，保留其恢复记录、策略和备份以便重试", lines);
             DesktopLaunch.Restore(state, L);
@@ -531,8 +628,9 @@ public static class Injector
         }
     }
 
-    private static void RestoreOne(InstalledPatchRecord rec, Action<string> L)
+    private static void RestoreOne(InstalledPatchRecord rec, Action<string> L, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         string label = !string.IsNullOrEmpty(rec.PackageFullName) ? rec.PackageFullName
             : (!string.IsNullOrEmpty(rec.InstallLocation) ? rec.InstallLocation : rec.Id);
         if (string.Equals(rec.Mode, "copy", StringComparison.OrdinalIgnoreCase))
@@ -543,8 +641,9 @@ public static class Injector
         L($"恢复安装：{label}");
         ValidateRestoreSource(rec);
         ValidateRestore(rec);
-        RestoreFile(rec.AsarPath, rec.BackupAsar, rec.OriginalAsarSha256, rec.PatchedAsarSha256, rec.AsarSddl, "app.asar", L);
-        RestoreFile(rec.ExePath, rec.BackupExe, rec.OriginalExeSha256, rec.PatchedExeSha256, rec.ExeSddl, "ChatGPT.exe", L);
+        RestoreFile(rec.AsarPath, rec.BackupAsar, rec.OriginalAsarSha256, rec.PatchedAsarSha256, rec.AsarSddl, "app.asar", L, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        RestoreFile(rec.ExePath, rec.BackupExe, rec.OriginalExeSha256, rec.PatchedExeSha256, rec.ExeSddl, "ChatGPT.exe", L, cancellationToken);
         RestoreMetadata(rec.AsarPath, rec.AsarAttributes, rec.AsarWrittenUtc);
         RestoreMetadata(rec.ExePath, rec.ExeAttributes, rec.ExeWrittenUtc);
     }
@@ -629,8 +728,10 @@ public static class Injector
         return list;
     }
 
-    private static void RestoreFile(string targetPath, string backupPath, string originalSha, string patchedSha, string originalSddl, string label, Action<string> L)
+    private static void RestoreFile(string targetPath, string backupPath, string originalSha, string patchedSha,
+        string originalSddl, string label, Action<string> L, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (!File.Exists(targetPath))
         {
             throw new IOException($"恢复过程中目标丢失：{targetPath}");
@@ -647,8 +748,10 @@ public static class Injector
         {
             if (!string.Equals(currentSha, patchedSha, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"恢复期间 {label} 已变化，停止写入");
+            cancellationToken.ThrowIfCancellationRequested();
             L($"写入原始 {label}…");
-            AclHelper.WithWriteAccess(targetPath, originalSddl, () => AclHelper.WriteInPlace(targetPath, original));
+            AclHelper.WithWriteAccess(targetPath, originalSddl, () =>
+                AclHelper.WriteInPlace(targetPath, original, originalSddl, cancellationToken));
             VerifyOnDisk(targetPath, originalSha, label);
             L($"已还原 {label}（哈希 {Short(originalSha)}）");
         }
@@ -657,6 +760,7 @@ public static class Injector
             L($"{label} 内容已是原始版本");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         if (!string.IsNullOrWhiteSpace(originalSddl))
         {
             string cur = AclHelper.CaptureSddl(targetPath);
