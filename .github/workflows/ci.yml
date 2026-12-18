@@ -21,6 +21,10 @@ jobs:
       - name: Check version fields
         run: node scripts/check-versions.mjs
 
+      - name: Publish script regression tests
+        shell: powershell
+        run: .\scripts\publish.test.ps1
+
       - name: Build modifier
         run: dotnet build CodexPlugIn.sln -c Release
 

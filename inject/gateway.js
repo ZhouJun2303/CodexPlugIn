@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { performance } = require('perf_hooks');
 const { StringDecoder } = require('string_decoder');
 const { log, isPlainObject } = require('./util');
+const reasoningPolicy = require('./reasoning');
 
 const HOP_BY_HOP = new Set([
   'host', 'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization',
@@ -637,16 +638,17 @@ function normalizeDeepSeekReasoningHistory(parsed) {
   return true;
 }
 
-function rewriteRequestBody(parsed, provider, deepseek) {
+function rewriteRequestBody(parsed, provider, deepseek, effectiveEffort) {
   let changed = false;
   if (provider.model && parsed.model !== provider.model) {
     parsed.model = provider.model;
     changed = true;
   }
-  if (provider.reasoningEffort) {
+  const effort = effectiveEffort !== undefined ? effectiveEffort : provider.reasoningEffort;
+  if (effort) {
     const reasoning = isPlainObject(parsed.reasoning) ? { ...parsed.reasoning } : {};
-    if (reasoning.effort !== provider.reasoningEffort) {
-      reasoning.effort = provider.reasoningEffort;
+    if (reasoning.effort !== effort) {
+      reasoning.effort = effort;
       parsed.reasoning = reasoning;
       changed = true;
     }
@@ -798,6 +800,7 @@ function createGateway(options) {
   const port = options.port;
   const token = options.token;
   const resolveRoute = options.resolveRoute;
+  const resolveEffort = typeof options.resolveEffort === 'function' ? options.resolveEffort : null;
   const onRequestStart = typeof options.onRequestStart === 'function' ? options.onRequestStart : null;
   const onFirstToken = typeof options.onFirstToken === 'function' ? options.onFirstToken : null;
   const onRequestMetric = typeof options.onRequestMetric === 'function' ? options.onRequestMetric : null;
@@ -895,7 +898,11 @@ function createGateway(options) {
     let upstreamReq = null;
     let requestMeta = null;
     let requestTools = new Map();
-    let repairMode = /deepseek/i.test([provider.name, provider.model].filter(Boolean).join(' '));
+    let routedModel = provider.model || '';
+    let routedEffort = provider.reasoningEffort || '';
+    let repairMode = reasoningPolicy.isDeepSeekProvider(route.provider, provider.model);
+    let reviewRequest = !!route.review;
+    let inFlightEntry = null;
     const notify = (callback, value) => {
       if (!callback) return;
       try { callback(value); } catch (e) { log('gateway observer error', e.message); }
@@ -930,13 +937,14 @@ function createGateway(options) {
         sendJson(res, 502, { error: { message: `供应商 ${provider.name} 的地址或请求头无效`, type: 'codex_plugin_error' } });
         return false;
       }
-      const measure = isModelRequest && threadId && !route.background;
+      const measure = isModelRequest && threadId && !route.background && !reviewRequest;
       if (measure) {
         notify(onRequestStart, { threadId, turnId, providerId, requestId, started: upstreamStarted,
           codexModel: requestMeta?.model.slice(0, 200) || '',
           codexEffort: requestMeta?.reasoningEffort.slice(0, 200) || '',
-          model: provider.model || requestMeta?.model || '',
-          reasoningEffort: provider.reasoningEffort || requestMeta?.reasoningEffort || '' });
+          model: routedModel || requestMeta?.model || '',
+          reasoningEffort: routedEffort || requestMeta?.reasoningEffort || '',
+          deepseek: repairMode });
       }
       upstreamReq.on('response', (upstreamRes) => {
         const outHeaders = {};
@@ -1092,7 +1100,8 @@ function createGateway(options) {
     const rewriteBody = (hasOverrides || repairMode || mayContainModel) && !headers['content-encoding'] &&
       !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
     if (threadId) {
-      const entry = { threadId, background: route.background || !isModelRequest };
+      const entry = { threadId, background: route.background || reviewRequest || !isModelRequest };
+      inFlightEntry = entry;
       inFlight.add(entry);
       res.once('close', () => inFlight.delete(entry));
     }
@@ -1111,10 +1120,39 @@ function createGateway(options) {
         try { parsed = JSON.parse(original.toString('utf8')); } catch (_) { /* forward unmodified */ }
         if (isPlainObject(parsed)) {
           requestMeta = requestProfile(parsed);
+          if (!requestMeta.model && route.metadata?.model) requestMeta.model = route.metadata.model;
+          if (!requestMeta.reasoningEffort && route.metadata?.reasoningEffort) {
+            requestMeta.reasoningEffort = route.metadata.reasoningEffort;
+          }
           const effectiveModel = provider.model || requestMeta.model;
-          repairMode = /deepseek/i.test([provider.name, effectiveModel].filter(Boolean).join(' '));
+          repairMode = reasoningPolicy.isDeepSeekProvider(route.provider, requestMeta.model) ||
+            reasoningPolicy.isDeepSeekProvider(provider, effectiveModel);
+          const review = reasoningPolicy.isReviewRequest(route, headers, parsed);
+          reviewRequest = review;
+          if (review && inFlightEntry) inFlightEntry.background = true;
+          let effectiveEffort = provider.reasoningEffort || requestMeta.reasoningEffort || '';
+          if (repairMode) {
+            let manual = '';
+            if (resolveEffort) {
+              try {
+                manual = resolveEffort({ threadId, isNewThread: !!route.newBinding, providerId,
+                  requestMeta, review, route });
+              } catch (e) {
+                log('gateway reasoning resolver failed', e.message);
+              }
+            }
+            effectiveEffort = reasoningPolicy.chooseDeepSeekEffort({
+              requested: requestMeta.reasoningEffort,
+              model: requestMeta.model || effectiveModel,
+              manual,
+              review,
+              fallback: provider.reasoningEffort,
+            });
+          }
           if (repairMode) requestTools = declaredTools(parsed);
-          rewritten = rewriteRequestBody(parsed, provider, repairMode);
+          routedModel = effectiveModel;
+          routedEffort = effectiveEffort;
+          rewritten = rewriteRequestBody(parsed, provider, repairMode, effectiveEffort);
         }
         const body = rewritten || original;
         if (rewritten) headers['content-length'] = String(rewritten.length);

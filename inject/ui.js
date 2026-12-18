@@ -21,6 +21,7 @@
     lastSig: '',
     threadTitle: '',
   };
+  var H = window.__codexHud;
   var toastTimer = null;
   var pendingConfirm = null;
   var saving = '';
@@ -241,21 +242,7 @@
   }
 
   function totalSpeed(st) {
-    var tasks = st.activeThreads || [];
-    var total = 0, sampled = 0;
-    for (var task of tasks) {
-      if (task.sampled === false || !Number.isFinite(task.rate) || task.rate < 0) continue;
-      total += task.rate;
-      sampled++;
-    }
-    var provisional = tasks.filter(function (task) {
-      return task.sampled !== false && Number.isFinite(task.rate) && task.rate >= 0 && task.provisional;
-    }).length;
-    var title = tasks.length ? tasks.length + ' 个任务的合计输出速度' : '当前没有运行中的任务';
-    if (sampled < tasks.length) title += '，其中 ' + (tasks.length - sampled) + ' 个等待首批数据';
-    if (provisional) title += '，其中 ' + provisional + ' 个为流式估算，完成后校准';
-    return { value: sampled ? (provisional ? '~' : '') + fmtRate(total) : tasks.length ? '…' : '—',
-      count: tasks.length, title: title };
+    return H.totalSpeed(st);
   }
 
   function updateEntryBadge() {
@@ -302,7 +289,8 @@
           if (effortText) break;
         }
       }
-      return { model: text || model || '', reasoningEffort: effortText || effort || '' };
+      return { model: text || model || '', reasoningEffort: effortText || effort || '',
+        rawModel: model || '', rawEffort: effort || '' };
     }
     return {};
   }
@@ -414,31 +402,63 @@
   }
 
   // ---------- panel rendering ----------
-  function providerNameOf(st, id) {
-    if (!st || !st.providers) return '';
-    for (var i = 0; i < st.providers.length; i++) if (st.providers[i].id === id) return st.providers[i].name;
-    return id || '';
+  function providerNameOf(st, id) { return H.providerNameOf(st, id); }
+  function effectiveProviderId(st) { return H.effectiveProviderId(st); }
+  function findProvider(st, id) { return H.findProvider(st, id); }
+  function providerProfile(st, provider) { return H.providerProfile(st, provider, ui.picker); }
+  function currentProfile(st) { return H.currentProfile(st, ui.picker); }
+
+  var pickerSyncQueued = false;
+  function syncPickerFromHost() {
+    pickerSyncQueued = false;
+    if (!state || state.pending) return;
+    var picker = readPicker();
+    var changed = ui.picker.model !== picker.model || ui.picker.reasoningEffort !== picker.reasoningEffort ||
+      ui.picker.rawModel !== picker.rawModel || ui.picker.rawEffort !== picker.rawEffort;
+    if (!changed) return;
+    ui.picker = picker;
+    renderHud();
+    renderQuick(false);
+    if (ui.panelOpen && !panel.hidden) renderPanel(false);
   }
-  function effectiveProviderId(st) {
-    if (!st) return '';
-    return st.bindingProviderId || st.defaultProviderId || '__original__';
+  function schedulePickerSync() {
+    if (pickerSyncQueued) return;
+    pickerSyncQueued = true;
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(syncPickerFromHost);
+    } else if (typeof setTimeout === 'function') {
+      setTimeout(syncPickerFromHost, 0);
+    } else {
+      syncPickerFromHost();
+    }
   }
-  function findProvider(st, id) {
-    if (!st || !st.providers) return null;
-    for (var i = 0; i < st.providers.length; i++) if (st.providers[i].id === id) return st.providers[i];
-    return null;
-  }
-  function providerProfile(st, provider) {
-    var overrides = provider && provider.followCodex === false ? provider : {};
-    var defaults = st.codexDefaults || st.speed || {};
-    var effort = ui.picker.reasoningEffort || (ui.picker.model ? '' : defaults.reasoningEffort);
+  document.addEventListener('click', schedulePickerSync, true);
+  document.addEventListener('change', schedulePickerSync, true);
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'ArrowUp' ||
+        ev.key === 'ArrowDown' || ev.key === 'Enter') schedulePickerSync();
+  }, true);
+
+  function monitorPrefs() {
+    var prefs = state && state.monitor && state.monitor.prefs;
     return {
-      model: overrides.model || ui.picker.model || defaults.model || '跟随 Codex',
-      reasoningEffort: overrides.reasoningEffort || effort || '默认',
+      showProgressBars: !!(prefs && prefs.showProgressBars),
+      progressOpacity: prefs && Number.isFinite(Number(prefs.progressOpacity)) ? Number(prefs.progressOpacity) : 0.36,
+      progressHeight: prefs && Number.isFinite(Number(prefs.progressHeight)) ? Number(prefs.progressHeight) : 4,
     };
   }
-  function currentProfile(st) {
-    return providerProfile(st, findProvider(st, effectiveProviderId(st)));
+  function setLocalMonitorPrefs(patch) {
+    if (!state) return null;
+    state.monitor = state.monitor || {};
+    var merged = Object.assign({ showProgressBars: false, progressOpacity: 0.36, progressHeight: 4 },
+      state.monitor.prefs || {}, patch || {});
+    merged.showProgressBars = !!merged.showProgressBars;
+    var opacity = Number(merged.progressOpacity);
+    var height = Number(merged.progressHeight);
+    merged.progressOpacity = Number.isFinite(opacity) ? Math.max(0.1, Math.min(1, opacity)) : 0.36;
+    merged.progressHeight = Number.isFinite(height) ? Math.max(2, Math.min(14, Math.round(height))) : 4;
+    state.monitor.prefs = merged;
+    return merged;
   }
   function tag(text, cls) {
     return '<span class="cp-tag ' + (cls || '') + '">' + esc(text) + '</span>';
@@ -466,6 +486,69 @@
     if (src && src.indexOf('ccswitch') === 0) return 'CC Switch';
     if (src === 'config') return 'config.toml';
     return src || '';
+  }
+
+  var DEEPSEEK_EFFORT_OPTIONS = [
+    ['auto', '自动（按 Codex 请求匹配）'],
+    ['none', '关闭思考（none）'],
+    ['low', '轻度（low，最低思考）'],
+    ['high', '高强度（high）'],
+    ['max', '最大（max）'],
+  ];
+  function deepseekEffortOptionsHtml(value) {
+    var selected = String(value || 'auto');
+    if (!DEEPSEEK_EFFORT_OPTIONS.some(function (item) { return item[0] === selected; })) selected = 'auto';
+    return DEEPSEEK_EFFORT_OPTIONS.map(function (item) {
+      return '<option value="' + esc(item[0]) + '"' + (item[0] === selected ? ' selected' : '') + '>' + esc(item[1]) + '</option>';
+    }).join('');
+  }
+  function deepseekMappingPreview(st) {
+    var picker = ui.picker || {};
+    var model = picker.rawModel || picker.model || (st.codexDefaults && st.codexDefaults.model) || '';
+    var codexEffort = H.codexEffortValue(picker.rawEffort || picker.reasoningEffort ||
+      (st.codexDefaults && st.codexDefaults.reasoningEffort) || '');
+    var manual = String(st.deepseekEffort || (st.threadId ? 'auto' : st.deepseekDefaultEffort) || 'auto');
+    var mapped = H.mapEffortForDeepSeek(codexEffort || H.codexDefaultEffort(model));
+    var source = (model ? model + ' · ' : '') + (codexEffort || '默认');
+    return manual === 'auto'
+      ? 'Codex ' + source + ' → DeepSeek ' + mapped + '（自动）'
+      : 'Codex ' + source + ' → 自动 ' + mapped + ' · 当前固定 ' + manual;
+  }
+  function deepseekEffortHtml(st, quickMode) {
+    if (!H.detectDeepSeek(st)) return '';
+    var isNew = !st.threadId;
+    var value = st.deepseekEffort || (isNew ? st.deepseekDefaultEffort : 'auto') || 'auto';
+    var options = deepseekEffortOptionsHtml(value);
+    var preview = deepseekMappingPreview(st);
+    var mapping = 'DeepSeek 官方模型 deepseek-flash / deepseek-v4-pro 支持 none / low / high / max；' +
+      'Codex 对应：none→none · minimal/low→low · medium/high/xhigh→high · max/ultra→max；代码审查固定 low。';
+    var status = st.pendingDeepseekEffort
+      ? '待本轮结束后生效：' + st.pendingDeepseekEffort + ' · '
+      : (isNew ? '用于之后的新对话 · ' : '切换后下一轮立即生效 · ');
+    if (quickMode) {
+      return '<div class="cp-quick-effort">' +
+        '<label for="cp-quick-effort-select">DeepSeek 思考强度</label>' +
+        '<select id="cp-quick-effort-select" data-cp-quick-field="deepseek-effort" aria-label="DeepSeek 思考强度">' + options + '</select>' +
+        '<div class="cp-ds-mapping" title="' + esc(mapping) + '">' + esc(preview) + '</div>' +
+        '<div class="cp-quick-effort-hint" title="' + esc(mapping) + '">' + esc(status) +
+        ' · ' + esc(mapping) + ' · HUD 显示上次实际强度</div></div>';
+    }
+    return '<div class="cp-card cp-deepseek-card" data-deepseek-effort-card="1">' +
+      '<div class="cp-between"><span class="cp-name">DeepSeek 思考强度</span>' +
+      tag(isNew ? '新对话' : '当前对话', 'accent') + '</div>' +
+      '<div class="cp-input-row" style="margin:8px 0 0"><label>' +
+      (isNew ? '新对话默认思考强度' : '当前对话思考强度（下一轮立即生效）') + '</label>' +
+      '<select data-cp-field="deepseek-effort" aria-label="DeepSeek 思考强度">' + options + '</select></div>' +
+      '<div class="cp-ds-mapping" data-cp-ds-mapping="1" title="' + esc(mapping) + '">' + esc(preview) + '</div>' +
+      '<div class="cp-hint" title="' + esc(mapping) + '">' + esc(mapping) + '</div>' +
+      '<div class="cp-hint">' + esc(status) + (isNew ? '之后新建的对话使用此设置；已有对话保持各自设置。' : '只影响当前对话下一轮请求。') +
+      '自动模式按 Codex 本次请求的模型与思考强度匹配 DeepSeek 的 none / low / high / max；代码审查固定用最低的 low。HUD 显示上次实际使用的强度。</div></div>';
+  }
+  function sendDeepseekEffort(st, value) {
+    var action = { type: 'setDeepseekEffort', effort: String(value || 'auto') };
+    if (st && st.threadId) action.threadId = st.threadId;
+    else if (st && st.clientDraft && st.clientThreadId) action.draftClient = st.clientThreadId;
+    send(action);
   }
 
   function providerCardHtml(st, p) {
@@ -522,7 +605,14 @@
     var isNew = ui.editing === 'new';
     var modelOnly = ui.editing === '__original__' || ui.editing.startsWith('cfg:');
     var d = ui.draft;
-    var efforts = [
+    var deepseekDraft = /deepseek/i.test([d.name, d.model, d.baseUrl].join(' '));
+    var efforts = deepseekDraft ? [
+      ['', '跟随 Codex（缺省时用 DeepSeek 默认 high）'],
+      ['none', 'none（关闭思考）'],
+      ['low', 'low（最低思考）'],
+      ['high', 'high（默认 / 高）'],
+      ['max', 'max（最大）'],
+    ] : [
       ['', '跟随 Codex 当前设置'],
       ['minimal', 'minimal（最低）'],
       ['low', 'low（低）'],
@@ -551,7 +641,9 @@
       (d.followCodex ? '<div class="cp-hint">使用输入框当前选择。需要指定 DeepSeek 等模型时，请关闭此开关。</div>' :
         '<div class="cp-input-row"><label>模型</label><input type="text" data-cp-field="model" placeholder="留空跟随 Codex 当前模型" value="' + esc(d.model || '') + '"></div>' +
         '<div class="cp-input-row"><label>思考强度</label><select data-cp-field="reasoningEffort">' + effortOptions + '</select></div>' +
-        '<div class="cp-hint">仅覆盖已填写的选项，留空的选项沿用 Codex 当前设置。</div>') +
+        '<div class="cp-hint">' + (deepseekDraft
+          ? 'DeepSeek 官方支持 none / low / high / max。对话中的下拉框会按 Codex 本次请求自动匹配并优先于这里的默认值；代码审查固定 low。'
+          : '仅覆盖已填写的选项，留空的选项沿用 Codex 当前设置。') + '</div>') +
       '<div class="cp-actions">' +
       '<button class="cp-btn primary" data-cp-action="save-provider">保存</button>' +
       '<button class="cp-btn" data-cp-action="cancel-edit">取消</button>' +
@@ -611,206 +703,6 @@
     return html;
   }
 
-  // Each conversation is measured against its own completed-request average.
-  var bands = {
-    high: { symbol: '↑', label: '高于均速' },
-    near: { symbol: '≈', label: '接近均速' },
-    low: { symbol: '↓', label: '低于均速' },
-    unknown: { symbol: '', label: '' },
-  };
-  function speedBand(rate, avg) {
-    if (!(avg > 0) || !Number.isFinite(rate)) return 'unknown';
-    var ratio = rate / avg;
-    return ratio > 1.1 ? 'high' : ratio < 0.9 ? 'low' : 'near';
-  }
-
-  function sparkline(sp, key) {
-    var values = sp.trend || [];
-    var avg = sp.avg > 0 ? sp.avg : 0;
-    var peak = Math.max(avg * 1.25, ...values, 0.01);
-    function y(rate) { return +(29 - 26 * rate / peak).toFixed(2); }
-    var chart = '';
-    var stroke = 'var(--cp-text-3)';
-    if (avg) {
-      // A vertical gradient with sharp stops splits even a single steep
-      // segment exactly where it crosses the two comparison thresholds.
-      var high = y(1.1 * avg), low = y(0.9 * avg);
-      chart = '<defs><linearGradient id="' + key + '" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="32">' +
-        '<stop offset="' + high / 32 + '" stop-color="var(--cp-ok)"/><stop offset="' + high / 32 + '" stop-color="var(--cp-accent)"/>' +
-        '<stop offset="' + low / 32 + '" stop-color="var(--cp-accent)"/><stop offset="' + low / 32 + '" stop-color="var(--cp-danger)"/>' +
-        '</linearGradient></defs><path class="cp-mean" d="M0 ' + y(avg) + 'H100"/>';
-      stroke = 'url(#' + key + ')';
-    }
-    if (values.length) {
-      var points = values.map(function (v, i) {
-        return (values.length === 1 ? 96 : +(3 + 93 * i / (values.length - 1)).toFixed(1)) + ',' + y(v);
-      });
-      var last = values[values.length - 1];
-      chart += '<polyline stroke="' + stroke + '" points="' + points.join(' ') + '"/>' +
-        '<circle class="cp-' + speedBand(last, avg) + '" cx="96" cy="' + y(last) + '" r="2.7" fill="currentColor"/>';
-    }
-    return '<svg class="cp-trend" aria-hidden="true" viewBox="0 0 100 32" preserveAspectRatio="none">' + chart + '</svg>';
-  }
-
-  function latencySparkline(sp, key) {
-    var raw = Array.isArray(sp.firstTokenTrend) ? sp.firstTokenTrend : [];
-    var values = raw.filter(function (v) { return Number.isFinite(v) && v >= 0; });
-    if (!values.length && Number.isFinite(sp.firstTokenMs) && sp.firstTokenMs >= 0) values = [sp.firstTokenMs];
-    if (!values.length) return '';
-    var sum = 0;
-    for (var i = 0; i < values.length; i++) sum += values[i];
-    var mean = sum / values.length;
-    var peak = Math.max(mean * 1.25, Math.max.apply(null, values), 1);
-    function y(ms) { return +(29 - 26 * ms / peak).toFixed(2); }
-    var chart = '';
-    var stroke = 'var(--cp-text-3)';
-    if (mean > 0) {
-      // Lower latency is faster: the top half is red and the bottom half green.
-      var slow = y(1.1 * mean), fast = y(0.9 * mean);
-      chart = '<defs><linearGradient id="' + key + '" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="32">' +
-        '<stop offset="' + slow / 32 + '" stop-color="var(--cp-danger)"/><stop offset="' + slow / 32 + '" stop-color="var(--cp-accent)"/>' +
-        '<stop offset="' + fast / 32 + '" stop-color="var(--cp-accent)"/><stop offset="' + fast / 32 + '" stop-color="var(--cp-ok)"/>' +
-        '</linearGradient></defs><path class="cp-mean" d="M0 ' + y(mean) + 'H100"/>';
-      stroke = 'url(#' + key + ')';
-    }
-    if (values.length > 1) {
-      var points = values.map(function (v, index) {
-        return +(3 + 93 * index / (values.length - 1)).toFixed(1) + ',' + y(v);
-      });
-      chart += '<polyline stroke="' + stroke + '" points="' + points.join(' ') + '"/>';
-    }
-    var last = values[values.length - 1];
-    var ratio = mean > 0 ? last / mean : 1;
-    var band = ratio < 0.9 ? 'cp-high' : ratio > 1.1 ? 'cp-low' : 'cp-near';
-    chart += '<circle class="' + band + '" cx="96" cy="' + y(last) + '" r="2.7" fill="currentColor"/>';
-    return '<svg class="cp-trend cp-latency-trend" aria-hidden="true" viewBox="0 0 100 32" preserveAspectRatio="none" title="首字耗时走势，越低越快">' +
-      chart + '</svg>';
-  }
-
-  function totalsHtml(sp) {
-    var hasTokens = Number.isFinite(sp.totalTokens) && sp.totalTokens >= 0;
-    var hasMs = Number.isFinite(sp.totalMs) && sp.totalMs >= 0;
-    if (!hasTokens && !hasMs) return '';
-    var parts = [];
-    if (hasTokens) parts.push('<span>累计 ' + fmtTokens(sp.totalTokens) + '</span>');
-    if (hasMs) parts.push('<span>总耗时 ' + fmtDuration(sp.totalMs) + '</span>');
-    var tip = '本对话累计使用 ' + (hasTokens ? fmtTokens(sp.totalTokens) : '未知') +
-      '，总耗时 ' + (hasMs ? fmtDuration(sp.totalMs) : '未知');
-    return '<span class="cp-conversation-totals" title="' + esc(tip) + '">' + parts.join('') + '</span>';
-  }
-
-  function contextRing(sp) {
-    var known = Number.isFinite(sp.contextWindow) && sp.contextWindow > 0 && Number.isFinite(sp.contextLeft);
-    var used = known ? Math.min(sp.contextWindow, Math.max(0, sp.contextWindow - sp.contextLeft)) : 0;
-    var pct = known ? Math.min(100, Math.max(0, +(100 * used / sp.contextWindow).toFixed(1))) : 0;
-    var tone = pct >= 90 ? 'danger' : pct >= 80 ? 'warn' : pct >= 50 ? 'ok' : 'accent';
-    var stroke = tone === 'warn' ? 'var(--cp-context-warn)' : 'var(--cp-' + tone + ')';
-    var shown = known ? Math.max(0, Math.min(100, Math.floor(pct))) : '—';
-    var label = known ? '已用上下文 ' + pct + '%（' + fmtInt(used) + ' / ' +
-      fmtInt(sp.contextWindow) + ' tokens）' : '暂无上下文用量';
-    var circle = '<circle cx="16" cy="16" r="13" pathLength="100" ';
-    var active = sp.running && !sp.completedAt && !sp.loading;
-    var motion = active ? ' data-cp-ring="' + esc(sp.id) + '"' : '';
-    var className = known ? 'cp-context cp-context-' + tone : 'cp-context cp-context-unknown';
-    return '<span class="' + className + '"' + motion + ' title="' + label + '" aria-label="' + label + '" role="img">' +
-      '<svg width="28" height="28" viewBox="0 0 32 32" fill="none" stroke-width="3" aria-hidden="true">' +
-      circle + 'stroke="var(--cp-border-strong)"' + (known ? '' : ' stroke-dasharray="10 10"') +
-      (active && !pct ? ' class="cp-ring-wait"' : '') + '/>' +
-      (known ? circle + 'transform="rotate(-90 16 16)" stroke="' + stroke + '" stroke-dasharray="' + pct + ' 100"' +
-        (active && pct ? ' class="cp-ring-fill" style="--cp-used:' + pct + '"' : '') + '/>' : '') +
-      '</svg><span class="cp-context-value" aria-hidden="true">' + shown + '</span></span>';
-  }
-
-  function requestProfileHtml(sp, current) {
-    var model = String(sp.model || '').trim();
-    var effort = String(sp.reasoningEffort || '').trim();
-    if (!model && !effort) return '';
-    var parts = [];
-    if (model) parts.push('模型 ' + model);
-    parts.push('思考 ' + (effort || '默认'));
-    var label = parts.join(' · ');
-    return '<span class="cp-request-profile" title="' + (current ? '当前选择' : '实际请求') + ' · ' + esc(label) + '">' + esc(label) + '</span>';
-  }
-
-  function threadProviderHtml(st, binding) {
-    var provider = findProvider(st, binding || st.defaultProviderId || '__original__');
-    var name = provider ? provider.name : '供应商不可用';
-    var label = (binding ? '供应商 ' : '默认供应商 ') + name;
-    return '<span class="cp-thread-provider" title="' + esc(label) + '">' + icon('layers', 13) +
-      '<span>' + esc(name) + '</span></span>';
-  }
-
-  function speedRow(st, sp, scope) {
-    var current = sp.id === st.threadId;
-    var title = (current && (ui.threadTitle || st.threadTitle)) || sp.title || '对话 ' + shortId(sp.id) + '…' + sp.id.slice(-4);
-    var live = sp.running && sp.sampled !== false && Number.isFinite(sp.rate);
-    var provisional = !!(live && sp.provisional);
-    var rate = live ? (provisional ? '~' : '') + fmtRate(sp.rate) : sp.running || sp.loading ? '…' : '—';
-    var avg = sp.avg > 0 ? fmtRate(sp.avg) : '—';
-    var band = live && !provisional ? speedBand(sp.rate, sp.avg) : 'unknown';
-    var status = sp.loading ? '读取中…' : sp.running ? (live ? (provisional ? '生成中 · 估算' : '生成中') : '等待采样') :
-      sp.completedAt ? '已完成' : sp.archived ? '已归档' : '空闲';
-    var output = sp.output != null ? '输出 ' + fmtInt(sp.output) : '';
-    var meta = sp.loading || (sp.running && !live) ? status : output;
-    var cache = Number.isFinite(sp.cacheHit) ? +(sp.cacheHit * 100).toFixed(1) + '%' : '—';
-    var cacheLabel = (sp.cacheLast ? '最近一次请求' : '本对话累计') + '缓存命中率 ' + cache;
-    var ms = sp.firstTokenMs;
-    var measured = Number.isFinite(ms) && ms >= 0;
-    var latency = !measured ? '—' : ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(2) + ' s';
-    var latencyTip = '最近测得的首字耗时' + (measured ? ' ' + ms + ' ms' : '暂不可用') +
-      '，从网关发出请求到收到首段正文、推理或工具参数；折线为历次请求首字耗时，越低越快（绿快红慢）';
-    var totalsTip = Number.isFinite(sp.totalTokens) || Number.isFinite(sp.totalMs)
-      ? '\n本对话累计 ' + fmtTokens(sp.totalTokens) + ' · 总耗时 ' + fmtDuration(sp.totalMs) : '';
-    var tip = title + ' · ' + sp.id + '\n' + status + ' · ' +
-      (provisional ? '~' + fmtRate(sp.rate) + ' tok/s（流式估算，完成后校准）' :
-        rate + ' tok/s ' + bands[band].label) + ' · 请求均速 ' + avg + ' tok/s' + totalsTip +
-      '\n虚线为请求均速/首字均线，点击定位到对话';
-    var speedNumbers = sp.loading ? '<span class="cp-idle">' + status + '</span>' :
-      sp.running ? '<span class="hud-speed cp-' + band + '">' + (bands[band].symbol ? bands[band].symbol + ' ' : '') +
-        rate + '</span><span class="hud-avg">均 ' + avg + '</span>' :
-      sp.avg > 0 ? '<span class="hud-avg cp-avg-main">均 ' + avg + '</span><span class="cp-idle">' + status + '</span>' :
-      '<span class="cp-idle">' + status + '</span>';
-    return '<button class="cp-speed-row" data-cp-action="open-thread" data-id="' + esc(sp.id) +
-      '" title="' + esc(tip) + '"' + (current ? ' aria-current="true"' : '') + '>' +
-      '<span class="cp-thread-title">' + (current ? tag('当前', 'accent') : '') +
-      '<span class="cp-name">' + esc(title) + '</span>' +
-      threadProviderHtml(st, sp.bindingProviderId || (current && st.bindingProviderId)) + '</span>' +
-      '<span class="cp-thread-info"><span class="cp-thread-sub">' +
-      contextRing(sp) + '<span title="' + cacheLabel + '">缓存 ' + cache + '</span>' +
-      (meta ? '<span class="cp-output">· ' + esc(meta) + '</span>' : '') + '</span>' +
-      totalsHtml(sp) +
-      requestProfileHtml(current ? currentProfile(st) : sp, current) + '</span>' +
-      '<span class="cp-request-stats">' +
-      '<span class="cp-speed-chart">' + sparkline(sp, 'cp-line-' + scope + '-' + esc(sp.id)) + '</span>' +
-      '<span class="cp-rates cp-' + band + '">' + speedNumbers + '</span>' +
-      '<span class="cp-latency-chart">' + latencySparkline(sp, 'cp-lat-' + scope + '-' + esc(sp.id)) + '</span>' +
-      '<span class="cp-latency-label" title="' + latencyTip + '">首字 ' + latency + '</span></span></button>';
-  }
-
-  function liveRows(st, scope) {
-    var rows = '';
-    if (st.threadId) rows += speedRow(st, Object.assign({ id: st.threadId }, st.speed), scope);
-    else if (!st.pending) rows += '<div class="cp-draft-profile">' + requestProfileHtml(currentProfile(st), true) +
-      threadProviderHtml(st, '') + '</div>';
-    for (var t of st.activeThreads || []) {
-      if (t.id !== st.threadId) rows += speedRow(st, Object.assign({ running: true }, t), scope);
-    }
-    if (scope === 'hud' && st.prefs?.recentVisible !== false && st.recentThreads?.length) {
-      rows += '<button class="cp-recent-toggle" data-cp-action="fold-recent" aria-expanded="' + !ui.recentFolded +
-        '">最近完成 · ' + st.recentThreads.length + icon('chevron', 13) + '</button>';
-      if (!ui.recentFolded) {
-        for (var recent of st.recentThreads) rows += speedRow(st, recent, scope);
-      }
-    }
-    return rows ? '<div class="cp-live-list">' + rows + '</div>' : '';
-  }
-
-  function totalHtml(st) {
-    var total = totalSpeed(st);
-    return '<div class="cp-total" title="' + esc(total.title) + '"><span>合计</span><strong>' + total.value +
-      '</strong><span>tok/s</span><span class="cp-count">' + total.count + ' 个生成中</span></div>';
-  }
-
   function legendHtml() {
     return '<div class="cp-legend"><span>虚线 · 请求均速</span><span class="cp-high">↑ 高于</span>' +
       '<span class="cp-near">≈ ±10% 内</span><span class="cp-low">↓ 低于</span></div>';
@@ -821,8 +713,18 @@
   }
 
   function statsHtml(st) {
-    var h = '<div class="cp-section">' + totalHtml(st) +
-      liveRows(st, 'panel') + legendHtml() +
+    var options = {
+      scope: 'panel',
+      fresh: true,
+      picker: ui.picker,
+      currentProfile: currentProfile(st),
+      lastRequestProfile: st.lastRequestProfile,
+      threadTitle: ui.threadTitle,
+      recentFolded: ui.recentFolded,
+      progress: monitorPrefs(),
+    };
+    var h = '<div class="cp-section">' + H.totalHtml(st, options) +
+      H.liveRows(st, options) + legendHtml() +
       '<div class="cp-hint">速度按每次模型请求返回的输出 token 与请求耗时计算，工具执行和请求之间的等待不计入；流式期间以 ~ 显示估算速度，完成后用实际用量校准。首字折线为历次请求首字耗时，越低越快。</div>';
     if (st.threadId) {
       h += '<div class="cp-sub" style="margin-top:8px;">当前供应商：<b>' + esc(providerNameOf(st, effectiveProviderId(st)) || '—') +
@@ -835,6 +737,8 @@
   function panelHtml(st, stats) {
     var h = '<div id="cp-stats">' + stats + '</div>';
     if (st.pending) return h + '<div class="cp-hint">' + esc(st.selectionError || '正在识别当前对话，暂时无法切换供应商。') + '</div>';
+    var dsEffort = deepseekEffortHtml(st, false);
+    if (dsEffort) h += '<div class="cp-section" id="cp-deepseek-effort-section">' + dsEffort + '</div>';
     h += '<div class="cp-section"><div class="cp-section-head"><div class="cp-section-title">' +
       (st.threadId ? '供应商' : '新对话供应商') + '</div>';
     if (!ui.editing) {
@@ -873,6 +777,21 @@
           (n === (st.prefs?.recentCount || 2) ? ' checked' : '') + '><span>' + n + '</span></label>';
       }).join('') + '</div></div>' +
       '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-entry"' + (!st.prefs || st.prefs.entrySpeedVisible !== false ? ' checked' : '') + '> 侧栏显示运行中任务的总速度</label></div>' +
+      (function () {
+        var progress = monitorPrefs();
+        var opacityPct = Math.round(progress.progressOpacity * 100);
+        var barHeight = Math.round(progress.progressHeight);
+        return '<div class="cp-pref-row"><label><input type="checkbox" role="switch" data-cp-field="pref-progress-show"' +
+          (progress.showProgressBars ? ' checked' : '') + '> 显示半透明上下文进度条</label></div>' +
+          '<div class="cp-pref-row cp-pref-slider"><div class="cp-pref-range-head"><span>进度条不透明度</span>' +
+          '<output data-cp-output="pref-progress-opacity">' + opacityPct + '%</output></div>' +
+          '<input type="range" min="10" max="100" step="1" data-cp-field="pref-progress-opacity" value="' + opacityPct +
+          '" aria-label="进度条不透明度"></div>' +
+          '<div class="cp-pref-row cp-pref-slider"><div class="cp-pref-range-head"><span>进度条高度</span>' +
+          '<output data-cp-output="pref-progress-height">' + barHeight + ' px</output></div>' +
+          '<input type="range" min="2" max="14" step="1" data-cp-field="pref-progress-height" value="' + barHeight +
+          '" aria-label="进度条高度"></div>';
+      })() +
       '</div></div>';
 
     // Status footer
@@ -928,21 +847,22 @@
     var page = state.threadPage;
     var content = '<div class="cp-hint">正在读取对话…</div>';
     if (page && page.query === ui.browse.query && page.page === Math.min(ui.browse.page, page.pages - 1)) {
-      content = page.items.map(function (t) { return speedRow(state, t, 'browse'); }).join('') ||
+      var browseRowOptions = {
+        scope: 'browse', fresh: true, picker: ui.picker,
+        currentProfile: currentProfile(state), threadTitle: ui.threadTitle,
+      };
+      content = page.items.map(function (t) { return H.speedRow(state, t, browseRowOptions); }).join('') ||
         '<div class="cp-empty-note">没有找到对话</div>';
       content += '<div class="cp-between cp-pager"><span class="cp-sub">共 ' + page.total + ' 个对话</span>' +
         '<div class="cp-row"><button data-cp-action="prev" class="cp-btn"' + (page.page ? '' : ' disabled') + '>上一页</button>' +
         '<span class="cp-sub">' + (page.page + 1) + ' / ' + page.pages + '</span>' +
         '<button data-cp-action="next" class="cp-btn"' + (page.page + 1 >= page.pages ? ' disabled' : '') + '>下一页</button></div></div>';
     }
-    updateSpeeds(panel.querySelector('#cp-results'), totalHtml(state) + legendHtml() + content);
+    updateSpeeds(panel.querySelector('#cp-results'), H.totalHtml(state, { fresh: true }) + legendHtml() + content);
   }
 
-  function renderPanel(force) {
-    if (!panel || panel.hidden) return;
-    if (!state) return;
-    if (ui.browse) { renderBrowse(force); return; }
-    var sig = JSON.stringify({
+  function panelSignature() {
+    return JSON.stringify({
       threadId: state.threadId,
       pending: state.pending,
       queued: state.pendingProviderId,
@@ -951,7 +871,14 @@
       def: state.defaultProviderId,
       providers: state.providers,
       profile: providerProfile(state, null),
+      deepseek: H.detectDeepSeek(state),
+      deepseekEffort: state.deepseekEffort,
+      deepseekDefaultEffort: state.deepseekDefaultEffort,
+      pendingDeepseekEffort: state.pendingDeepseekEffort,
+      currentProfile: currentProfile(state),
+      picker: ui.picker,
       prefs: state.prefs,
+      progress: monitorPrefs(),
       cc: ui.ccOpen && state.ccSwitch && state.ccRevision,
       status: state.status && {
         g: state.status.gatewayOk, ge: state.status.gatewayError, oe: state.status.overlayError,
@@ -960,6 +887,13 @@
       editing: ui.editing,
       running: !!(state.speed && state.speed.running),
     });
+  }
+
+  function renderPanel(force) {
+    if (!panel || panel.hidden) return;
+    if (!state) return;
+    if (ui.browse) { renderBrowse(force); return; }
+    var sig = panelSignature();
     var stats = statsHtml(state);
     if (!force && sig === ui.lastSig) {
       if (stats !== ui.lastStats) {
@@ -1040,8 +974,14 @@
       var host = p.host || p.baseUrl || '';
       var source = p.mergedCcSwitch ? '原配置 + CC Switch' : sourceLabel(p.source);
       var tip = current && st.pendingProviderId ? '取消待切换' : p.name + ' · ' + source + ' · ' + (p.baseUrl || host);
-      var profile = providerProfile(st, p);
-      var quickOverride = ' · ' + profile.model + ' / ' + profile.reasoningEffort;
+      var profile = current && H.detectDeepSeek(st)
+        ? currentProfile(st) : providerProfile(st, p);
+      var lastProfile = current && H.detectDeepSeek(st)
+        ? (st.lastRequestProfile || (st.currentProfile && st.currentProfile.lastRequest ? st.currentProfile : null))
+        : null;
+      var quickOverride = lastProfile
+        ? ' · ' + lastProfile.model + ' · 上次思考 ' + lastProfile.reasoningEffort
+        : ' · ' + profile.model + ' / ' + profile.reasoningEffort;
       rows += '<button class="cp-quick-item' + (current ? ' current' : '') + '" role="menuitemradio" aria-checked="' + current +
         '" data-cp-quick-provider="' + esc(p.id) + '" title="' + esc(tip) + '">' +
         providerIcon(p) + '<span class="cp-quick-info"><span class="cp-quick-name">' + esc(p.name) + (st.pendingProviderId === p.id ? ' · 待切换' : '') + '</span>' +
@@ -1055,6 +995,7 @@
     return '<div class="cp-quick-head"><span class="cp-quick-title">' + title + '</span>' +
       '<button class="cp-close" data-cp-action="close-quick" aria-label="关闭">' + icon('close', 16) + '</button></div>' +
       (st.threadId ? '<div class="cp-quick-sub">' + esc(threadText) + '</div>' : '') +
+      deepseekEffortHtml(st, true) +
       '<div class="cp-quick-list">' + rows + '</div>' +
       '<div class="cp-quick-foot"><span class="cp-quick-hint">' + esc(hint) + '</span>' +
       '<button class="cp-link" data-cp-action="open-panel">详细面板' + icon('arrow', 15) + '</button></div>';
@@ -1127,6 +1068,16 @@
     var step = ev.key === 'ArrowDown' ? 1 : -1;
     if (i < 0 && step < 0) i = 0;
     items[(i + step + items.length) % items.length].focus();
+  });
+
+  quick.addEventListener('change', function (ev) {
+    var field = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-cp-quick-field');
+    if (field !== 'deepseek-effort' || !state) return;
+    state.deepseekEffort = ev.target.value;
+    if (!state.threadId) state.deepseekDefaultEffort = ev.target.value;
+    sendDeepseekEffort(state, ev.target.value);
+    renderHud();
+    renderQuick(true);
   });
 
   document.addEventListener('pointerdown', function (ev) {
@@ -1266,6 +1217,28 @@
     if (field === 'name' || field === 'baseUrl' || field === 'apiKey' || field === 'model' || field === 'reasoningEffort') {
       ui.draft[field] = ev.target.value;
     }
+    if (field === 'pref-progress-opacity' || field === 'pref-progress-height') {
+      var rawValue = Number(ev.target.value);
+      var patch = field === 'pref-progress-opacity'
+        ? { progressOpacity: Math.max(0.1, Math.min(1, rawValue / 100)) }
+        : { progressHeight: Math.max(2, Math.min(14, Math.round(rawValue))) };
+      var merged = setLocalMonitorPrefs(patch);
+      var output = panel.querySelector('[data-cp-output="' + field + '"]');
+      if (output) output.textContent = field === 'pref-progress-opacity'
+        ? Math.round(merged.progressOpacity * 100) + '%' : merged.progressHeight + ' px';
+      send({ type: 'setMonitorPrefs', prefs: patch });
+      renderHud();
+      if (state && !panel.hidden) {
+        var nextStats = statsHtml(state);
+        var statsTarget = panel.querySelector('#cp-stats');
+        if (statsTarget && nextStats !== ui.lastStats) {
+          updateSpeeds(statsTarget, nextStats);
+          ui.lastStats = nextStats;
+        }
+        ui.lastSig = panelSignature();
+      }
+      return;
+    }
   });
 
   panel.addEventListener('change', function (ev) {
@@ -1278,6 +1251,15 @@
       return;
     }
     if (field === 'model' || field === 'reasoningEffort') { ui.draft[field] = t.value; return; }
+    if (field === 'deepseek-effort') {
+      if (!state) return;
+      state.deepseekEffort = t.value;
+      if (!state.threadId) state.deepseekDefaultEffort = t.value;
+      sendDeepseekEffort(state, t.value);
+      renderHud();
+      renderPanel(true);
+      return;
+    }
     if (field === 'cc-item') {
       var id = t.getAttribute('data-id');
       if (t.checked) ui.importChecked[id] = true; else delete ui.importChecked[id];
@@ -1294,6 +1276,14 @@
     }
     if (field === 'pref-recent-count') { send({ type: 'setPrefs', prefs: { recentCount: Number(t.value) } }); return; }
     if (field === 'pref-entry') { send({ type: 'setPrefs', prefs: { entrySpeedVisible: !!t.checked } }); updateEntryBadge(); return; }
+    if (field === 'pref-progress-show') {
+      var showProgress = !!t.checked;
+      setLocalMonitorPrefs({ showProgressBars: showProgress });
+      send({ type: 'setMonitorPrefs', prefs: { showProgressBars: showProgress } });
+      renderHud();
+      renderPanel(true);
+      return;
+    }
   });
 
   // ---------- confirmation modal (secondary confirm before switching URL/key) ----------
@@ -1406,8 +1396,14 @@
   }
 
   function syncHudVisibility() {
+    var external = !!(state && state.monitor && state.monitor.external);
     var visible = state ? (!state.prefs || state.prefs.hudVisible !== false) : true;
+    visible = visible && !external;
     hud.hidden = !visible;
+    if (!visible && ui.quickOpen) {
+      ui.quickOpen = false;
+      quick.hidden = true;
+    }
     if (visible) applyHudPosition();
   }
 
@@ -1431,8 +1427,18 @@
       if (selected) selected.focus();
     }
   });
+  hud.addEventListener('change', function (ev) {
+    var field = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-cp-hud-field');
+    if (field !== 'deepseek-effort' || !state) return;
+    state.deepseekEffort = ev.target.value;
+    if (!state.threadId) state.deepseekDefaultEffort = ev.target.value;
+    sendDeepseekEffort(state, ev.target.value);
+    renderHud();
+    renderQuick(false);
+    if (ui.panelOpen && !panel.hidden) renderPanel(false);
+  });
   hud.addEventListener('pointerdown', function (ev) {
-    if (ev.button !== 0 || ev.target?.closest('button')) return;
+    if (ev.button !== 0 || ev.target?.closest('button,select,input,label')) return;
     var rect = hud.getBoundingClientRect();
     drag = { startX: ev.clientX, startY: ev.clientY, left: rect.left, top: rect.top, moved: false };
     try { hud.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
@@ -1474,17 +1480,20 @@
   function renderHud() {
     var st = state;
     if (!st) return;
-    var name = providerNameOf(st, effectiveProviderId(st)) || '—';
-    if (st.pendingProviderId) name += ' · 待切换 ' + providerNameOf(st, st.pendingProviderId);
-    if (st.pending) name = st.selectionError || '正在识别对话…';
-    var html = '<div class="hud-head" title="拖动可移动">' + totalHtml(st) +
-      '<button class="cp-close" data-cp-action="fold" aria-expanded="' + !ui.folded +
-      '" aria-label="' + (ui.folded ? '展开对话' : '收起对话') + '">' + icon('chevron', 15) + '</button></div>';
-    if (!ui.folded) {
-      html += liveRows(st, 'hud') + '<div class="hud-foot"><button class="hud-provider" data-cp-action="provider" ' +
-        'aria-haspopup="menu" aria-expanded="' + ui.quickOpen + '" title="' + esc(name) + '">' + icon('layers', 15) +
-        '<span>' + esc(name) + '</span>' + icon('chevron', 13) + '</button>' + browseButton() + '</div>';
-    }
+    var html = H.renderHud(st, {
+      folded: ui.folded,
+      fresh: true,
+      scope: 'hud',
+      picker: ui.picker,
+      currentProfile: currentProfile(st),
+      lastRequestProfile: st.lastRequestProfile,
+      threadTitle: ui.threadTitle,
+      recentFolded: ui.recentFolded,
+      progress: monitorPrefs(),
+      providerMenu: true,
+      deepseekControl: true,
+      providerExpanded: ui.quickOpen,
+    });
     updateSpeeds(hud, html);
     syncHudVisibility();
     if (ui.quickOpen) positionQuick();
@@ -1496,7 +1505,8 @@
     var info = detectThread();
     var picker = info.pending ? {} : readPicker();
     var needsApply = !state || ui.refreshAfterPress || !!saving || !!actions.length || ui.threadTitle !== info.title ||
-      ui.picker.model !== picker.model || ui.picker.reasoningEffort !== picker.reasoningEffort;
+      ui.picker.model !== picker.model || ui.picker.reasoningEffort !== picker.reasoningEffort ||
+      ui.picker.rawModel !== picker.rawModel || ui.picker.rawEffort !== picker.rawEffort;
     ui.picker = picker;
     if (!entryEl || !entryEl.isConnected || !entryAnchor || entryAnchor.nextElementSibling !== entryEl ||
         !host.isConnected || !lightStyle.isConnected) ensureEntry();
@@ -1505,13 +1515,16 @@
     if (saving === 'queued') saving = 'sent';
     if (!sameSelection(info)) {
       actions = actions.filter(function (a) {
-        return a.type !== 'bindThread' && a.type !== 'setDefaultProvider';
+        if (a.type === 'bindThread') return false;
+        if ((a.type === 'setDefaultProvider' || a.type === 'setDeepseekEffort') && a.threadId) return false;
+        return true;
       });
     }
     ui.threadTitle = info.title;
     return { threadId: info.id, clientThreadId: info.clientThreadId || '', hasMessages: !!info.hasMessages,
       browse: ui.browse,
       pending: !!info.pending, remote: !!info.remote, actions: actions, needsApply: needsApply,
+      picker: picker,
       ccOpen: ui.panelOpen && ui.ccOpen && !info.pending,
       ccRevision: state && state.ccSwitch ? state.ccRevision : null };
   };

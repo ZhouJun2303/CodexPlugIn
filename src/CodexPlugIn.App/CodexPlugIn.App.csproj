@@ -24,7 +24,12 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
     <EmbeddedResource Include="..\..\inject\*.*" LogicalName="plugin-runtime/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Monitor\monitor.html" LogicalName="monitor-ui/monitor.html" />
+    <EmbeddedResource Include="Monitor\monitor.css" LogicalName="monitor-ui/monitor.css" />
+    <EmbeddedResource Include="Monitor\monitor.js" LogicalName="monitor-ui/monitor.js" />
     <Resource Include="Assets\app.ico" />
   </ItemGroup>
 

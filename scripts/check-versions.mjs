@@ -1,5 +1,5 @@
-// One version, taken from CodexPlugIn.App.csproj, must match the docs and be tag-consistent.
-// Usage: node scripts/check-versions.mjs [--tag v1.0.0]
+// One version, taken from CodexPlugIn.App.csproj, must match the docs, manifest and tag.
+// Usage: node scripts/check-versions.mjs [--tag v1.0.0] [--release]
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,7 @@ function read(path) {
 const args = process.argv.slice(2);
 const tagIndex = args.indexOf("--tag");
 const tag = tagIndex >= 0 ? args[tagIndex + 1] : null;
+const release = args.includes("--release");
 
 const csproj = read("src/CodexPlugIn.App/CodexPlugIn.App.csproj");
 const csprojVersion = csproj.match(/<Version>(\d+\.\d+\.\d+)<\/Version>/)?.[1];
@@ -28,9 +29,26 @@ if (readmeVersion !== csprojVersion) problems.push(`README.md 当前版本 is ${
 
 try {
   const latest = JSON.parse(read("latest.json"));
-  if (!/^\d+\.\d+\.\d+$/.test(String(latest.appVersion ?? ""))) problems.push("latest.json appVersion is not x.y.z");
+  if (latest.appVersion !== csprojVersion) {
+    problems.push(`latest.json appVersion is ${latest.appVersion ?? "missing"}, expected ${csprojVersion}`);
+  }
   if (!latest.downloads || typeof latest.downloads.windows !== "object") problems.push("latest.json missing downloads.windows");
-  if (typeof latest.appCode !== "number") problems.push("latest.json appCode must be a number");
+  if (!Number.isInteger(latest.appCode) || latest.appCode < 1) problems.push("latest.json appCode must be a positive integer");
+  if (release) {
+    const windows = latest.downloads?.windows || {};
+    const expectedUrl = `https://github.com/ZhouJun2303/CodexPlugIn/releases/download/v${csprojVersion}/CodexPlugIn.exe`;
+    if (windows.url !== expectedUrl) problems.push(`latest.json windows.url is ${windows.url || "missing"}, expected ${expectedUrl}`);
+    if (!/^[a-f0-9]{64}$/i.test(String(windows.sha256 ?? ""))) problems.push("latest.json windows.sha256 must be 64 hex characters");
+    if (!Number.isInteger(windows.size) || windows.size <= 0) problems.push("latest.json windows.size must be a positive integer");
+  } else if (latest.downloads?.windows) {
+    const windows = latest.downloads.windows;
+    if (windows.url && !/^https:\/\/github\.com\/ZhouJun2303\/CodexPlugIn\/releases\//.test(String(windows.url))) {
+      problems.push("latest.json windows.url must point at the CodexPlugIn GitHub releases");
+    }
+    if (windows.sha256 && !/^[a-f0-9]{64}$/i.test(String(windows.sha256))) {
+      problems.push("latest.json windows.sha256 must be 64 hex characters when present");
+    }
+  }
 } catch (error) {
   problems.push("latest.json is not valid JSON: " + error.message);
 }
@@ -44,4 +62,4 @@ if (problems.length) {
   for (const problem of problems) console.error("version check: " + problem);
   process.exit(1);
 }
-console.log(`version ${csprojVersion} checks passed${tag ? ` (tag ${tag})` : ""}`);
+console.log(`version ${csprojVersion} checks passed${tag ? ` (tag ${tag})` : ""}${release ? " [release]" : ""}`);

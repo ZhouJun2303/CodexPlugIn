@@ -1,0 +1,225 @@
+'use strict';
+
+// A small, credential-free bridge from the in-Codex plugin to the standalone
+// desktop monitor. Codex owns the snapshot file; the monitor only reads it.
+
+const util = require('./util');
+
+const VERSION = 1;
+const DEFAULT_UI_PREFS = Object.freeze({
+  showProgressBars: false,
+  progressOpacity: 0.36,
+  progressHeight: 4,
+  expanded: true,
+});
+
+function finite(value, fallback = 0) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
+}
+
+function optionalFinite(value) {
+  const number = Number(value);
+  return value != null && Number.isFinite(number) ? number : undefined;
+}
+
+function numberSeries(value, limit = 48) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(-limit).map((item) => optionalFinite(item)).filter((item) => item !== undefined);
+}
+
+function firstValue(source, keys) {
+  if (!source || typeof source !== 'object') return undefined;
+  for (const key of keys) {
+    if (source[key] !== undefined) return source[key];
+  }
+  return undefined;
+}
+
+function clamp(value, min, max, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : fallback;
+}
+
+function normalizePreferences(value) {
+  const source = value && typeof value === 'object' ? value : {};
+  const show = firstValue(source, ['showProgressBars', 'ShowProgressBars']);
+  const opacity = firstValue(source, ['progressOpacity', 'ProgressOpacity']);
+  const height = firstValue(source, ['progressHeight', 'ProgressHeight']);
+  const expanded = firstValue(source, ['expanded', 'Expanded']);
+  return {
+    showProgressBars: show === true || show === 'true' || show === 1,
+    progressOpacity: clamp(opacity, 0.1, 1, DEFAULT_UI_PREFS.progressOpacity),
+    progressHeight: Math.round(clamp(height, 2, 14, DEFAULT_UI_PREFS.progressHeight)),
+    expanded: expanded === undefined ? true : !(expanded === false || expanded === 'false' || expanded === 0),
+  };
+}
+
+function readUiPrefs(file) {
+  return normalizePreferences(util.readJson(file, null));
+}
+
+// Codex settings and the external monitor share one preferences file. Preserve
+// window placement written by the WPF monitor and accept legacy PascalCase.
+function writeUiPrefs(file, patch = {}) {
+  const existing = util.readJson(file, null);
+  const base = existing && typeof existing === 'object' && !Array.isArray(existing) ? existing : {};
+  const current = normalizePreferences(base);
+  const source = patch && typeof patch === 'object' ? patch : {};
+  const show = firstValue(source, ['showProgressBars', 'ShowProgressBars']);
+  const opacity = firstValue(source, ['progressOpacity', 'ProgressOpacity']);
+  const height = firstValue(source, ['progressHeight', 'ProgressHeight']);
+  const expanded = firstValue(source, ['expanded', 'Expanded']);
+  const merged = normalizePreferences({
+    ...current,
+    ...(show !== undefined ? { showProgressBars: show } : {}),
+    ...(opacity !== undefined ? { progressOpacity: opacity } : {}),
+    ...(height !== undefined ? { progressHeight: height } : {}),
+    ...(expanded !== undefined ? { expanded } : {}),
+  });
+  const output = { ...base };
+  for (const key of ['showProgressBars', 'ShowProgressBars', 'progressOpacity', 'ProgressOpacity',
+    'progressHeight', 'ProgressHeight', 'expanded', 'Expanded']) delete output[key];
+  Object.assign(output, merged);
+  for (const key of ['left', 'Left', 'top', 'Top']) {
+    if (base[key] !== undefined) output[key] = base[key];
+  }
+  util.writeJsonAtomic(file, output);
+  return merged;
+}
+
+function publicThread(id, stats, name, provider, requestStats) {
+  const source = stats && typeof stats === 'object' ? stats : {};
+  const request = requestStats && typeof requestStats === 'object' ? requestStats : {};
+  const row = {
+    id: String(id || ''),
+    title: String(name || '').slice(0, 160),
+    providerId: String(source.bindingProviderId || ''),
+    bindingProviderId: String(source.bindingProviderId || ''),
+    provider: String(provider || '').slice(0, 80),
+    model: String(source.model || request.model || '').slice(0, 200),
+    reasoningEffort: String(source.reasoningEffort || request.reasoningEffort || '').slice(0, 200),
+    running: !!source.running,
+    sampled: source.sampled !== false,
+    provisional: !!source.provisional,
+    rate: Math.max(0, finite(source.rate)),
+    avg: Math.max(0, finite(source.avg)),
+    trend: numberSeries(source.trend),
+    output: Math.max(0, finite(source.output)),
+    totalTokens: Math.max(0, finite(source.totalTokens)),
+    totalMs: Math.max(0, finite(source.totalMs)),
+  };
+  for (const key of ['contextWindow', 'contextLeft', 'cacheHit', 'completedAt', 'lastEvent']) {
+    const value = optionalFinite(source[key]);
+    if (value !== undefined) row[key] = value;
+  }
+  if (typeof source.cacheLast === 'boolean') row.cacheLast = source.cacheLast;
+  const firstTokenMs = optionalFinite(source.firstTokenMs ?? request.firstTokenMs);
+  if (firstTokenMs !== undefined && firstTokenMs >= 0) row.firstTokenMs = firstTokenMs;
+  const firstTokenTrend = numberSeries(source.firstTokenTrend || request.firstTokenTrend, 32)
+    .filter((item) => item >= 0);
+  if (firstTokenTrend.length) row.firstTokenTrend = firstTokenTrend;
+  return row;
+}
+
+function snapshot({ now = Date.now(), rows = [], codexHome = '', currentThreadId = '', hud = null } = {}) {
+  const cleanRows = rows.filter((row) => row && row.id).map((row) => ({ ...row }));
+  const running = cleanRows.filter((row) => row.running);
+  const value = {
+    version: VERSION,
+    updatedAt: Math.max(0, finite(now)),
+    codexHome: String(codexHome || ''),
+    currentThreadId: String(currentThreadId || ''),
+    runningCount: running.length,
+    totalRate: running.reduce((sum, row) => sum + Math.max(0, finite(row.rate)), 0),
+    rows: cleanRows,
+  };
+  if (hud && typeof hud === 'object' && !Array.isArray(hud)) value.hud = hud;
+  return value;
+}
+
+function externalActive(file, now = Date.now()) {
+  const control = util.readJson(file, null);
+  if (!control || control.version !== 1 || control.display !== 'external') return false;
+  if (!Number.isFinite(control.updatedAt) || now - control.updatedAt > 8000) return false;
+  const pid = Number(control.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (_) { return false; }
+}
+
+function writeControl(file, control, now = Date.now()) {
+  util.writeJsonAtomic(file, { version: 1, ...control, updatedAt: now });
+}
+
+function createPublisher(options = {}) {
+  const file = options.file;
+  if (!file) throw new Error('monitor snapshot file is required');
+  const intervalMs = Math.max(100, finite(options.intervalMs, 500));
+  const capture = options.capture;
+  if (typeof capture !== 'function') throw new Error('monitor snapshot capture is required');
+  const log = typeof options.log === 'function' ? options.log : () => {};
+  let timer = null;
+  let stopped = false;
+  let lastGood = null;
+
+  function savedRows() {
+    const saved = util.readJson(file, null);
+    return saved && saved.version === VERSION && Array.isArray(saved.rows) ? saved.rows : [];
+  }
+
+  function preserveLastRows(value) {
+    if (value.rows.length) return value;
+    let rows = lastGood?.rows || savedRows();
+    if (!rows.length) return value;
+    rows = rows.slice(0, 6).map((row) => ({ ...row, running: false, rate: 0, provisional: false }));
+    return { ...value, rows, runningCount: 0, totalRate: 0 };
+  }
+
+  function publish() {
+    if (stopped) return null;
+    try {
+      const captured = capture();
+      const value = captured && typeof captured === 'object' && Array.isArray(captured.rows)
+        ? preserveLastRows(captured) : null;
+      if (!value) return null;
+      util.writeJsonAtomic(file, value);
+      lastGood = value;
+      return value;
+    } catch (error) {
+      // Keep the last complete snapshot in place. Atomic writes also make a
+      // reader see either the previous file or this complete one.
+      log('monitor snapshot failed:', error.message || String(error));
+      return null;
+    }
+  }
+
+  function start() {
+    if (timer) return;
+    stopped = false;
+    publish();
+    timer = setInterval(publish, intervalMs);
+    if (timer.unref) timer.unref();
+  }
+
+  function stop() {
+    stopped = true;
+    if (timer) clearInterval(timer);
+    timer = null;
+  }
+
+  return { start, stop, publish, last: () => lastGood };
+}
+
+module.exports = {
+  VERSION,
+  DEFAULT_UI_PREFS,
+  normalizePreferences,
+  readUiPrefs,
+  writeUiPrefs,
+  publicThread,
+  snapshot,
+  createPublisher,
+  externalActive,
+  writeControl,
+};

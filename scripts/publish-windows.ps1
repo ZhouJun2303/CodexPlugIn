@@ -1,10 +1,11 @@
-# Non-interactive build / test / publish pipeline for CodexPlugIn (Windows).
-# Normally invoked through publish.bat -> scripts\publish-menu.ps1.
+﻿# Build, commit the release manifest, tag, upload and publish CodexPlugIn.
+# Normally invoked by scripts\publish-menu.ps1 after it has switched to the
+# release branch and merged the source branch.
 param(
-    [ValidateSet("build", "test", "prepare", "release")]
-    [string]$Mode = "build",
-    [string]$Version = "",
     [string]$Notes = "",
+    [string]$Remote = "",
+    [string]$Repo = "ZhouJun2303/CodexPlugIn",
+    [int]$AppCode = 0,
     [switch]$SkipTests
 )
 
@@ -13,11 +14,20 @@ if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -Scope Global -Er
     $PSNativeCommandUseErrorActionPreference = $false
 }
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$stagePath = Join-Path $root ".git\codexplugin-publish-stage"
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
+. (Join-Path $PSScriptRoot "gh-retry.ps1")
 Set-Location $root
 
-function Step([string]$message) {
-    Write-Host ""
-    Write-Host "== $message ==" -ForegroundColor Cyan
+function Set-PublishStage([string]$name) {
+    $message = switch ($name) {
+        "packaging" { "开始构建并生成发布产物" }
+        "released" { "GitHub release 已就绪，准备上传附件并推送 release 分支" }
+        "pushed" { "release 分支和版本清单已推送到远程" }
+    }
+    if ($message) { Write-PublishLog $message }
+    if (-not (Test-Path (Split-Path $stagePath))) { return }
+    [IO.File]::WriteAllText($stagePath, $name, $utf8NoBom)
 }
 
 function Invoke-Checked([string]$file, [string[]]$arguments) {
@@ -34,192 +44,321 @@ function Get-CurrentVersion {
     return $m.Groups[1].Value
 }
 
-function Set-VersionFiles([string]$newVersion) {
-    $utf8 = New-Object System.Text.UTF8Encoding $false
-    $csprojPath = Join-Path $root "src\CodexPlugIn.App\CodexPlugIn.App.csproj"
-    $csproj = [IO.File]::ReadAllText($csprojPath)
-    $csproj2 = [regex]::Replace($csproj, '<Version>\d+\.\d+\.\d+</Version>', "<Version>$newVersion</Version>")
-    if ($csproj2 -eq $csproj -and $csproj -notmatch '<Version>') { throw "csproj 中找不到 <Version>" }
-    [IO.File]::WriteAllText($csprojPath, $csproj2, $utf8)
+function Read-JsonFile([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try { return (Get-Content -Raw -Encoding UTF8 -LiteralPath $path | ConvertFrom-Json) } catch { return $null }
+}
 
-    $readmePath = Join-Path $root "README.md"
-    $readme = [IO.File]::ReadAllText($readmePath)
-    $readme2 = [regex]::Replace($readme, '当前版本：\d+\.\d+\.\d+', "当前版本：$newVersion")
-    if ($readme2 -eq $readme -and $readme -notmatch '当前版本：') { throw "README.md 中找不到 当前版本：" }
-    [IO.File]::WriteAllText($readmePath, $readme2, $utf8)
+function Test-ManifestReady([object]$manifest, [string]$version) {
+    if (-not $manifest) { return $false }
+    if ([string]$manifest.appVersion -ne $version) { return $false }
+    $windows = $manifest.downloads.windows
+    if (-not $windows) { return $false }
+    $escaped = [regex]::Escape($version)
+    return ([string]$windows.url -match "/releases/download/v$escaped/CodexPlugIn\.exe$" -and
+        ([string]$windows.sha256) -match '^[0-9a-fA-F]{64}$' -and
+        [int64]$windows.size -gt 0)
+}
+
+function Get-NextAppCode {
+    $latest = Read-JsonFile (Join-Path $root "latest.json")
+    $base = 1
+    if ($latest -and [int]$latest.appCode -gt $base) { $base = [int]$latest.appCode }
+    return $base + 1
+}
+
+function Get-ChangelogNotes([string]$version) {
+    $prevTag = Invoke-PublishGit @("describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD") -AllowFailure
+    if ($prevTag.Code -eq 0 -and $prevTag.Text) {
+        $logText = (Invoke-PublishGit @("log", "--no-merges", "--pretty=format:%s", "-n", "30", "$($prevTag.Text)..HEAD") -AllowFailure).Text
+    } else {
+        $logText = (Invoke-PublishGit @("log", "--no-merges", "--pretty=format:%s", "-n", "30", "HEAD") -AllowFailure).Text
+    }
+    $subjects = @($logText -split "`r?`n" | Where-Object { $_ })
+    $lines = @()
+    foreach ($subject in $subjects) {
+        $text = "$subject".Trim()
+        if (-not $text) { continue }
+        if ($text -match '^chore:\s*(版本|发布|合并|恢复.*发布清单)(\s|$)') { continue }
+        $lines += "· $text"
+    }
+    if ($lines.Count -eq 0) { return "· 版本 $version" }
+    return ("✨ 更新内容`n" + ($lines -join "`n"))
 }
 
 function Invoke-Tests {
-    Step "版本一致性检查"
     Invoke-Checked "node" @("scripts\check-versions.mjs")
-    Step "构建修改器"
     Invoke-Checked "dotnet" @("build", "CodexPlugIn.sln", "-c", "Release", "-v", "q")
-    Step "运行时单元测试"
     Invoke-Checked "node" @("tests\runtime.test.js")
-    Step "更新集成测试"
     Invoke-Checked "node" @("tests\update.test.js")
-    Step "修改器自检"
     Invoke-Checked "dotnet" @("src\CodexPlugIn.App\bin\Release\net9.0-windows\win-x64\CodexPlugIn.dll", "--self-test")
+    & (Join-Path $PSScriptRoot "publish.test.ps1")
 }
 
-function Invoke-PublishExe {
-    Step "发布自包含单文件 exe → publish\CodexPlugIn.exe"
-    if (Test-Path "publish") { Remove-Item -Recurse -Force "publish" }
-    Invoke-Checked "dotnet" @(
-        "publish", "src\CodexPlugIn.App\CodexPlugIn.App.csproj",
-        "-c", "Release", "-r", "win-x64", "--self-contained", "true",
-        "-p:PublishSingleFile=true", "-p:IncludeNativeLibrariesForSelfExtract=true",
-        "-o", "publish"
-    )
-    if (-not (Test-Path "publish\CodexPlugIn.exe")) { throw "publish\CodexPlugIn.exe 未生成" }
+function Invoke-Package {
+    $packageScript = Join-Path $PSScriptRoot "package-windows.ps1"
+    & $packageScript
+    if ($LASTEXITCODE -ne 0) { throw "打包失败（退出码 $LASTEXITCODE）" }
 }
 
-function Stop-RunningApp {
-    $procs = @(Get-Process -Name "CodexPlugIn" -ErrorAction SilentlyContinue)
-    if ($procs.Count -eq 0) { return }
-    Step "结束正在运行的 CodexPlugIn 进程"
-    $failed = @()
-    foreach ($proc in $procs) {
-        try {
-            Stop-Process -Id $proc.Id -Force -ErrorAction Stop
-            Write-Host "已结束进程 $($proc.Id)"
-        } catch {
-            $failed += $proc.Id
-        }
-    }
-    if ($failed.Count -gt 0) {
-        Write-Host "CodexPlugIn 以管理员权限运行，正在请求管理员权限结束进程：$($failed -join ', ')" -ForegroundColor Yellow
-        $command = "try { Stop-Process -Id $($failed -join ',') -Force -ErrorAction Stop } catch { exit 1 }"
-        try {
-            $elevated = Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $command)
-            if ($elevated.ExitCode -ne 0) { throw "管理员进程返回退出码 $($elevated.ExitCode)" }
-        } catch {
-            Write-Host "管理员权限结束进程失败：$($_.Exception.Message)" -ForegroundColor Yellow
-        }
-    }
-    $deadline = (Get-Date).AddSeconds(5)
-    while ((Get-Date) -lt $deadline -and @(Get-Process -Name "CodexPlugIn" -ErrorAction SilentlyContinue).Count -gt 0) {
-        Start-Sleep -Milliseconds 100
-    }
-    $left = @(Get-Process -Name "CodexPlugIn" -ErrorAction SilentlyContinue)
-    if ($left.Count -gt 0) {
-        throw "无法结束正在运行的 CodexPlugIn 进程（PID: $($left.Id -join ', ')），请手动退出后重试。"
-    }
+function Get-FileSha256([string]$path) {
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
 }
 
-function Start-BuiltApp {
+function Write-ReleaseFiles([object]$manifest, [string]$version) {
+    $publishDir = Join-Path $root "publish"
+    New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
+    $sourceLatest = Join-Path $root "latest.json"
+    $publishLatest = Join-Path $publishDir "latest.json"
+    Copy-Item -LiteralPath $sourceLatest -Destination $publishLatest -Force
+    $windows = $manifest.downloads.windows
+    $sha = ([string]$windows.sha256).ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $publishDir "SHA256SUMS.txt"), "$sha  CodexPlugIn.exe`n", $utf8NoBom)
+    $notesText = [string]$manifest.notes
+    if (-not $notesText.Trim()) { $notesText = "CodexPlugIn $version" }
+    $releaseNotes = "# CodexPlugIn $version`n`n$notesText`n`n**SHA-256** ``$sha```n"
+    [IO.File]::WriteAllText((Join-Path $publishDir "release-notes.md"), $releaseNotes, $utf8NoBom)
+}
+
+function Write-NewManifest([string]$version, [string]$notes, [int]$code) {
     $exe = Join-Path $root "publish\CodexPlugIn.exe"
-    if (-not (Test-Path $exe)) { throw "publish\CodexPlugIn.exe 未生成" }
-    Step "打开 publish\CodexPlugIn.exe"
-    Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe)
-}
-
-function Write-Manifest([string]$ver, [string]$tag) {
-    Step "生成更新清单 latest.json / SHA256SUMS.txt / release-notes.md"
-    $args = @(
+    if (-not (Test-Path -LiteralPath $exe)) { throw "未找到发布程序：$exe" }
+    $tag = "v$version"
+    $nodeArgs = @(
         "scripts\write-latest.mjs",
-        "--version", $ver, "--tag", $tag,
+        "--version", $version,
+        "--tag", $tag,
+        "--repo", $Repo,
         "--exe", "publish\CodexPlugIn.exe",
         "--out", "publish\latest.json",
         "--sums", "publish\SHA256SUMS.txt",
-        "--notes-out", "publish\release-notes.md"
+        "--notes-out", "publish\release-notes.md",
+        "--app-code", "$code"
     )
-    if ($Notes) { $args += @("--notes", $Notes) }
-    Invoke-Checked "node" $args
+    if ($notes.Trim()) { $nodeArgs += @("--notes", $notes) }
+    Invoke-Checked "node" $nodeArgs
+
+    $latestPath = Join-Path $root "latest.json"
+    $latestTemp = "$latestPath.tmp"
+    Copy-Item -LiteralPath (Join-Path $root "publish\latest.json") -Destination $latestTemp -Force
+    Move-Item -LiteralPath $latestTemp -Destination $latestPath -Force
+    Invoke-PublishGit @("add", "--", "latest.json") | Out-Null
+    $staged = (Invoke-PublishGit @("diff", "--cached", "--name-only", "--", "latest.json")).Text
+    if ($staged) {
+        Invoke-PublishGit @("commit", "-m", "chore: 发布 $version") | Out-Null
+        Write-PublishLog "版本清单已提交：$((Invoke-PublishGit @('rev-parse', '--short', 'HEAD')).Text)"
+    }
+    $manifest = Read-JsonFile $latestPath
+    if (-not (Test-ManifestReady $manifest $version)) { throw "生成的 latest.json 校验失败" }
+    Invoke-Checked "node" @("scripts\check-versions.mjs", "--tag", $tag, "--release")
+    return $manifest
 }
 
-switch ($Mode) {
-    "build" {
-        Stop-RunningApp
-        Invoke-PublishExe
-        Write-Host "完成：publish\CodexPlugIn.exe（版本 $(Get-CurrentVersion)）" -ForegroundColor Green
-        Start-BuiltApp
+function Reset-StaleTag([string]$tag, [string]$remote) {
+    Write-PublishLog "检查并清理上次未完成的标签 $tag"
+    Invoke-PublishGit @("tag", "-d", $tag) -AllowFailure | Out-Null
+    $listed = Invoke-PublishProcess -Command git -Arguments @(
+        "-C", $root, "ls-remote", "--tags", "--refs", $remote, "refs/tags/$tag"
+    ) -What "检查远程标签 $tag"
+    if ($listed.Code -ne 0) { throw "无法读取远程标签 $tag：$($listed.Text)" }
+    if (-not $listed.Stdout) { return }
+
+    $peek = "refs/codexplugin-stale/$tag"
+    $fetchedTag = Invoke-PublishProcess -Command git -Arguments @(
+        "-C", $root, "fetch", "--quiet", "--force", $remote, "refs/tags/${tag}:${peek}"
+    ) -What "读取未完成标签 $tag"
+    if ($fetchedTag.Code -ne 0) { throw "无法读取未完成标签 $tag：$($fetchedTag.Text)" }
+    try {
+        $releaseHead = Invoke-PublishProcess -Command git -Arguments @(
+            "-C", $root, "ls-remote", "--heads", $remote, "refs/heads/release"
+        ) -What "核对远程 release 历史"
+        if ($releaseHead.Code -ne 0) { throw "无法读取远程 release：$($releaseHead.Text)" }
+        if ($releaseHead.Stdout) {
+            $fetchedRelease = Invoke-PublishProcess -Command git -Arguments @(
+                "-C", $root, "fetch", "--quiet", "--force", $remote, "+refs/heads/release:refs/remotes/$remote/release"
+            ) -What "更新远程 release 引用"
+            if ($fetchedRelease.Code -ne 0) { throw "无法读取远程 release：$($fetchedRelease.Text)" }
+            $isAncestor = Invoke-PublishGit @("merge-base", "--is-ancestor", "$peek^{}", "refs/remotes/$remote/release") -AllowFailure
+            if ($isAncestor.Code -eq 0) {
+                throw "标签 $tag 已指向远程 release 历史中的提交，但 GitHub 上没有对应 release，请手动确认。"
+            }
+        }
+    } finally {
+        Invoke-PublishGit @("update-ref", "-d", $peek) -AllowFailure | Out-Null
+        Invoke-PublishGit @("tag", "-d", $tag) -AllowFailure | Out-Null
     }
-    "test" {
-        Invoke-Tests
-        Write-Host "全部测试通过。" -ForegroundColor Green
+    Push-PublishRef $root $remote ":refs/tags/$tag" "清理远程未完成的标签 $tag"
+    Write-PublishLog "已清理上次没有完成的标签 $tag"
+}
+
+function New-DraftRelease([string]$tag, [string]$version, [string]$notesFile) {
+    $createArgs = @(
+        "release", "create", $tag,
+        "--draft", "--verify-tag", "--repo", $Repo,
+        "--title", "CodexPlugIn $version",
+        "--notes-file", $notesFile
+    )
+    $created = $false
+    $lastText = ""
+    for ($attempt = 1; $attempt -le 6 -and -not $created; $attempt++) {
+        $result = Invoke-GhOnce $createArgs "创建 GitHub draft release $tag（第 $attempt/6 次）"
+        if ($result.Code -eq 0) { $created = $true; break }
+        $lastText = $result.Text
+        if (Test-GitHubRelease $tag $Repo) { $created = $true; break }
+        if ($attempt -lt 6) {
+            Write-PublishLog "创建 GitHub release $tag 没有成功，正在重试 ($attempt)"
+            Start-Sleep -Seconds ([Math]::Min(3 * $attempt, 15))
+        }
     }
-    "prepare" {
-        $current = Get-CurrentVersion
-        if (-not $SkipTests) { Invoke-Tests } else { Invoke-Checked "dotnet" @("build", "CodexPlugIn.sln", "-c", "Release", "-v", "q") }
-        Invoke-PublishExe
-        Write-Manifest $current "v$current"
-        Write-Host "已生成发布产物（未提交、未推送）：publish\CodexPlugIn.exe、latest.json、SHA256SUMS.txt、release-notes.md" -ForegroundColor Green
-    }
-    "release" {
-        if (-not $Version) { throw "release 模式需要 -Version x.y.z" }
-        if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "版本号必须是 x.y.z：$Version" }
-        $tag = "v$Version"
-        Step "检查工作区与发布工具"
-        $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
-        if ($LASTEXITCODE -ne 0) { throw "当前目录不是 git 仓库" }
-        if ($branch -eq "release") { throw "请不要在 release 分支上执行发布，请切回主开发分支" }
-        $dirty = & git status --porcelain
-        if ($dirty) { throw "工作区不干净，请先提交或暂存当前改动：`n$dirty" }
-        if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw "未找到 GitHub CLI（gh），请先安装并执行 gh auth login" }
-        & gh auth status *> $null
-        if ($LASTEXITCODE -ne 0) { throw "GitHub CLI 未登录，请执行 gh auth login" }
-        & git rev-parse -q --verify "refs/tags/$tag" *> $null
-        if ($LASTEXITCODE -eq 0) { throw "本地已存在 tag $tag" }
+    if (-not $created) { throw "无法创建 GitHub release $tag：$lastText" }
+}
 
-        $current = Get-CurrentVersion
-        Step "更新版本号：$current → $Version"
-        Set-VersionFiles $Version
-        Invoke-Checked "node" @("scripts\check-versions.mjs", "--tag", $tag)
-        if (-not $SkipTests) {
-            Invoke-Tests
-        } else {
-            Invoke-Checked "dotnet" @("build", "CodexPlugIn.sln", "-c", "Release", "-v", "q")
-        }
-        Invoke-PublishExe
-        Write-Manifest $Version $tag
-        Copy-Item publish\latest.json latest.json -Force
+function Get-ReleaseAssetNames([string]$tag) {
+    $listed = Invoke-GhRetry @(
+        "release", "view", $tag, "--repo", $Repo, "--json", "assets", "--jq", ".assets[].name"
+    ) "读取 GitHub release $tag 的附件"
+    return @($listed -split "`r?`n" | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+}
 
-        Step "提交版本号并打 tag $tag"
-        & git add -- src/CodexPlugIn.App/CodexPlugIn.App.csproj README.md latest.json
-        $staged = & git diff --cached --name-only
-        if ($staged) {
-            & git commit -m "chore: 版本 $Version"
-            if ($LASTEXITCODE -ne 0) { throw "git commit 失败" }
-        } else {
-            Write-Host "版本文件无变化，跳过提交"
-        }
-        & git tag $tag
-        if ($LASTEXITCODE -ne 0) { throw "创建 tag $tag 失败" }
-
-        Step "更新 release 分支的 latest.json"
-        & git fetch origin release 2>$null
-        if ($LASTEXITCODE -eq 0) { & git checkout -B release FETCH_HEAD } else { & git checkout -B release }
-        if ($LASTEXITCODE -ne 0) { throw "切换 release 分支失败" }
-        Copy-Item publish\latest.json latest.json -Force
-        & git add -- latest.json
-        $stagedRelease = & git diff --cached --name-only
-        if ($stagedRelease) {
-            & git commit -m "chore: release $Version"
-            if ($LASTEXITCODE -ne 0) { throw "release 分支提交失败" }
-        }
-        & git push origin release
-        if ($LASTEXITCODE -ne 0) { throw "推送 release 分支失败" }
-        & git checkout $branch
-        if ($LASTEXITCODE -ne 0) { throw "切回分支 $branch 失败" }
-
-        Step "推送提交与 tag"
-        & git push origin HEAD
-        if ($LASTEXITCODE -ne 0) { throw "推送分支失败" }
-        & git push origin $tag
-        if ($LASTEXITCODE -ne 0) { throw "推送 tag 失败" }
-
-        Step "创建/更新 GitHub Release"
-        & gh release view $tag *> $null
-        if ($LASTEXITCODE -eq 0) {
-            & gh release upload $tag publish\CodexPlugIn.exe publish\latest.json publish\SHA256SUMS.txt --clobber
-            if ($LASTEXITCODE -ne 0) { throw "上传 Release 资产失败" }
-            & gh release edit $tag --title "CodexPlugIn $Version" --notes-file publish\release-notes.md
-            if ($LASTEXITCODE -ne 0) { throw "更新 Release 说明失败" }
-        } else {
-            & gh release create $tag publish\CodexPlugIn.exe publish\latest.json publish\SHA256SUMS.txt --title "CodexPlugIn $Version" --notes-file publish\release-notes.md
-            if ($LASTEXITCODE -ne 0) { throw "创建 Release 失败" }
-        }
-        Write-Host "发布完成：$tag（自动更新清单已写入 release 分支，Release 资产已上传）" -ForegroundColor Green
+function Sync-ReleaseAssets([string]$tag, [string[]]$assets) {
+    $have = @(Get-ReleaseAssetNames $tag)
+    $missing = @($assets | Where-Object { $have -notcontains [IO.Path]::GetFileName($_) })
+    Write-PublishLog "附件检查完成：本地 $($assets.Count) 个，待上传 $($missing.Count) 个"
+    for ($i = 0; $i -lt $missing.Count; $i++) {
+        $asset = Get-Item -LiteralPath $missing[$i]
+        $what = "上传附件 $($i + 1)/$($missing.Count)：$($asset.Name)（{0:N1} MiB）" -f ($asset.Length / 1MB)
+        Invoke-GhRetry @("release", "upload", $tag, $asset.FullName, "--repo", $Repo, "--clobber") $what | Out-Null
     }
 }
+
+function Get-PublishRemote {
+    $remoteText = (Invoke-PublishGit @("remote")).Text
+    $remotes = @($remoteText -split "`r?`n" | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    if ($remotes.Count -eq 0) { throw "当前仓库没有配置 git remote" }
+    foreach ($name in $remotes) {
+        $url = (Invoke-PublishGit @("remote", "get-url", $name)).Text
+        if ($url -match 'ZhouJun2303/CodexPlugIn(\.git)?$') { return $name }
+    }
+    if ($remotes -contains "origin") { return "origin" }
+    if ($remotes.Count -eq 1) { return $remotes[0] }
+    throw "无法确定用于发布的 git remote：$($remotes -join ', ')"
+}
+
+$branch = (Invoke-PublishGit @("branch", "--show-current")).Text
+if ($branch -ne "release") {
+    throw "发布脚本必须在 release 分支上运行，当前分支是 $branch"
+}
+if (-not $Remote) { $Remote = Get-PublishRemote }
+
+$version = Get-CurrentVersion
+$tag = "v$version"
+Write-PublishLog "开始发布 CodexPlugIn $version（remote $Remote）"
+Invoke-Checked "node" @("scripts\check-versions.mjs", "--tag", $tag)
+Assert-GhAuthenticated
+
+$releaseExists = Test-GitHubRelease $tag $Repo
+if ($releaseExists) { Set-PublishStage "released" }
+
+$latestPath = Join-Path $root "latest.json"
+$manifest = Read-JsonFile $latestPath
+$manifestReady = Test-ManifestReady $manifest $version
+
+# A release can already exist when a previous publish failed after creating the
+# tag. Recover the manifest from that tag before deciding to rebuild.
+if ($releaseExists -and -not $manifestReady) {
+    $checkout = Invoke-PublishGit @("checkout", $tag, "--", "latest.json") -AllowFailure
+    if ($checkout.Code -eq 0) {
+        $manifest = Read-JsonFile $latestPath
+        if (Test-ManifestReady $manifest $version) {
+            Invoke-PublishGit @("add", "--", "latest.json") | Out-Null
+            $staged = (Invoke-PublishGit @("diff", "--cached", "--name-only", "--", "latest.json")).Text
+            if ($staged) {
+                Invoke-PublishGit @("commit", "-m", "chore: 恢复 $version 发布清单") | Out-Null
+            }
+            $manifestReady = $true
+        }
+    }
+    if (-not $manifestReady) {
+        throw "GitHub 上已有 $tag，但 release 分支与标签中都没有匹配的 latest.json。请先确认该 release，再重新发布。"
+    }
+}
+
+if (-not $manifestReady) {
+    Set-PublishStage "packaging"
+    if (-not $SkipTests) { Invoke-Tests }
+    Invoke-Package
+    $notesText = if ($Notes.Trim()) { $Notes.Trim() } else { Get-ChangelogNotes $version }
+    $code = if ($AppCode -gt 0) { $AppCode } else { Get-NextAppCode }
+    $manifest = Write-NewManifest $version $notesText $code
+} else {
+    if (-not $releaseExists) { Set-PublishStage "packaging" }
+    $publishDir = Join-Path $root "publish"
+    New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
+    $exe = Join-Path $publishDir "CodexPlugIn.exe"
+    $expectedSha = ([string]$manifest.downloads.windows.sha256).ToLowerInvariant()
+    $exeReady = (Test-Path -LiteralPath $exe) -and ((Get-FileSha256 $exe) -eq $expectedSha)
+    if (-not $exeReady) {
+        if ($releaseExists) {
+            $remoteAssets = @(Get-ReleaseAssetNames $tag)
+            if ($remoteAssets -notcontains "CodexPlugIn.exe") {
+                throw "GitHub release $tag 尚无 CodexPlugIn.exe，且本地 publish\CodexPlugIn.exe 缺失或与清单 SHA-256 不一致。请保留原发布程序后运行 publish.bat current -Yes 续传，或删除该草稿 Release 与标签后重新发布。"
+            }
+            Invoke-GhRetry @(
+                "release", "download", $tag, "--repo", $Repo, "--pattern", "CodexPlugIn.exe", "--dir", $publishDir, "--clobber"
+            ) "下载已上传的发布程序以继续发布" | Out-Null
+        } else {
+            if (-not $SkipTests) { Invoke-Tests }
+            Invoke-Package
+        }
+        if (-not (Test-Path -LiteralPath $exe) -or (Get-FileSha256 $exe) -ne $expectedSha) {
+            if ($releaseExists) {
+                throw "下载的 CodexPlugIn.exe 与 latest.json 的 SHA-256 不一致"
+            }
+            $code = [int]$manifest.appCode
+            $notesText = [string]$manifest.notes
+            $manifest = Write-NewManifest $version $notesText $code
+        }
+    }
+    Write-ReleaseFiles $manifest $version
+    Invoke-Checked "node" @("scripts\check-versions.mjs", "--tag", $tag, "--release")
+}
+
+if (-not $releaseExists) {
+    Reset-StaleTag $tag $Remote
+    Invoke-PublishGit @("tag", "-a", $tag, "HEAD", "-m", "CodexPlugIn $version") | Out-Null
+    Push-PublishRef $root $Remote "refs/tags/$tag" "推送发布标签 $tag"
+    try {
+        New-DraftRelease $tag $version (Join-Path $root "publish\release-notes.md")
+    } catch {
+        Invoke-PublishGit @("tag", "-d", $tag) -AllowFailure | Out-Null
+        throw
+    }
+    Set-PublishStage "released"
+}
+
+Write-ReleaseFiles $manifest $version
+$notesFile = Join-Path $root "publish\release-notes.md"
+Invoke-GhRetry @(
+    "release", "edit", $tag, "--repo", $Repo, "--title", "CodexPlugIn $version", "--notes-file", $notesFile
+) "更新 GitHub release $tag 的标题与说明" | Out-Null
+
+$assets = @(
+    (Join-Path $root "publish\CodexPlugIn.exe"),
+    (Join-Path $root "publish\latest.json"),
+    (Join-Path $root "publish\SHA256SUMS.txt")
+)
+Sync-ReleaseAssets $tag $assets
+
+$draft = (Invoke-GhRetry @(
+    "release", "view", $tag, "--repo", $Repo, "--json", "isDraft", "--jq", ".isDraft"
+) "检查 GitHub release $tag 的公开状态").Trim()
+if ($draft -eq "true") {
+    Invoke-GhRetry @("release", "edit", $tag, "--repo", $Repo, "--draft=false") "公开 GitHub release $tag" | Out-Null
+} elseif ($draft -ne "false") {
+    throw "无法确认 GitHub release $tag 是否为草稿：$draft"
+}
+
+Push-PublishRef $root $Remote "refs/heads/release:refs/heads/release" "推送 release 分支与 latest.json"
+Set-PublishStage "pushed"
+Write-PublishLog "CodexPlugIn v$version 发布完成，release 与版本清单已同步。"
+Write-Host ([string]$manifest.downloads.windows.url)

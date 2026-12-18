@@ -10,7 +10,7 @@ public static class RuntimeResources
     {
         "bootstrap.js", "plugin.js", "ui-inject.js", "ui.js", "ui.css", "util.js", "toml.js",
         "provider-parse.js", "config-overlay.js", "provider-store.js", "ccswitch.js",
-        "thread-identity.js", "thread-history.js", "router.js", "gateway.js", "speed.js", "update-block.js",
+        "thread-identity.js", "thread-history.js", "router.js", "gateway.js", "reasoning.js", "speed.js", "update-block.js",
     };
 
     public static Dictionary<string, byte[]> LoadAll()

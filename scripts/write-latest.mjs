@@ -2,7 +2,7 @@
 // Usage:
 //   node scripts/write-latest.mjs --version 1.0.1 --tag v1.0.1 --exe publish/CodexPlugIn.exe \
 //     --out publish/latest.json --sums publish/SHA256SUMS.txt --notes-out publish/release-notes.md \
-//     [--repo owner/name] [--notes "text"] [--root .]
+//     [--repo owner/name] [--notes "text"] [--app-code 3] [--root .]
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -28,6 +28,7 @@ const notesOutPath = option("notes-out");
 const root = resolve(option("root", "."));
 const repo = option("repo", process.env.GITHUB_REPOSITORY || "ZhouJun2303/CodexPlugIn");
 const notesArg = option("notes");
+const appCodeArg = option("app-code");
 
 if (!/^\d+\.\d+\.\d+$/.test(version)) fail("--version must be x.y.z");
 if (tag !== "v" + version) fail(`--tag ${tag} must equal v${version}`);
@@ -46,26 +47,38 @@ if (existsSync(rootLatest)) {
   try { previous = JSON.parse(readFileSync(rootLatest, "utf8")); } catch { /* ignore broken template */ }
 }
 const prevCode = Number.isInteger(previous.appCode) ? previous.appCode : 0;
-const sameVersion = previous.appVersion === version;
-const appCode = sameVersion ? Math.max(1, prevCode) : prevCode + 1;
+let appCode;
+if (appCodeArg) {
+  if (!/^\d+$/.test(appCodeArg) || Number(appCodeArg) < 1) fail("--app-code must be a positive integer");
+  appCode = Number(appCodeArg);
+} else {
+  appCode = prevCode + 1;
+}
 
 function gitLogNotes() {
-  const ranges = [];
-  try {
-    const prevTag = execFileSync("git", ["describe", "--tags", "--abbrev=0", `${tag}^`], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-    if (prevTag) ranges.push(`${prevTag}..${tag}`);
-  } catch { /* first release or shallow history */ }
-  ranges.push(tag);
+  let prevTag = "";
+  for (const revision of [`${tag}^`, "HEAD"]) {
+    try {
+      const found = execFileSync("git", ["describe", "--tags", "--abbrev=0", "--match", "v*", revision], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      if (found && found !== tag) {
+        prevTag = found;
+        break;
+      }
+    } catch { /* first release or shallow history */ }
+  }
+  const ranges = prevTag ? [`${prevTag}..HEAD`] : [];
   let lines = [];
   try {
-    const out = execFileSync("git", ["log", "--no-merges", "--pretty=format:%s", "-n", "30", ...ranges], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const out = execFileSync("git", ["log", "--no-merges", "--pretty=format:%s", "-n", "30", ...ranges, "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     lines = out ? out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) : [];
   } catch { /* git unavailable */ }
+  lines = lines.filter((line) => !/^chore:\s*(版本|发布|合并|恢复.*发布清单)(\s|$)/.test(line));
   if (lines.length === 0) return `· 版本 ${version}`;
   return ["✨ 更新内容", ...lines.map((line) => (line.startsWith("· ") || line.startsWith("- ") ? line : "· " + line))].join("\n");
 }
 
-const notes = notesArg && notesArg.trim() ? notesArg.trim() : gitLogNotes();
+const previousNotes = previous.appVersion === version && typeof previous.notes === "string" ? previous.notes.trim() : "";
+const notes = notesArg && notesArg.trim() ? notesArg.trim() : (previousNotes || gitLogNotes());
 const releasesPage = `https://github.com/${repo}/releases/latest`;
 const downloadUrl = `https://github.com/${repo}/releases/download/${tag}/${exeName}`;
 

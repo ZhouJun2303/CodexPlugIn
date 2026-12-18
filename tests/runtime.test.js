@@ -20,7 +20,9 @@ const ccswitch = require(path.join(RT, 'ccswitch'));
 const { ProviderStore } = require(path.join(RT, 'provider-store'));
 const router = require(path.join(RT, 'router'));
 const { createGateway } = require(path.join(RT, 'gateway'));
+const reasoningPolicy = require(path.join(RT, 'reasoning'));
 const { TurnMeter, RequestMeter, SpeedMeter } = require(path.join(RT, 'speed'));
+const monitor = require(path.join(RT, 'monitor'));
 
 let passed = 0;
 const failures = [];
@@ -779,12 +781,12 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(received[0].auth, 'Bearer key-ds');
     assert.strictEqual(Number(received[0].length), Buffer.byteLength(received[0].body));
     assert.strictEqual(first.model, 'deepseek-flash');
-    assert.deepStrictEqual(first.reasoning, { effort: 'xhigh', summary: 'auto' });
+    assert.deepStrictEqual(first.reasoning, { effort: 'high', summary: 'auto' });
     assert.strictEqual(first.input, 'hi');
     assert.strictEqual(starts[0].model, 'deepseek-flash');
     assert.strictEqual(starts[0].codexModel, reqBody.model);
     assert.strictEqual(starts[0].codexEffort, reqBody.reasoning.effort);
-    assert.strictEqual(starts[0].reasoningEffort, 'xhigh');
+    assert.strictEqual(starts[0].reasoningEffort, 'high');
     assert.strictEqual(metrics[0].outputTokens, 42);
     assert.ok(metrics[0].ended >= metrics[0].started);
 
@@ -799,7 +801,7 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(received[2].body, nonJson, 'non-JSON bodies forward unchanged');
 
     await call(tDeep, { model: 'gpt-6.3-astra', input: 'hi' });
-    assert.deepStrictEqual(JSON.parse(received[3].body).reasoning, { effort: 'xhigh' });
+    assert.deepStrictEqual(JSON.parse(received[3].body).reasoning, { effort: 'high' });
     await call(tPlain, { ...reqBody, stream: true });
     assert.strictEqual(metrics.at(-1).outputTokens, 84, 'streamed response.completed usage is measured');
     store.updateProvider(plain.id, { followCodex: false });
@@ -811,6 +813,109 @@ experimental_bearer_token = "sk-second"
     await gw.stop();
     await new Promise((r) => upstream.close(r));
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await test('reasoning: DeepSeek maps every Codex effort and forces review to low', () => {
+    const map = reasoningPolicy.mapEffortForDeepSeek;
+    assert.strictEqual(map('none'), 'none');
+    assert.strictEqual(map('minimal'), 'low');
+    assert.strictEqual(map('low'), 'low');
+    assert.strictEqual(map('medium'), 'high');
+    assert.strictEqual(map('high'), 'high');
+    assert.strictEqual(map('xhigh'), 'high');
+    assert.strictEqual(map('max'), 'max');
+    assert.strictEqual(map('ultra'), 'max');
+    assert.strictEqual(map('persistent'), 'high');
+    assert.strictEqual(reasoningPolicy.chooseDeepSeekEffort({ requested: 'xhigh', review: true }), 'low');
+    assert.strictEqual(reasoningPolicy.chooseDeepSeekEffort({ requested: 'max', manual: 'low' }), 'low');
+    assert.strictEqual(reasoningPolicy.chooseDeepSeekEffort({ requested: 'max', manual: 'auto' }), 'max');
+    assert.strictEqual(reasoningPolicy.codexDefaultEffort('gpt-6.3-astra'), 'medium');
+    assert.strictEqual(reasoningPolicy.codexDefaultEffort('gpt-6.3-astra').length > 0, true);
+  });
+
+  await test('store: per-thread and new-chat DeepSeek effort persist independently', () => {
+    const dir = tmpDir('deepseek-effort');
+    const a = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const b = '11111111-2222-3333-4444-555555555555';
+    try {
+      const store = new ProviderStore({ dataDir: dir });
+      const deepseek = store.addProvider({ name: 'DeepSeek', baseUrl: 'https://api.deepseek.com', apiKey: 'key',
+        followCodex: true });
+      store.bindThread(a, deepseek.id);
+      store.setThreadEffort(a, 'low');
+      store.setDefaultEffort('max');
+      assert.strictEqual(store.resolveThreadEffort(a), 'low');
+      assert.strictEqual(store.resolveThreadEffort(b, true), 'max');
+      store.setThreadEffort(b, 'auto');
+      assert.strictEqual(store.resolveThreadEffort(b, true), 'max', 'clearing explicit override falls back to new-chat default');
+      store.setThreadEffort(b, 'max', 'turn-1');
+      assert.strictEqual(store.pendingEfforts[b].effort, 'max');
+      assert.strictEqual(store.applyPendingEffort(b), 'max');
+      const reloaded = new ProviderStore({ dataDir: dir });
+      assert.strictEqual(reloaded.resolveThreadEffort(a), 'low');
+      assert.strictEqual(reloaded.resolveThreadEffort(b), 'max');
+      assert.strictEqual(reloaded.resolveThreadEffort('ffffffff-2222-3333-4444-555555555555', true), 'max');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await test('gateway: DeepSeek request profile mapping, review low and per-thread overrides apply', async () => {
+    const received = [];
+    const starts = [];
+    const upstream = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => body += c);
+      req.on('end', () => {
+        let parsed = {};
+        try { parsed = JSON.parse(body); } catch (_) { /* ignore */ }
+        received.push({ body: parsed, raw: body });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}');
+      });
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const port = upstream.address().port;
+    const dir = tmpDir('gw-deepseek-effort');
+    const store = new ProviderStore({ dataDir: dir });
+    const ds = store.addProvider({ name: 'DeepSeek', baseUrl: `http://127.0.0.1:${port}`, apiKey: 'key',
+      followCodex: true });
+    const thread = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const other = 'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const reviewThread = 'cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee';
+    store.bindThread(thread, ds.id);
+    store.bindThread(other, ds.id);
+    store.bindThread(reviewThread, ds.id);
+    store.setThreadEffort(thread, 'low');
+    const free = http.createServer(); await new Promise((r) => free.listen(0, '127.0.0.1', r));
+    const gwPort = free.address().port; await new Promise((r) => free.close(r));
+    const gw = createGateway({ port: gwPort, token: 'tok', resolveRoute: (h) => router.resolveRoute(store, h),
+      resolveEffort: ({ threadId, isNewThread }) => store.resolveThreadEffort(threadId, isNewThread),
+      onRequestStart: (info) => starts.push(info) });
+    assert.strictEqual((await gw.start()).ok, true);
+    const call = (id, body, headers = {}) => new Promise((resolve, reject) => {
+      const payload = JSON.stringify(body);
+      const req = http.request({ host: '127.0.0.1', port: gwPort, path: '/tok/responses', method: 'POST', headers: {
+        'content-type': 'application/json', 'content-length': Buffer.byteLength(payload),
+        'x-codex-turn-metadata': JSON.stringify({ thread_id: id }), ...headers,
+      } }, (res) => { let out = ''; res.on('data', (c) => out += c); res.on('end', () => resolve(res.statusCode)); });
+      req.on('error', reject); req.end(payload);
+    });
+    try {
+      assert.strictEqual(await call(thread, { model: 'gpt-6.3-astra', input: 'x', reasoning: { effort: 'xhigh' } }), 200);
+      assert.strictEqual(received[0].body.reasoning.effort, 'low', 'explicit conversation selection wins');
+      assert.strictEqual(await call(other, { model: 'gpt-6.3-astra', input: 'x', reasoning: { effort: 'xhigh' } }), 200);
+      assert.strictEqual(received[1].body.reasoning.effort, 'high', 'automatic mapping follows Codex effort');
+      assert.strictEqual(await call(other, { model: 'gpt-6.3-astra', input: 'x', reasoning: { effort: 'low' } }), 200);
+      assert.strictEqual(received[2].body.reasoning.effort, 'low');
+      assert.strictEqual(await call(other, { model: 'gpt-6.3-astra', input: 'x', reasoning: { effort: 'max' } }, {
+        'x-openai-subagent': 'review',
+      }), 200);
+      assert.strictEqual(received[3].body.reasoning.effort, 'low', 'review always uses the lowest thinking level');
+      assert.strictEqual(starts.length, 3, 'review requests do not contribute request samples');
+    } finally {
+      await gw.stop();
+      await new Promise((r) => upstream.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   await test('gateway: first content is timed before usage, once per request across split SSE frames', async () => {
@@ -1176,7 +1281,7 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(await call({ model: 'gpt-6.3-astra', input: missingStep, tools, reasoning: { effort: 'medium' } }), 200);
       const first = received[0];
       assert.strictEqual(first.model, 'deepseek-flash');
-      assert.deepStrictEqual(first.reasoning, { effort: 'max' });
+      assert.deepStrictEqual(first.reasoning, { effort: 'high' });
       assert.strictEqual(first.input.length, 7, 'missing reasoning is inserted before the tool call step');
       assert.strictEqual(first.input[1].id, 'r1');
       assert.strictEqual(first.input[1].content[0].text, 'first thought');
@@ -1448,6 +1553,7 @@ experimental_bearer_token = "sk-second"
 
   await test('ui/runtime: switch confirmation, deferred binding and default tracking', () => {
     const ui = fs.readFileSync(path.join(RT, 'ui.js'), 'utf8');
+    const hudSource = fs.readFileSync(path.join(RT, 'hud.js'), 'utf8');
     const plugin = fs.readFileSync(path.join(RT, 'plugin.js'), 'utf8');
     const css = fs.readFileSync(path.join(RT, 'ui.css'), 'utf8');
     assert.ok(ui.includes('cp-modal') && css.includes('#cp-modal'), 'confirm modal must exist');
@@ -1460,8 +1566,10 @@ experimental_bearer_token = "sk-second"
     assert.ok(ui.includes('id: \'cp-quick\'') && css.includes('#cp-quick'), 'quick switch popover must exist');
     assert.ok(ui.includes('toggleQuick()') && ui.includes('open-panel') && ui.includes('详细面板'), 'HUD click -> quick popover -> detailed panel jump');
     assert.ok(ui.includes('data-cp-quick-provider') && ui.includes('openBindConfirm(st.threadId, pid, provider, false)'), 'quick switch uses confirm modal');
-    assert.ok(ui.includes('请求耗时') && ui.includes('hud-avg') && ui.includes('sp.avg'), 'HUD/panel show current and request average speed');
-    assert.ok(ui.includes('已用上下文') && ui.includes('requestProfileHtml'), 'HUD shows used context and actual request profile');
+    assert.ok((ui + hudSource).includes('请求耗时') && (ui + hudSource).includes('hud-avg') &&
+      (ui + hudSource).includes('sp.avg'), 'HUD/panel show current and request average speed');
+    assert.ok((ui + hudSource).includes('已用上下文') && (ui + hudSource).includes('requestProfileHtml'),
+      'HUD shows used context and actual request profile');
     assert.ok(css.includes('.cp-rates.cp-high .hud-avg'), 'current and average request speeds share the speed band color');
     assert.ok(plugin.includes('onRequestMetric') && plugin.includes('requestProfiles'), 'runtime forwards measured requests and actual models to the UI');
   });
@@ -1482,10 +1590,11 @@ experimental_bearer_token = "sk-second"
     const window = { addEventListener() {}, innerWidth: 1000, innerHeight: 800 };
     const document = Object.assign(element(), { createElement: element, documentElement: element() });
     const location = { pathname: '/local/new' };
-    require('vm').runInNewContext(fs.readFileSync(path.join(RT, 'ui.js'), 'utf8'), {
-      window, document, setInterval() {}, location, console,
-    });
-    const quick = nodes['cp-quick'], hud = nodes['cp-hud'], modal = nodes['cp-modal'];
+    require('vm').runInNewContext(
+      fs.readFileSync(path.join(RT, 'hud.js'), 'utf8') + '\n;' + fs.readFileSync(path.join(RT, 'ui.js'), 'utf8'), {
+        window, document, setInterval() {}, location, console,
+      });
+    const quick = nodes['cp-quick'], hud = nodes['cp-hud'], modal = nodes['cp-modal'], panel = nodes['cp-panel'];
     modal.querySelector = element;
     const click = (node, attrs) => node.click({ target: { closest: () => Object.assign(element(), attrs) } });
     const drain = () => JSON.parse(JSON.stringify(window.__codexPluginDrain().actions));
@@ -1518,7 +1627,38 @@ experimental_bearer_token = "sk-second"
     window.__codexPluginApply(state);
     assert.match(hud.innerHTML, /模型 6\.3 · 思考 medium/);
     window.__codexPluginApply({ ...state, defaultProviderId: 'cc:ds' });
+    assert.match(hud.innerHTML, /模型 deepseek-flash · 思考 high/);
+    assert.match(hud.innerHTML, /Codex medium → DeepSeek high（自动）/);
+    assert.match(hud.innerHTML, /data-cp-hud-field="deepseek-effort"/);
+    assert.match(hud.innerHTML, /轻度（low，最低思考）/);
+    trigger['data-selected-reasoning-effort'] = 'max';
+    label.textContent = '6.3';
+    assert.strictEqual(window.__codexPluginDrain().needsApply, true,
+      'DeepSeek mapping refreshes immediately when Codex changes reasoning effort');
+    window.__codexPluginApply({ ...state, defaultProviderId: 'cc:ds' });
     assert.match(hud.innerHTML, /模型 deepseek-flash · 思考 max/);
+    assert.match(hud.innerHTML, /Codex max → DeepSeek max（自动）/);
+    hud.change({ target: { getAttribute: () => 'deepseek-effort', value: 'low' } });
+    assert.deepStrictEqual(drain(), [{ type: 'setDeepseekEffort', effort: 'low' }]);
+    assert.match(hud.innerHTML, /当前固定 low/);
+    hud.pointerdown({ button: 0, preventDefault() {} });
+    hud.pointerup({});
+    assert.match(quick.innerHTML, /data-cp-quick-field="deepseek-effort"/);
+    assert.match(quick.innerHTML, /data-cp-quick-field="deepseek-effort"[^>]*>[\s\S]*value="low" selected/);
+    quick.change({ target: { getAttribute: () => 'deepseek-effort', value: 'high' } });
+    assert.deepStrictEqual(drain(), [{ type: 'setDeepseekEffort', effort: 'high' }]);
+    assert.match(quick.innerHTML, /当前固定 high/);
+    click(quick, { 'data-cp-action': 'open-panel' });
+    assert.match(panel.innerHTML, /data-cp-field="deepseek-effort"/);
+    assert.match(panel.innerHTML, /Codex gpt-6\.3-astra · max → 自动 max · 当前固定 high/);
+    click(panel, { 'data-cp-action': 'close-panel' });
+    trigger['data-selected-reasoning-effort'] = 'xhigh';
+    document.click({});
+    assert.match(hud.innerHTML, /模型 deepseek-flash · 思考 high/,
+      'Codex picker interaction refreshes the DeepSeek mapping without waiting for the bridge tick');
+    assert.match(hud.innerHTML, /Codex xhigh → 自动 high · 当前固定 high/);
+    trigger['data-selected-reasoning-effort'] = 'medium';
+    document.click({});
     window.__codexPluginApply(state);
     selectLocal();
     assert.ok(modal.innerHTML.includes('设置新对话默认供应商'));
@@ -1567,7 +1707,6 @@ experimental_bearer_token = "sk-second"
     location.pathname = '/local/' + threadId;
     window.__codexPluginApply({ ...state, threadId });
 
-    const panel = nodes['cp-panel'];
     click(quick, { 'data-cp-action': 'open-panel' });
     assert.doesNotMatch(panel.innerHTML, /5\.6/);
     assert.match(panel.innerHTML, /跟随 Codex.*模型 6\.3.*思考强度 medium/);
@@ -2136,11 +2275,12 @@ experimental_bearer_token = "sk-second"
       });
       const window = { addEventListener() {}, innerWidth: 1000, innerHeight: 800, location,
         dispatchEvent(ev) { this.navigation = ev.data; } };
-      require('vm').runInNewContext(fs.readFileSync(path.join(RT, 'ui.js'), 'utf8'), {
-        window, document, location, NodeFilter: { SHOW_TEXT: 4 }, setInterval() {},
-        MessageEvent: class { constructor(type, init) { Object.assign(this, init); } },
-        console: { error(...args) { throw new Error(args.join(' ')); } },
-      });
+      require('vm').runInNewContext(
+        fs.readFileSync(path.join(RT, 'hud.js'), 'utf8') + '\n;' + fs.readFileSync(path.join(RT, 'ui.js'), 'utf8'), {
+          window, document, location, NodeFilter: { SHOW_TEXT: 4 }, setInterval() {},
+          MessageEvent: class { constructor(type, init) { Object.assign(this, init); } },
+          console: { error(...args) { throw new Error(args.join(' ')); } },
+        });
       return { nodes, state, location, window, element };
     }
     const a = '12345678-1234-1234-1234-123456789abc';
@@ -2280,7 +2420,7 @@ experimental_bearer_token = "sk-second"
     assert.match(hud.innerHTML, /50\.1.*2 个生成中.*最近完成 · 2.*Finished 0.*首字 600 ms.*已完成.*Finished 1/s);
     const finished = hud.innerHTML.split('最近完成 · 2')[1];
     assert.match(finished, /Finished 0.*模型 gpt-6\.3-astra · 思考 high/);
-    assert.match(finished, /Finished 1.*模型 deepseek-flash · 思考 max/);
+    assert.match(finished, /Finished 1.*模型 deepseek-flash · 上次思考 max/);
     assert.strictEqual(finished.match(/stroke-dasharray="65 100"/g).length, 2);
     assert.doesNotMatch(finished, /data-cp-ring|cp-ring-fill|cp-ring-wait/);
     assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '50.1 tok/s');
@@ -2403,6 +2543,63 @@ experimental_bearer_token = "sk-second"
     assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '— tok/s');
     left.window.__codexPluginApply({ prefs: { entrySpeedVisible: false } });
     assert.strictEqual(left.nodes['cp-entry-badge'].textContent, '');
+    activeThreads.push({ id: a, title: 'Progress thread', running: true, sampled: true, rate: 10, avg: 10,
+      trend: [10], contextWindow: 1000, contextLeft: 500, cacheHit: 0.8, model: 'gpt-6.3-astra', reasoningEffort: 'high' });
+    left.state.rows = [Object.assign(left.element(), {
+      'data-app-action-sidebar-thread-id': a, 'data-app-action-sidebar-thread-kind': 'local',
+      'data-app-action-sidebar-thread-active': 'true',
+    })];
+    left.state.composer = [];
+    left.location.pathname = '/local/' + a;
+    render(left, {
+      prefs: { entrySpeedVisible: true },
+      monitor: { external: false, prefs: { showProgressBars: true, progressOpacity: 0.5, progressHeight: 8 } },
+    });
+    assert.strictEqual(left.nodes['cp-hud'].hidden, false);
+    assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context-progress" style="height:8px;opacity:0\.5;color:/);
+    click('', 'browse');
+    panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'settings' }) } });
+    assert.match(panel.innerHTML, /data-cp-field="pref-progress-show" checked/);
+    assert.match(panel.innerHTML, /data-cp-output="pref-progress-opacity">50%<\/output>/);
+    assert.match(panel.innerHTML, /data-cp-output="pref-progress-height">8 px<\/output>/);
+    const outputs = {};
+    const panelQuery = panel.querySelector;
+    panel.querySelector = function (selector) {
+      const match = /data-cp-output="([^"]+)"/.exec(selector);
+      if (!match) return panelQuery.call(this, selector);
+      return outputs[match[1]] || (outputs[match[1]] = { textContent: '' });
+    };
+    panel.input({ target: { getAttribute: (key) => key === 'data-cp-field' ? 'pref-progress-opacity' : null, value: '75' } });
+    panel.input({ target: { getAttribute: (key) => key === 'data-cp-field' ? 'pref-progress-height' : null, value: '10' } });
+    assert.strictEqual(outputs['pref-progress-opacity'].textContent, '75%');
+    assert.strictEqual(outputs['pref-progress-height'].textContent, '10 px');
+    assert.strictEqual(JSON.stringify(left.window.__codexPluginDrain().actions), JSON.stringify([
+      { type: 'setMonitorPrefs', prefs: { progressOpacity: 0.75 } },
+      { type: 'setMonitorPrefs', prefs: { progressHeight: 10 } },
+    ]));
+    assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context-progress" style="height:10px;opacity:0\.75;color:/);
+    panel.change({ target: { getAttribute: (key) => key === 'data-cp-field' ? 'pref-progress-show' : null, checked: false } });
+    assert.strictEqual(JSON.stringify(left.window.__codexPluginDrain().actions), JSON.stringify([
+      { type: 'setMonitorPrefs', prefs: { showProgressBars: false } },
+    ]));
+    assert.doesNotMatch(left.nodes['cp-hud'].innerHTML, /cp-context-progress/);
+    assert.match(panel.innerHTML, /data-cp-field="pref-progress-show"(?! checked)/);
+    assert.match(panel.innerHTML, /data-cp-output="pref-progress-opacity">75%<\/output>/);
+    assert.match(panel.innerHTML, /data-cp-output="pref-progress-height">10 px<\/output>/);
+    panel.click({ target: { closest: () => Object.assign(left.element(), { 'data-cp-action': 'close-panel' }) } });
+    left.nodes['cp-hud'].pointerdown({ button: 0, preventDefault() {} });
+    left.nodes['cp-hud'].pointerup({});
+    assert.strictEqual(left.nodes['cp-quick'].hidden, false);
+    render(left, {
+      monitor: { external: true, prefs: { showProgressBars: true, progressOpacity: 0.75, progressHeight: 10 } },
+    });
+    assert.strictEqual(left.nodes['cp-hud'].hidden, true);
+    assert.strictEqual(left.nodes['cp-quick'].hidden, true);
+    render(left, {
+      monitor: { external: false, prefs: { showProgressBars: true, progressOpacity: 0.75, progressHeight: 10 } },
+    });
+    assert.strictEqual(left.nodes['cp-hud'].hidden, false);
+    assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context-progress" style="height:10px;opacity:0\.75;color:/);
   });
 
   await test('speed: retained history and oversized rollout lines do not hide later samples', () => {
@@ -2950,6 +3147,325 @@ experimental_bearer_token = "sk-second"
       assert.throws(() => store.updateProvider(p.id, { apiKey: 'changed' }), /正在使用/);
       assert.strictEqual(store.getProvider(p.id).key, 'hidden-secret');
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await test('monitor: publish a credential-free, self-contained snapshot atomically', () => {
+    const dir = tmpDir('monitor');
+    try {
+      const file = path.join(dir, 'monitor-snapshot.json');
+      const row = monitor.publicThread('thread-1', {
+        running: true, rate: 7.5, avg: 6.9, trend: [4, 7.5], contextWindow: 200000,
+        contextLeft: 11000, cacheHit: 0.942, cacheLast: false, output: 1492,
+        totalTokens: 7110000, totalMs: 2840000, model: 'deepseek-chat', reasoningEffort: 'max',
+        bindingProviderId: 'p1', apiKey: 'must-not-leak',
+      }, 'A long conversation', 'Private provider', {
+        firstTokenMs: 2340, firstTokenTrend: [2100, 2340],
+      });
+      assert.strictEqual(row.contextWindow, 200000);
+      assert.strictEqual(row.firstTokenMs, 2340);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(row, 'apiKey'), false);
+
+      const first = monitor.snapshot({ now: 1000, rows: [row], codexHome: 'C:\\conversations' });
+      assert.strictEqual(first.runningCount, 1);
+      assert.strictEqual(first.totalRate, 7.5);
+      const publisher = monitor.createPublisher({ file, capture: () => ({ ...first, updatedAt: 1000 }) });
+      publisher.publish();
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.strictEqual(saved.rows[0].id, 'thread-1');
+      assert.strictEqual(saved.rows[0].cacheHit, 0.942);
+      assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /must-not-leak|apiKey/);
+      const idle = monitor.createPublisher({ file, capture: () => ({ ...first, rows: [], totalRate: 3 }) });
+      const kept = idle.publish();
+      assert.strictEqual(kept.rows.length, 1);
+      assert.strictEqual(kept.rows[0].running, false);
+      assert.strictEqual(kept.totalRate, 0);
+      publisher.stop();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await test('hud: shared renderer covers draft, current, progress settings and scopes', () => {
+    const hud = require(path.join(RT, 'hud.js'));
+    const providers = [
+      { id: 'p1', name: 'Provider One', followCodex: false, model: 'override-model', reasoningEffort: 'max' },
+      { id: 'p2', name: 'Provider Two', followCodex: true, model: '', reasoningEffort: '' },
+    ];
+    const currentRow = {
+      id: 'thread-1', title: 'Current thread', running: true, sampled: true, provisional: false,
+      rate: 12.5, avg: 10, trend: [9, 12.5], output: 120, totalTokens: 1000, totalMs: 10000,
+      contextWindow: 200000, contextLeft: 60000, cacheHit: 0.9, cacheLast: false,
+      model: 'actual-model', reasoningEffort: 'high', bindingProviderId: 'p1',
+      firstTokenMs: 1500, firstTokenTrend: [1400, 1500], completedAt: null,
+    };
+    const activeRow = {
+      ...currentRow, id: 'thread-2', title: 'Active thread', rate: 7, output: 80,
+      contextLeft: 10000, firstTokenMs: 800, firstTokenTrend: [800, 900],
+    };
+    const draft = {
+      v: 2, pending: false, threadId: '', threadTitle: '', clientThreadId: '', clientDraft: true,
+      bindingProviderId: '', defaultProviderId: 'p1', providers,
+      codexDefaults: { model: 'default-model', reasoningEffort: 'medium' },
+      speed: null, activeThreads: [activeRow], recentThreads: [], prefs: { recentVisible: true, recentCount: 2 },
+    };
+    const draftHtml = hud.renderHud(draft, { folded: false, scope: 'hud' });
+    assert.match(draftHtml, /class="cp-draft-profile"/);
+    assert.match(draftHtml, /模型 override-model · 思考 max/);
+    assert.match(draftHtml, /data-id="thread-2"/);
+    assert.doesNotMatch(draftHtml, /aria-current="true"/);
+    assert.deepStrictEqual(hud.currentProfile(draft), { model: 'override-model', reasoningEffort: 'max' });
+    assert.deepStrictEqual(hud.currentProfile({ ...draft, currentProfile: { model: 'stored', reasoningEffort: 'low' } }),
+      { model: 'stored', reasoningEffort: 'low' });
+
+    const current = {
+      ...draft, threadId: 'thread-1', threadTitle: 'Thread title', clientDraft: false,
+      bindingProviderId: 'p1', codexDefaults: { model: 'fallback', reasoningEffort: 'medium' },
+      speed: { ...currentRow, avg: 10, rate: 12.5, running: true },
+      activeThreads: [activeRow],
+    };
+    const currentHtml = hud.renderHud(current, {
+      folded: false, scope: 'hud', threadTitle: 'Window title',
+      currentProfile: { model: 'actual-model', reasoningEffort: 'high' },
+    });
+    assert.match(currentHtml, /Thread title|Window title/);
+    assert.match(currentHtml, /data-id="thread-1"[^>]*aria-current="true"/);
+    assert.match(currentHtml, /模型 actual-model · 思考 high/);
+    assert.doesNotMatch(currentHtml, /cp-context-progress/);
+
+    const progress = { showProgressBars: true, progressOpacity: 0.5, progressHeight: 8 };
+    const withProgress = hud.renderHud(current, { folded: false, scope: 'hud', progress });
+    assert.strictEqual((withProgress.match(/class="cp-context-progress"/g) || []).length, 2);
+    assert.match(withProgress, /style="height:8px;opacity:0\.5;color:var\(--cp-ok\)"[^>]*><i style="width:70%"/);
+    assert.match(withProgress, /style="height:8px;opacity:0\.5;color:var\(--cp-danger\)"[^>]*><i style="width:95%"/);
+    assert.doesNotMatch(hud.renderHud(current, { folded: false, scope: 'panel', progress }), /cp-context-progress/);
+    assert.doesNotMatch(hud.renderHud(current, { folded: false, scope: 'browse', progress }), /cp-context-progress/);
+    assert.strictEqual(hud.progressHtml({ ...currentRow, contextLeft: undefined }, progress), '');
+
+    assert.deepStrictEqual(hud.clampProgress({ progressOpacity: -5, progressHeight: 99 }), { opacity: 0.1, height: 14 });
+    assert.deepStrictEqual(hud.clampProgress({ progressOpacity: 0, progressHeight: 0 }), { opacity: 0.1, height: 2 });
+    assert.deepStrictEqual(hud.clampProgress({ progressOpacity: 2, progressHeight: 1 }), { opacity: 1, height: 2 });
+    assert.deepStrictEqual(hud.clampProgress({}), { opacity: 0.36, height: 4 });
+    assert.match(hud.progressHtml(currentRow, { showProgressBars: true, progressOpacity: 99, progressHeight: 99 }),
+      /height:14px;opacity:1;/);
+    assert.match(hud.deepseekMappingHtml({
+      ...draft, deepseekActive: true, deepseekEffort: 'auto',
+      codexDefaults: { model: 'gpt-6.2-sol', reasoningEffort: '' },
+    }, {}), /Codex 默认 → DeepSeek low（自动）/, 'model defaults map before any explicit Codex effort is chosen');
+  });
+
+  await test('monitor: shared preferences keep placement and normalize legacy fields', () => {
+    const dir = tmpDir('monitor-prefs');
+    try {
+      const file = path.join(dir, 'monitor-ui.json');
+      fs.writeFileSync(file, JSON.stringify({
+        ShowProgressBars: true, ProgressOpacity: 0.48, ProgressHeight: 6,
+        Expanded: false, Left: 1376, Top: 24,
+      }));
+      assert.deepStrictEqual(monitor.readUiPrefs(file), {
+        showProgressBars: true, progressOpacity: 0.48, progressHeight: 6, expanded: false,
+      });
+      const first = monitor.writeUiPrefs(file, { progressOpacity: 9, progressHeight: 1 });
+      assert.deepStrictEqual(first, {
+        showProgressBars: true, progressOpacity: 1, progressHeight: 2, expanded: false,
+      });
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.strictEqual(saved.left, undefined);
+      assert.strictEqual(saved.Left, 1376);
+      assert.strictEqual(saved.Top, 24);
+      assert.strictEqual(saved.ShowProgressBars, undefined);
+      assert.strictEqual(saved.showProgressBars, true);
+      assert.strictEqual(saved.progressOpacity, 1);
+      assert.strictEqual(saved.progressHeight, 2);
+      const second = monitor.writeUiPrefs(file, { showProgressBars: false, expanded: true });
+      assert.deepStrictEqual(second, {
+        showProgressBars: false, progressOpacity: 1, progressHeight: 2, expanded: true,
+      });
+      assert.deepStrictEqual(monitor.normalizePreferences(null), {
+        showProgressBars: false, progressOpacity: 0.36, progressHeight: 4, expanded: true,
+      });
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await test('monitor: active ownership requires fresh external control and a live PID', () => {
+    const dir = tmpDir('monitor-control');
+    const file = path.join(dir, 'monitor-control.json');
+    const originalKill = process.kill;
+    try {
+      const now = 50000;
+      monitor.writeControl(file, { display: 'external', pid: process.pid }, now);
+      assert.strictEqual(monitor.externalActive(file, now), true);
+      assert.strictEqual(monitor.externalActive(file, now + 8000), true);
+      assert.strictEqual(monitor.externalActive(file, now + 8001), false);
+      monitor.writeControl(file, { display: 'codex', pid: process.pid }, now);
+      assert.strictEqual(monitor.externalActive(file, now), false);
+      monitor.writeControl(file, { display: 'external', pid: 0 }, now);
+      assert.strictEqual(monitor.externalActive(file, now), false);
+      fs.writeFileSync(file, JSON.stringify({ version: 2, display: 'external', pid: process.pid, updatedAt: now }));
+      assert.strictEqual(monitor.externalActive(file, now), false);
+      monitor.writeControl(file, { display: 'external', pid: process.pid }, now);
+      process.kill = () => { const error = new Error('missing'); error.code = 'ESRCH'; throw error; };
+      assert.strictEqual(monitor.externalActive(file, now), false);
+      process.kill = originalKill;
+      monitor.writeControl(file, { display: 'external', pid: process.pid }, now);
+      process.kill = () => { const error = new Error('denied'); error.code = 'EPERM'; throw error; };
+      assert.strictEqual(monitor.externalActive(file, now), false);
+      assert.strictEqual(monitor.externalActive(path.join(dir, 'missing.json'), now), false);
+    } finally {
+      process.kill = originalKill;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('monitor: scoped threads keep binding ids and snapshot preserves HUD state', () => {
+    const dir = tmpDir('monitor-scope');
+    try {
+      const row = monitor.publicThread('thread-1', {
+        running: true, rate: 7.5, avg: 6.9, trend: Array.from({ length: 60 }, (_, i) => i),
+        contextWindow: 200000, contextLeft: 11000, cacheHit: 0.942, cacheLast: false,
+        output: 1492, totalTokens: 7110000, totalMs: 2840000, model: 'm'.repeat(260),
+        reasoningEffort: 'max', bindingProviderId: 'p1', apiKey: 'secret', headers: { authorization: 'secret' },
+      }, 'T'.repeat(220), 'P'.repeat(100), {
+        firstTokenMs: 2340, firstTokenTrend: [...Array.from({ length: 40 }, (_, i) => i), -1, 'bad'],
+      });
+      assert.strictEqual(row.bindingProviderId, 'p1');
+      assert.strictEqual(row.providerId, 'p1');
+      assert.strictEqual(row.title.length, 160);
+      assert.strictEqual(row.provider.length, 80);
+      assert.strictEqual(row.model.length, 200);
+      assert.strictEqual(row.trend.length, 48);
+      assert.ok(row.firstTokenTrend.length > 0 && row.firstTokenTrend.length <= 32);
+      assert.ok(row.firstTokenTrend.every((value) => Number.isFinite(value) && value >= 0));
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(row, 'apiKey'), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(row, 'headers'), false);
+      const hud = { v: 2, threadId: 'thread-1', clientDraft: false, currentProfile: { model: 'm', reasoningEffort: 'max' } };
+      const snap = monitor.snapshot({ now: 123, rows: [row], currentThreadId: 'thread-1', hud });
+      assert.deepStrictEqual(snap.hud, hud);
+      assert.strictEqual(monitor.snapshot({ now: 123, rows: [], hud: [] }).hud, undefined);
+      assert.strictEqual(monitor.snapshot({ now: 123, rows: [], hud: null }).hud, undefined);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await test('plugin: publishes draft/current HUD and enforces external ownership', async () => {
+    const dir = tmpDir('plugin-monitor');
+    const home = path.join(dir, 'home');
+    const data = path.join(dir, 'data');
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(data, { recursive: true });
+    const thread = '11111111-1111-1111-1111-111111111111';
+    fs.writeFileSync(path.join(home, 'config.toml'),
+      'model = "gpt-fallback"\nmodel_reasoning_effort = "medium"\nmodel_provider = "openai"\n');
+    const EventEmitter = require('node:events');
+    const vm = require('node:vm');
+    const realRequire = require('module').createRequire(path.join(RT, 'plugin.js'));
+    const realMonitor = realRequire('./monitor');
+    const source = fs.readFileSync(path.join(RT, 'plugin.js'), 'utf8');
+    const currentStats = {
+      running: true, sampled: true, provisional: false, rate: 25, avg: 20, trend: [18, 25],
+      output: 500, totalTokens: 2000, totalMs: 12000, contextWindow: 200000, contextLeft: 100000,
+      cacheHit: 0.85, cacheLast: false, model: 'gpt-atomic', reasoningEffort: 'high',
+      firstTokenMs: 1800, firstTokenTrend: [1700, 1800], completedAt: null, ownerId: thread,
+    };
+    let release;
+    const listening = new Promise(resolve => { release = resolve; });
+    let options = null;
+    let capture = null;
+    const app = new EventEmitter();
+    app.whenReady = () => Promise.resolve();
+    app.getVersion = () => '9.9.9';
+    app.getPath = () => home;
+    const proc = Object.assign(new EventEmitter(), {
+      pid: process.pid, env: {}, versions: { electron: 'test', chrome: 'test' },
+    });
+    const context = {
+      __dirname: RT, module: { exports: {} }, process: proc,
+      clearTimeout, setTimeout, setInterval, clearInterval, console, Buffer, URL,
+      require(name) {
+        if (name === 'electron') return { app, safeStorage: null };
+        if (name === './gateway') return {
+          createGateway: () => ({ start: () => listening, stop: async () => {}, activeThreads: () => [] }),
+        };
+        if (name === './util') return { ...realRequire(name), DATA_DIR: data, codexHome: () => home, log() {} };
+        if (name === './speed') return { SpeedMeter: class {
+          constructor() {
+            this.historyFiles = new Map(); this.requestMeters = new Map(); this.guardianThreads = new Set();
+          }
+          snapshot(now, selected) { return selected === thread ? { [thread]: { ...currentStats } } : {}; }
+          watch() {} start() {} stop() {} refresh() { return null; }
+          ownerOf(id) { return id; } recentCompleted() { return []; } indexThreads() { return []; }
+        } };
+        if (name === './thread-history') return { ThreadHistory: class {
+          constructor() { this.names = new Map(); }
+          refreshNames() {}
+          page() { return { query: '', page: 0, pages: 1, total: 0, items: [] }; }
+          summary() { return currentStats; }
+        } };
+        if (name === './ui-inject') return {
+          installUiHooks(value) { options = value; return { install() {}, stop() {} }; },
+        };
+        if (name === './monitor') return { ...realMonitor,
+          createPublisher(value) {
+            capture = value.capture;
+            return { start() {}, stop() {}, publish() { return value.capture(); } };
+          },
+        };
+        return realRequire(name);
+      },
+    };
+    try {
+      vm.runInNewContext(source, context);
+      context.module.exports.start();
+      await new Promise(resolve => setImmediate(resolve));
+      release({ ok: true, port: 12345 });
+      for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));
+      assert.ok(options && capture);
+      const entry = { threadId: '', pending: false, clientThreadId: '', clientDraft: true };
+      const drain = (over = {}) => options.onDrain({
+        threadId: entry.threadId, clientThreadId: '', hasMessages: false, browse: null,
+        ccOpen: false, ccRevision: 0, remote: false, actions: [], ...over,
+      }, entry);
+      drain();
+      let state = options.buildState(entry);
+      assert.strictEqual(state.status.ready, true);
+      assert.strictEqual(state.status.overlayOk, true);
+      assert.strictEqual(state.monitor.external, false);
+      let snap = capture();
+      assert.strictEqual(snap.hud.threadId, '');
+      assert.strictEqual(snap.hud.clientDraft, true);
+      assert.strictEqual(snap.hud.currentProfile.model, 'gpt-fallback');
+      assert.strictEqual(snap.hud.currentProfile.reasoningEffort, 'medium');
+      assert.strictEqual(snap.rows.length, 0);
+
+      entry.threadId = thread;
+      drain({ threadId: thread, hasMessages: true });
+      state = options.buildState(entry);
+      assert.strictEqual(state.threadId, thread);
+      assert.strictEqual(state.speed.rate, 25);
+      snap = capture();
+      assert.strictEqual(snap.hud.threadId, thread);
+      assert.strictEqual(snap.hud.speed.rate, 25);
+      assert.strictEqual(snap.rows[0].id, thread);
+      assert.strictEqual(snap.rows[0].bindingProviderId, '');
+      assert.strictEqual(snap.hud.currentProfile.model, 'gpt-fallback');
+      assert.strictEqual(snap.hud.currentProfile.reasoningEffort, 'medium');
+      assert.doesNotMatch(JSON.stringify(snap), /apiKey|authorization|secret/i);
+
+      drain({ threadId: thread, actions: [{
+        type: 'setMonitorPrefs',
+        prefs: { showProgressBars: true, progressOpacity: 0.48, progressHeight: 6 },
+      }] });
+      const prefsFile = path.join(data, 'monitor-ui.json');
+      assert.deepStrictEqual(JSON.parse(fs.readFileSync(prefsFile, 'utf8')), {
+        showProgressBars: true, progressOpacity: 0.48, progressHeight: 6, expanded: true,
+      });
+      const control = path.join(data, 'monitor-control.json');
+      realMonitor.writeControl(control, { display: 'external', pid: process.pid }, Date.now());
+      state = options.buildState(entry);
+      assert.strictEqual(state.monitor.external, true);
+      assert.strictEqual(state.monitor.prefs.showProgressBars, true);
+      realMonitor.writeControl(control, { display: 'codex', pid: process.pid }, Date.now());
+      assert.strictEqual(options.buildState(entry).monitor.external, false);
+    } finally {
+      app.emit('will-quit');
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

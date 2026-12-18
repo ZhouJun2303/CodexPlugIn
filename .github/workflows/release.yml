@@ -40,6 +40,29 @@ jobs:
       - name: Check version fields
         run: node scripts/check-versions.mjs --tag "$env:TAG"
 
+      - name: Resolve appCode
+        shell: pwsh
+        run: |
+          $local = Get-Content -Raw latest.json | ConvertFrom-Json
+          $windows = $local.downloads.windows
+          $expected = "https://github.com/ZhouJun2303/CodexPlugIn/releases/download/$env:TAG/CodexPlugIn.exe"
+          $ready = ([string]$local.appVersion -eq $env:VERSION) -and ([string]$windows.url -eq $expected) -and ([string]$windows.sha256 -match '^[0-9a-fA-F]{64}$')
+          if ($ready) {
+            $appCode = [int]$local.appCode
+            "APP_CODE=$appCode" >> $env:GITHUB_ENV
+            return
+          }
+          $base = [int]$local.appCode
+          git fetch origin "+refs/heads/release:refs/remotes/origin/release" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            $remoteJson = git show origin/release:latest.json 2>$null
+            if ($LASTEXITCODE -eq 0 -and $remoteJson) {
+              $remote = ($remoteJson | Out-String) | ConvertFrom-Json
+              if ([int]$remote.appCode -gt [int]$base) { $base = [int]$remote.appCode }
+            }
+          }
+          "APP_CODE=$([int]$base + 1)" >> $env:GITHUB_ENV
+
       - name: Build modifier
         run: dotnet build CodexPlugIn.sln -c Release
 
@@ -50,10 +73,10 @@ jobs:
         run: node tests/update.test.js
 
       - name: Publish single-file exe
-        run: dotnet publish src\CodexPlugIn.App\CodexPlugIn.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+        run: .\scripts\package-windows.ps1
 
       - name: Write release manifest
-        run: node scripts/write-latest.mjs --version "$env:VERSION" --tag "$env:TAG" --exe publish\CodexPlugIn.exe --out publish\latest.json --sums publish\SHA256SUMS.txt --notes-out publish\release-notes.md
+        run: node scripts/write-latest.mjs --version "$env:VERSION" --tag "$env:TAG" --exe publish\CodexPlugIn.exe --out publish\latest.json --sums publish\SHA256SUMS.txt --notes-out publish\release-notes.md --app-code "$env:APP_CODE"
 
       - name: Update release branch manifest
         shell: pwsh

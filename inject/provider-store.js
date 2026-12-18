@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const util = require('./util');
+const { DEEPSEEK_SELECTIONS, normalizeSelection } = require('./reasoning');
 
 const ORIGINAL_ID = '__original__';
 const THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -82,6 +83,8 @@ class ProviderStore {
     this.providers = [];
     this.bindings = {};
     this.pendingSwitches = {};
+    this.threadEfforts = {};
+    this.pendingEfforts = {};
     this.settings = { hudVisible: true, entrySpeedVisible: true, recentVisible: true, recentCount: 2 };
     this.defaultProviderId = ORIGINAL_ID;
     this.runtimeProviders = [];
@@ -139,6 +142,19 @@ class ProviderStore {
           this.pendingSwitches[thread] = { providerId: change.providerId, turnId: change.turnId };
         }
       }
+      for (const [thread, effort] of Object.entries(bindings.threadEfforts || {})) {
+        const selection = String(effort || '').trim().toLowerCase();
+        if (THREAD_ID.test(thread) && DEEPSEEK_SELECTIONS.includes(selection)) {
+          this.threadEfforts[thread] = selection;
+        }
+      }
+      for (const [thread, change] of Object.entries(bindings.pendingEfforts || {})) {
+        const selection = String(change?.effort || '').trim().toLowerCase();
+        if (THREAD_ID.test(thread) && DEEPSEEK_SELECTIONS.includes(selection) &&
+            typeof change?.turnId === 'string' && change.turnId) {
+          this.pendingEfforts[thread] = { effort: selection, turnId: change.turnId };
+        }
+      }
     }
     this._applyPrefs(util.readJson(this.settingsFile, null));
   }
@@ -194,10 +210,16 @@ class ProviderStore {
     this.defaultProviderId = defaultProviderId;
   }
 
-  saveBindings(threads = this.bindings, pendingSwitches = this.pendingSwitches) {
-    util.writeJsonAtomic(this.bindingsFile, { version: 1, threads, pendingSwitches });
+  saveBindings(threads = this.bindings, pendingSwitches = this.pendingSwitches,
+      threadEfforts = this.threadEfforts, pendingEfforts = this.pendingEfforts) {
+    const payload = { version: 1, threads, pendingSwitches };
+    if (threadEfforts && Object.keys(threadEfforts).length) payload.threadEfforts = threadEfforts;
+    if (pendingEfforts && Object.keys(pendingEfforts).length) payload.pendingEfforts = pendingEfforts;
+    util.writeJsonAtomic(this.bindingsFile, payload);
     this.bindings = threads;
     this.pendingSwitches = pendingSwitches;
+    this.threadEfforts = threadEfforts;
+    this.pendingEfforts = pendingEfforts;
   }
 
   saveSettings() {
@@ -322,7 +344,7 @@ class ProviderStore {
     return this.bindings[String(threadId).toLowerCase()] || '';
   }
 
-  bindThread(threadId, providerId, afterTurn = '') {
+  bindThread(threadId, providerId, afterTurn = '', effortSelection = '') {
     const thread = String(threadId || '').trim().toLowerCase();
     if (!THREAD_ID.test(thread)) throw new Error('当前对话 ID 无效');
     if (!providerId) providerId = this.defaultProviderId;
@@ -331,6 +353,12 @@ class ProviderStore {
     if (current === providerId && !this.pendingSwitches[thread]) return;
     const pending = { ...this.pendingSwitches };
     const threads = { ...this.bindings };
+    const efforts = { ...this.threadEfforts };
+    const selection = String(effortSelection || '').trim().toLowerCase();
+    if (selection !== 'auto' && !afterTurn && !Object.prototype.hasOwnProperty.call(efforts, thread) &&
+        DEEPSEEK_SELECTIONS.includes(selection)) {
+      efforts[thread] = selection;
+    }
     if (afterTurn && providerId !== (current || this.defaultProviderId)) {
       threads[thread] = current || this.defaultProviderId;
       pending[thread] = { providerId, turnId: afterTurn };
@@ -338,7 +366,60 @@ class ProviderStore {
       threads[thread] = providerId;
       delete pending[thread];
     }
-    this.saveBindings(threads, pending);
+    this.saveBindings(threads, pending, efforts);
+  }
+
+  resolveThreadEffort(threadId, isNew = false, includePending = false) {
+    const key = String(threadId || '').trim().toLowerCase();
+    if (THREAD_ID.test(key) && includePending && this.pendingEfforts[key]) {
+      return normalizeSelection(this.pendingEfforts[key].effort);
+    }
+    if (THREAD_ID.test(key) && Object.prototype.hasOwnProperty.call(this.threadEfforts, key)) {
+      return normalizeSelection(this.threadEfforts[key]);
+    }
+    if (isNew) return normalizeSelection(this.settings.deepseekEffort);
+    return 'auto';
+  }
+
+  setThreadEffort(threadId, effort, afterTurn = '') {
+    const thread = String(threadId || '').trim().toLowerCase();
+    if (!THREAD_ID.test(thread)) throw new Error('新对话尚未绑定，无法保存单对话思考强度');
+    const selection = String(effort || '').trim().toLowerCase();
+    if (!DEEPSEEK_SELECTIONS.includes(selection)) throw new Error('不支持的 DeepSeek 思考强度');
+    if (afterTurn) {
+      const current = this.resolveThreadEffort(thread);
+      const pending = { ...this.pendingEfforts };
+      if (current === selection) delete pending[thread];
+      else pending[thread] = { effort: selection, turnId: String(afterTurn) };
+      this.saveBindings(this.bindings, this.pendingSwitches, this.threadEfforts, pending);
+      return selection;
+    }
+    const next = { ...this.threadEfforts };
+    const pending = { ...this.pendingEfforts };
+    delete pending[thread];
+    if (selection === 'auto') delete next[thread]; else next[thread] = selection;
+    this.saveBindings(this.bindings, this.pendingSwitches, next, pending);
+    return selection;
+  }
+
+  applyPendingEffort(threadId) {
+    const thread = String(threadId || '').trim().toLowerCase();
+    const change = this.pendingEfforts[thread];
+    if (!change) return '';
+    const next = { ...this.threadEfforts };
+    if (change.effort === 'auto') delete next[thread]; else next[thread] = change.effort;
+    const pending = { ...this.pendingEfforts };
+    delete pending[thread];
+    this.saveBindings(this.bindings, this.pendingSwitches, next, pending);
+    return change.effort;
+  }
+
+  setDefaultEffort(effort) {
+    const selection = String(effort || '').trim().toLowerCase();
+    if (!DEEPSEEK_SELECTIONS.includes(selection)) throw new Error('不支持的 DeepSeek 思考强度');
+    this.settings.deepseekEffort = selection;
+    this.saveSettings();
+    return selection;
   }
 
   _applyPrefs(patch) {
@@ -348,6 +429,9 @@ class ProviderStore {
     }
     if (Number.isInteger(patch.recentCount) && patch.recentCount >= 1 && patch.recentCount <= 5) {
       this.settings.recentCount = patch.recentCount;
+    }
+    if (DEEPSEEK_SELECTIONS.includes(String(patch.deepseekEffort || '').trim().toLowerCase())) {
+      this.settings.deepseekEffort = String(patch.deepseekEffort).trim().toLowerCase();
     }
   }
 

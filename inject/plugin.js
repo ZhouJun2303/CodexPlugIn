@@ -25,6 +25,8 @@ const { createGateway } = require('./gateway');
 const { SpeedMeter } = require('./speed');
 const { ThreadHistory } = require('./thread-history');
 const { installUiHooks } = require('./ui-inject');
+const monitorBridge = require('./monitor');
+const reasoningPolicy = require('./reasoning');
 
 function profileDataDir(home) {
   const normal = (p) => path.resolve(p).toLowerCase();
@@ -53,6 +55,8 @@ function start() {
   const authFile = path.join(codexHome, 'auth.json');
   const originalBackupFile = path.join(dataDir, 'original-config.toml');
   const overlayStateFile = path.join(dataDir, 'overlay-state.json');
+  const monitorControlFile = path.join(util.DATA_DIR, 'monitor-control.json');
+  const monitorUiFile = path.join(util.DATA_DIR, 'monitor-ui.json');
 
   const token = util.randomToken(16);
   const localToken = util.randomToken(16);
@@ -81,6 +85,9 @@ function start() {
   let speed = null;
   let gateway = null;
   let uiHooks = null;
+  let monitorPublisher = null;
+  let currentMonitorThreadId = '';
+  let currentPicker = {};
 
   function setNotice(msg) {
     state.notice = { msg: String(msg || ''), at: Date.now() };
@@ -250,7 +257,7 @@ function start() {
       }
       return thread;
     });
-    route.background = speed.guardianThreads.has(route.sourceId);
+    route.background = speed.guardianThreads.has(route.sourceId) || route.review;
     return route;
   }
 
@@ -258,6 +265,9 @@ function start() {
     port,
     token,
     resolveRoute,
+    resolveEffort({ threadId, isNewThread }) {
+      return store ? store.resolveThreadEffort(threadId, isNewThread) : 'auto';
+    },
     onRequestStart(info) {
       if (!info || !UUID_RE.test(info.threadId)) return;
       if (speed) speed.noteRequest(info);
@@ -266,6 +276,7 @@ function start() {
         codex: { model: info.codexModel, reasoningEffort: info.codexEffort },
         model: String(info.model || '').slice(0, 200),
         reasoningEffort: String(info.reasoningEffort || '').slice(0, 200),
+        deepseek: !!info.deepseek,
       });
     },
     onFirstToken(info) {
@@ -287,18 +298,30 @@ function start() {
 
   function applyPendingSwitch(thread, routing = false) {
     const change = store?.pendingSwitches[thread];
-    if (!change) return;
+    const effortChange = store?.pendingEfforts?.[thread];
+    if (!change && !effortChange) return;
     const meter = speed.refresh(thread);
     // A gap between tool calls (or a speed timeout) is not a turn boundary.
-    if (!meter?.turnId || (meter.running && meter.turnId === change.turnId)) return;
+    if (!meter?.turnId) return;
+    const providerReady = !!change && !(meter.running && meter.turnId === change.turnId);
+    const effortReady = !!effortChange && !(meter.running && meter.turnId === effortChange.turnId);
+    if (!providerReady && !effortReady) return;
     if (gateway.activeThreads().includes(thread)) {
       if (routing) throw Object.assign(new Error('上一轮请求尚未关闭，请稍后重试'), { status: 503 });
       return;
     }
-    store.bindThread(thread, change.providerId);
-    retiredTurns.set(thread, change.turnId);
-    util.log('binding activated', 'thread=' + thread, 'provider=' + change.providerId);
-    setNotice('对话 ' + thread.slice(0, 8) + ' 已切换到「' + providerName(change.providerId) + '」');
+    if (providerReady) {
+      store.bindThread(thread, change.providerId);
+      retiredTurns.set(thread, change.turnId);
+      util.log('binding activated', 'thread=' + thread, 'provider=' + change.providerId);
+      setNotice('对话 ' + thread.slice(0, 8) + ' 已切换到「' + providerName(change.providerId) + '」');
+    }
+    if (effortReady) {
+      const effort = store.applyPendingEffort(thread);
+      retiredTurns.set(thread, effortChange.turnId);
+      util.log('DeepSeek effort activated', 'thread=' + thread, 'effort=' + effort);
+      setNotice('对话 ' + thread.slice(0, 8) + ' 的 DeepSeek 思考强度已设为 ' + effort);
+    }
   }
 
   // ---------- UI / state ----------
@@ -329,14 +352,163 @@ function start() {
     if (profile) {
       const model = String(profile.model || profile.codex?.model || '').trim();
       const effort = String(profile.reasoningEffort || profile.codex?.reasoningEffort || '').trim();
-      if (model) row.model = model;
+      if (model) { row.model = model; row.lastRequest = true; }
       if (effort) row.reasoningEffort = effort;
+      if (profile.deepseek || reasoningPolicy.isDeepSeekModel(model)) row.deepseek = true;
+    } else {
+      const providerId = row.bindingProviderId || view?.bindingProviderId || view?.defaultProviderId || '';
+      const provider = (view?.providers || []).find((entry) => entry.id === providerId);
+      if (provider && (reasoningPolicy.isDeepSeekProvider(provider, row.model) ||
+          reasoningPolicy.isDeepSeekModel(row.model))) {
+        if (provider.followCodex === false && provider.model) row.model = provider.model;
+        if (row.reasoningEffort) row.reasoningEffort = reasoningPolicy.mapEffortForDeepSeek(row.reasoningEffort);
+        row.deepseek = true;
+      }
     }
     return row;
   }
 
+  function actualDeepSeekProfile(threadId, effectiveProviderId, view, fallbackRow) {
+    const profile = threadId ? requestProfiles.get(threadId) : null;
+    if (!profile) {
+      if (!fallbackRow) return null;
+      const provider = (view?.providers || []).find((entry) => entry.id === effectiveProviderId);
+      const deep = !!(fallbackRow.deepseek || reasoningPolicy.isDeepSeekModel(fallbackRow.model) ||
+        reasoningPolicy.isDeepSeekProvider(provider, fallbackRow.model));
+      if (!deep) return null;
+      let model = String(fallbackRow.model || '').trim();
+      if (provider && provider.followCodex === false && provider.model) model = provider.model;
+      const effort = fallbackRow.reasoningEffort
+        ? reasoningPolicy.mapEffortForDeepSeek(fallbackRow.reasoningEffort)
+        : (provider && provider.reasoningEffort ? reasoningPolicy.mapEffortForDeepSeek(provider.reasoningEffort) : 'high');
+      return { model: model || 'DeepSeek', reasoningEffort: effort, deepseek: true, lastRequest: true };
+    }
+    const shownProvider = view && typeof view.displayId === 'function'
+      ? view.displayId(profile.providerId) : profile.providerId;
+    if (shownProvider && effectiveProviderId && shownProvider !== effectiveProviderId) return null;
+    const model = String(profile.model || profile.codex?.model || '').trim();
+    if (!profile.deepseek && !reasoningPolicy.isDeepSeekModel(model)) return null;
+    return { model: model || 'DeepSeek', reasoningEffort: String(profile.reasoningEffort || 'high').trim(),
+      deepseek: true, lastRequest: true };
+  }
+
+  function isDeepSeekActive(provider, pickerModel, lastProfile, codexDefaults, speedRow) {
+    return reasoningPolicy.isDeepSeekProvider(provider, pickerModel) ||
+      reasoningPolicy.isDeepSeekModel(pickerModel) || !!(lastProfile && lastProfile.deepseek) ||
+      reasoningPolicy.isDeepSeekModel(speedRow && speedRow.model) ||
+      reasoningPolicy.isDeepSeekModel(codexDefaults && codexDefaults.model);
+  }
+
+  function publicProviders(view) {
+    return ((view && view.providers) || [])
+      .filter((p) => p && p.id)
+      .map((p) => ({
+        id: String(p.id),
+        name: String(p.name || ''),
+        followCodex: p.followCodex !== false,
+        model: String(p.model || ''),
+        reasoningEffort: String(p.reasoningEffort || ''),
+      }));
+  }
+
+  function monitorSnapshot() {
+    const now = Date.now();
+    history.refreshNames(now);
+    const currentId = currentMonitorThreadId || '';
+    const speeds = snapshot(currentId, { visibleOnly: true });
+    if (currentId && !speeds[currentId] && speed.historyFiles.has(currentId)) {
+      speeds[currentId] = history.summary(currentId, speed.historyFiles.get(currentId));
+    }
+    const active = Object.entries(speeds)
+      .filter(([, stats]) => stats && stats.running)
+      .slice(0, 12)
+      .map(([id, stats]) => ({ id, stats }));
+    const settings = store?.settings || { hudVisible: true, entrySpeedVisible: true, recentVisible: true, recentCount: 2 };
+    const recentVisible = settings.recentVisible !== false;
+    const recentCount = Math.max(1, Math.min(5, Number(settings.recentCount) || 2));
+    const recent = recentVisible ? speed.recentCompleted(currentId, speeds, recentCount).map((stats) => ({ id: stats.id, stats })) : [];
+    if (currentId || active.length || recent.length) history.refreshNames(now);
+    const view = store ? ccswitch.providerView(store, state.ccPreview, currentId) : null;
+    const defaultProviderId = view?.defaultProviderId || ORIGINAL_ID;
+    const providers = publicProviders(view);
+
+    const activeThreads = active.map(({ id, stats }) => ({
+      id, title: history.names.get(id) || '', ...conversationStats(id, stats, view),
+    }));
+    const recentThreads = recent.map(({ id, stats }) => ({
+      id, title: history.names.get(id) || '', ...conversationStats(id, stats, view),
+    }));
+    const currentSpeed = currentId && speeds[currentId]
+      ? conversationStats(currentId, speeds[currentId], view) : null;
+    const codexDefaults = currentPicker.model || currentPicker.reasoningEffort
+      ? { model: currentPicker.rawModel || currentPicker.model || state.codexDefaults.model || '',
+          reasoningEffort: currentPicker.rawEffort || currentPicker.reasoningEffort || state.codexDefaults.reasoningEffort || '' }
+      : (requestProfiles.get(currentId)?.codex || state.codexDefaults);
+    const profileProvider = providers.find((entry) =>
+      entry.id === (view?.bindingProviderId || defaultProviderId)) || null;
+    const overrides = profileProvider && profileProvider.followCodex === false ? profileProvider : {};
+    const lastDeepSeek = actualDeepSeekProfile(currentId,
+      view?.bindingProviderId || defaultProviderId, view, currentSpeed);
+    const currentProfile = lastDeepSeek || {
+      model: overrides.model || codexDefaults?.model || currentSpeed?.model || '跟随 Codex',
+      reasoningEffort: overrides.reasoningEffort || codexDefaults?.reasoningEffort ||
+        currentSpeed?.reasoningEffort || '默认',
+    };
+    const deepseekEffort = store ? store.resolveThreadEffort(currentId, !currentId, true) : 'auto';
+    const deepseekDefaultEffort = store?.settings?.deepseekEffort || 'auto';
+
+    const pendingDeepseekEffort = currentId && store?.pendingEfforts?.[currentId]
+      ? store.pendingEfforts[currentId].effort : '';
+    const hud = {
+      v: 2,
+      pending: false,
+      threadId: currentId,
+      threadTitle: history.names.get(currentId) || '',
+      clientThreadId: '',
+      clientDraft: !currentId,
+      selectionError: '',
+      bindingProviderId: view?.bindingProviderId || '',
+      pendingProviderId: view?.pendingProviderId || '',
+      defaultProviderId,
+      providers,
+      codexDefaults,
+      currentProfile,
+      lastRequestProfile: lastDeepSeek,
+      deepseekActive: isDeepSeekActive(profileProvider, '', lastDeepSeek,
+        codexDefaults, currentSpeed),
+      deepseekEffort,
+      deepseekDefaultEffort,
+      pendingDeepseekEffort,
+      speed: currentSpeed,
+      activeThreads,
+      recentThreads,
+      prefs: { recentVisible, recentCount },
+    };
+
+    const seen = new Set();
+    const rows = [];
+    const addRow = (id, stats) => {
+      if (!id || !stats || seen.has(id)) return;
+      seen.add(id);
+      const rowStats = conversationStats(id, stats, view);
+      const providerId = rowStats.bindingProviderId || defaultProviderId;
+      const provider = providers.find((entry) => entry.id === providerId);
+      const requestStats = speed.requestMeters.get(id)?.snapshot();
+      rows.push(monitorBridge.publicThread(id, rowStats, history.names.get(id),
+        provider?.name || '', requestStats));
+    };
+    if (currentId && speeds[currentId]) addRow(currentId, speeds[currentId]);
+    for (const { id, stats } of active) addRow(id, stats);
+    for (const { id, stats } of recent) addRow(id, stats);
+    return monitorBridge.snapshot({ now, rows, codexHome, currentThreadId: currentId, hud });
+  }
+
   function buildState(entry) {
     const threadId = entry && entry.threadId ? entry.threadId : '';
+    if (!entry || !entry.pending) {
+      currentMonitorThreadId = threadId;
+      currentPicker = entry && entry.picker ? entry.picker : {};
+    }
     if (threadId && !entry.pending) {
       seenThreads.add(threadId);
       speed.watch(threadId);
@@ -346,7 +518,8 @@ function start() {
       }
     }
     const speeds = snapshot(threadId, { visibleOnly: true });
-    const prefs = store?.settings || { hudVisible: true, entrySpeedVisible: true, recentVisible: true, recentCount: 2 };
+    const prefs = store?.settings || { hudVisible: true, entrySpeedVisible: true, recentVisible: true,
+      recentCount: 2, deepseekEffort: 'auto' };
     const recent = prefs.hudVisible && prefs.recentVisible
       ? speed.recentCompleted(threadId, speeds, prefs.recentCount) : [];
     const now = Date.now();
@@ -357,6 +530,12 @@ function start() {
     if (store && entry.ccOpen && !state.ccPreview) cachePreview(ccswitch.preview(store));
     const view = store && ccswitch.providerView(store, state.ccPreview, threadId);
     const speedFor = threadId ? conversationStats(threadId, speeds[threadId], view) : null;
+    const codexDefaults = requestProfiles.get(threadId)?.codex || state.codexDefaults;
+    const effectiveProviderId = view?.bindingProviderId || view?.defaultProviderId || ORIGINAL_ID;
+    const profileProvider = (view?.providers || []).find((p) => p.id === effectiveProviderId) || null;
+    const lastDeepSeek = actualDeepSeekProfile(threadId, effectiveProviderId, view, speedFor);
+    const picker = entry.picker || {};
+    const pickerModel = picker.rawModel || picker.model || '';
     const activeThreads = Object.entries(speeds)
       .filter(([, v]) => v.running)
       .map(([id, v]) => ({ id, title: history.names.get(id), ...conversationStats(id, v, view) }));
@@ -367,7 +546,14 @@ function start() {
       pending: !!entry.pending,
       threadId,
       threadTitle: history.names.get(threadId),
-      codexDefaults: requestProfiles.get(threadId)?.codex || state.codexDefaults,
+      codexDefaults,
+      ...(lastDeepSeek ? { lastRequestProfile: lastDeepSeek } : {}),
+      deepseekActive: isDeepSeekActive(profileProvider, pickerModel, lastDeepSeek,
+        codexDefaults, speedFor),
+      deepseekEffort: store ? store.resolveThreadEffort(threadId, !threadId, true) : 'auto',
+      deepseekDefaultEffort: store?.settings?.deepseekEffort || 'auto',
+      pendingDeepseekEffort: threadId && store?.pendingEfforts?.[threadId]
+        ? store.pendingEfforts[threadId].effort : '',
       threadPage,
       clientThreadId: entry.clientThreadId || '',
       clientDraft: !!entry.clientDraft,
@@ -379,6 +565,10 @@ function start() {
       speed: speedFor,
       activeThreads,
       recentThreads: recent.map(row => ({ title: history.names.get(row.id), ...conversationStats(row.id, row, view) })),
+      monitor: {
+        external: monitorBridge.externalActive(monitorControlFile, Date.now()),
+        prefs: monitorBridge.readUiPrefs(monitorUiFile),
+      },
       prefs,
       ccRevision: state.ccRevision,
       ccSwitch: entry.ccOpen && entry.ccRevision !== state.ccRevision ? state.ccPreview : undefined,
@@ -405,6 +595,11 @@ function start() {
     const direct = canonicalThreadId(entry.threadId);
     entry.clientThreadId = client;
     entry.clientDraft = false;
+    entry.picker = drained.picker && typeof drained.picker === 'object'
+      ? { model: String(drained.picker.model || '').slice(0, 200),
+          reasoningEffort: String(drained.picker.reasoningEffort || '').slice(0, 40),
+          rawModel: String(drained.picker.rawModel || '').slice(0, 200),
+          rawEffort: String(drained.picker.rawEffort || '').slice(0, 40) } : {};
     entry.selectionError = drained.remote ? '仅支持切换本机对话的供应商' : '';
     if ((drained.clientThreadId && !client) || (entry.threadId && !direct)) entry.pending = true;
     entry.threadId = direct;
@@ -486,6 +681,25 @@ function start() {
         setNotice(`新对话默认供应商已设为「${providerName(id)}」`);
         break;
       }
+      case 'setDeepseekEffort': {
+        if (entry.pending) throw new Error('正在识别对话，请稍后重试');
+        if (action.threadId) {
+          const thread = canonicalThreadId(action.threadId);
+          if (!thread || thread !== entry.threadId) throw new Error('当前对话已变化，请重新选择');
+          const meter = speed.refresh(thread);
+          const busy = meter?.running || gateway.activeThreads().includes(thread);
+          if (busy && !meter?.turnId) throw new Error('正在等待本轮标识，请稍后再设置思考强度');
+          const effort = s.setThreadEffort(thread, action.effort, busy ? meter.turnId : '');
+          setNotice(busy ? 'DeepSeek 思考强度已设为 ' + effort + '，本轮结束后生效'
+            : 'DeepSeek 思考强度已设为 ' + effort + '，下一轮立即生效');
+        } else {
+          if (action.draftClient && (!entry.clientDraft || action.draftClient !== entry.clientThreadId))
+            throw new Error('新对话已变化，请在当前对话中重新选择');
+          s.setDefaultEffort(action.effort);
+          setNotice('新对话 DeepSeek 思考强度已设为 ' + String(action.effort || 'auto'));
+        }
+        break;
+      }
       case 'addProvider': {
         const p = s.addProvider({ name: action.name, baseUrl: action.baseUrl, apiKey: action.apiKey,
           followCodex: action.followCodex,
@@ -524,6 +738,10 @@ function start() {
         s.setPrefs(action.prefs || {});
         break;
       }
+      case 'setMonitorPrefs': {
+        monitorBridge.writeUiPrefs(monitorUiFile, action.prefs || {});
+        break;
+      }
       default:
         util.log('unknown action', action.type);
     }
@@ -532,8 +750,9 @@ function start() {
   function getUiScript() {
     const base = __dirname;
     const css = fs.readFileSync(path.join(base, 'ui.css'), 'utf8');
+    const hud = fs.readFileSync(path.join(base, 'hud.js'), 'utf8');
     const js = fs.readFileSync(path.join(base, 'ui.js'), 'utf8');
-    return `(function(){try{var __CODEX_PLUGIN_CSS=${JSON.stringify(css)};\n${js}\n}catch(e){console.error('[codex-plugin] ui error',e)}})();`;
+    return `(function(){try{var __CODEX_PLUGIN_CSS=${JSON.stringify(css)};\n${hud}\n${js}\n}catch(e){console.error('[codex-plugin] ui error',e)}})();`;
   }
 
   uiHooks = installUiHooks({ app, log: util.log, getUiScript, onDrain: handleDrain, buildState });
@@ -564,6 +783,14 @@ function start() {
         port = res.port;
         state.gateway.port = port;
         activateOverlay();
+        try {
+          monitorPublisher = monitorBridge.createPublisher({
+            file: path.join(util.DATA_DIR, 'monitor-snapshot.json'),
+            capture: monitorSnapshot,
+            log: util.log,
+          });
+          monitorPublisher.start();
+        } catch (e) { util.log('monitor publisher failed', e.message); }
       } else {
         state.gateway.error = res.error;
         setNotice('本地网关启动失败：' + res.error);
@@ -583,6 +810,7 @@ function start() {
     clearTimeout(configTimer);
     if (watcher) watcher.close();
     if (uiHooks) uiHooks.stop();
+    try { if (monitorPublisher) monitorPublisher.stop(); } catch (_) { /* ignore */ }
     try { if (speed) speed.stop(); } catch (_) { /* ignore */ }
     try { if (gateway) gateway.stop(); } catch (_) { /* ignore */ }
     try { restoreConfigSync(); } catch (_) { /* ignore */ }
