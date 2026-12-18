@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 function fail(message) {
   console.error("write-latest: " + message);
@@ -14,6 +15,7 @@ function fail(message) {
 }
 
 const args = process.argv.slice(2);
+const defaultRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 function option(name, fallback = "") {
   const index = args.indexOf("--" + name);
   return index >= 0 && index + 1 < args.length ? args[index + 1] : fallback;
@@ -21,18 +23,22 @@ function option(name, fallback = "") {
 
 const version = option("version");
 const tag = option("tag", "v" + version);
-const exePath = option("exe");
-const outPath = option("out");
-const sumsPath = option("sums");
-const notesOutPath = option("notes-out");
-const root = resolve(option("root", "."));
+const root = resolve(option("root", defaultRoot));
+const exeArg = option("exe");
+const exePath = exeArg ? resolve(root, exeArg) : "";
+const outArg = option("out");
+const outPath = outArg ? resolve(root, outArg) : "";
+const sumsArg = option("sums");
+const sumsPath = sumsArg ? resolve(root, sumsArg) : "";
+const notesOutArg = option("notes-out");
+const notesOutPath = notesOutArg ? resolve(root, notesOutArg) : "";
 const repo = option("repo", process.env.GITHUB_REPOSITORY || "ZhouJun2303/CodexPlugIn");
 const notesArg = option("notes");
 const appCodeArg = option("app-code");
 
 if (!/^\d+\.\d+\.\d+$/.test(version)) fail("--version must be x.y.z");
 if (tag !== "v" + version) fail(`--tag ${tag} must equal v${version}`);
-if (!exePath || !existsSync(exePath)) fail("--exe file not found: " + exePath);
+if (!exeArg || !existsSync(exePath)) fail("--exe file not found: " + exeArg);
 if (!outPath) fail("--out is required");
 if (!repo.includes("/")) fail("--repo must be owner/name");
 

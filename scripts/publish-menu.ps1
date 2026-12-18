@@ -231,6 +231,116 @@ function Get-ChangelogNotes([string]$baseCommit, [string]$version) {
     return ("✨ 更新内容`n" + ($lines -join "`n"))
 }
 
+function Get-AiNoteTools {
+    $script = Join-Path $root "scripts\release-notes.mjs"
+    $lines = @(& node $script list 2>$null)
+    if ($LASTEXITCODE -ne 0) { return @() }
+    $tools = @()
+    foreach ($line in $lines) {
+        $text = "$line".Trim()
+        if (-not $text) { continue }
+        $parts = $text -split '\|'
+        if ($parts.Count -lt 2) { continue }
+        $tools += [pscustomobject]@{ Id = $parts[0]; Label = $parts[1] }
+    }
+    return $tools
+}
+
+function Get-PreferredAiTool([object[]]$tools) {
+    $path = Join-Path $root ".git\codexplugin-release-ai"
+    if (-not (Test-Path -LiteralPath $path)) { return "" }
+    $saved = (Get-Content -Raw -Encoding UTF8 -LiteralPath $path).Trim()
+    foreach ($tool in $tools) {
+        if ($tool.Id -eq $saved) { return $saved }
+    }
+    return ""
+}
+
+function Save-PreferredAiTool([string]$id) {
+    $path = Join-Path $root ".git\codexplugin-release-ai"
+    [IO.File]::WriteAllText($path, $id, $utf8NoBom)
+}
+
+function Invoke-AiReleaseNotes([string]$toolId, [string]$version, [string]$baseCommit, [string]$remote) {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ("codexplugin-notes-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $mdPath = Join-Path $dir "notes.md"
+    $textPath = Join-Path $dir "notes.txt"
+    $errorPath = Join-Path $dir "error.txt"
+    try {
+        $arguments = @(
+            (Join-Path $root "scripts\release-notes.mjs"), "generate",
+            "--tool", $toolId,
+            "--version", $version,
+            "--root", $root,
+            "--md", $mdPath,
+            "--text", $textPath,
+            "--error", $errorPath
+        )
+        if ($baseCommit.Trim()) { $arguments += @("--base", $baseCommit.Trim()) }
+        if ($remote.Trim()) { $arguments += @("--remote", $remote.Trim()) }
+        & node @arguments 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $textPath)) {
+            if (Test-Path -LiteralPath $errorPath) {
+                $message = (Get-Content -Raw -Encoding UTF8 -LiteralPath $errorPath).Trim()
+                if ($message) { Write-Host $message }
+            }
+            return $null
+        }
+        return [pscustomobject]@{
+            Markdown = (Get-Content -Raw -Encoding UTF8 -LiteralPath $mdPath).Trim()
+            Text = (Get-Content -Raw -Encoding UTF8 -LiteralPath $textPath).Trim()
+        }
+    } finally {
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Read-AiReleaseNotes([string]$version, [string]$baseCommit, [string]$remote) {
+    $tools = @(Get-AiNoteTools)
+    if ($tools.Count -eq 0) {
+        Write-Host "没有找到 claude、codex、grok、cursor-agent，更新说明改用提交摘要。"
+        return $null
+    }
+    $preferred = Get-PreferredAiTool $tools
+    while ($true) {
+        Write-Host ""
+        Write-Host "生成更新说明"
+        for ($i = 0; $i -lt $tools.Count; $i++) {
+            $suffix = ""
+            if ($tools[$i].Id -eq $preferred) { $suffix = "  （上次使用）" }
+            Write-Host "$($i + 1)  $($tools[$i].Label)$suffix"
+        }
+        $skipIndex = $tools.Count + 1
+        Write-Host "$skipIndex  不用 Agent，按提交自动汇总"
+        $default = 1
+        for ($i = 0; $i -lt $tools.Count; $i++) {
+            if ($tools[$i].Id -eq $preferred) { $default = $i + 1 }
+        }
+        $choice = Read-Host "请选择（直接回车用 $default）"
+        if ($null -eq $choice -or -not "$choice".Trim()) { $choice = "$default" }
+        $index = 0
+        if (-not [int]::TryParse("$choice".Trim(), [ref]$index) -or $index -lt 1 -or $index -gt $skipIndex) {
+            Write-Host "没有这个选项"
+            continue
+        }
+        if ($index -eq $skipIndex) { return $null }
+        $tool = $tools[$index - 1]
+        Write-Host "正在调用 $($tool.Label) 生成更新说明，可能需要几十秒…"
+        $notes = Invoke-AiReleaseNotes $tool.Id $version $baseCommit $remote
+        if (-not $notes) {
+            $answer = Read-Host "换一个 Agent 重试输入 r，直接回车改用提交摘要"
+            if ($answer -eq "r" -or $answer -eq "R") {
+                $preferred = ""
+                continue
+            }
+            return $null
+        }
+        Save-PreferredAiTool $tool.Id
+        return $notes
+    }
+}
+
 function Invoke-Tests {
     Write-Host ""
     Write-Host "== 运行版本检查、构建、测试与自检 ==" -ForegroundColor Cyan
@@ -238,6 +348,7 @@ function Invoke-Tests {
     Invoke-Checked "dotnet" @("build", "CodexPlugIn.sln", "-c", "Release", "-v", "q")
     Invoke-Checked "node" @("tests\runtime.test.js")
     Invoke-Checked "node" @("tests\update.test.js")
+    Invoke-Checked "node" @("scripts\release-notes.test.mjs")
     Invoke-Checked "dotnet" @("src\CodexPlugIn.App\bin\Release\net9.0-windows\win-x64\CodexPlugIn.dll", "--self-test")
     & (Join-Path $PSScriptRoot "publish.test.ps1")
     Write-Host "全部测试通过。" -ForegroundColor Green
@@ -306,14 +417,15 @@ function New-LocalArtifacts([string]$version, [string]$releaseNotes, [bool]$skip
     Invoke-Package
     $notesText = if ($releaseNotes.Trim()) { $releaseNotes.Trim() } else { Get-ChangelogNotes "" $version }
     $nodeArgs = @(
-        "scripts\write-latest.mjs",
+        (Join-Path $root "scripts\write-latest.mjs"),
+        "--root", $root,
         "--version", $version,
         "--tag", "v$version",
         "--repo", $repo,
-        "--exe", "publish\CodexPlugIn.exe",
-        "--out", "publish\latest.json",
-        "--sums", "publish\SHA256SUMS.txt",
-        "--notes-out", "publish\release-notes.md",
+        "--exe", (Join-Path $root "publish\CodexPlugIn.exe"),
+        "--out", (Join-Path $root "publish\latest.json"),
+        "--sums", (Join-Path $root "publish\SHA256SUMS.txt"),
+        "--notes-out", (Join-Path $root "publish\release-notes.md"),
         "--app-code", "$appCode"
     )
     if ($notesText.Trim()) { $nodeArgs += @("--notes", $notesText) }
@@ -384,6 +496,7 @@ function Invoke-ReleaseFlow {
         [switch]$Publish,
         [switch]$PackageOnly,
         [string]$ReleaseNotes = "",
+        [string]$ReleaseNotesMarkdown = "",
         [switch]$Confirm,
         [switch]$SkipTests
     )
@@ -411,13 +524,29 @@ function Invoke-ReleaseFlow {
     }
 
     $baseCommit = if ($Publish -and $availability.RemoteState.Exists) { [string]$availability.RemoteState.Commit } else { "" }
-    $autoNotes = Get-ChangelogNotes $baseCommit $target
+    $notesMarkdown = $ReleaseNotesMarkdown
+    $notesSource = if ($ReleaseNotes.Trim()) { "手动填写" } else { "" }
     if (-not $ReleaseNotes -and -not $Confirm) {
-        $entered = Read-Host "更新说明（留空使用自动汇总）"
-        $entered = if ($null -eq $entered) { "" } else { "$entered".Trim() }
-        if ($entered) { $ReleaseNotes = $entered }
+        if ($Publish) {
+            $aiNotes = Read-AiReleaseNotes $target $baseCommit $remote
+            if ($aiNotes) {
+                $ReleaseNotes = $aiNotes.Text
+                $notesMarkdown = $aiNotes.Markdown
+                $notesSource = "Agent 总结"
+            }
+        } else {
+            $entered = Read-Host "更新说明（留空使用自动汇总）"
+            $entered = if ($null -eq $entered) { "" } else { "$entered".Trim() }
+            if ($entered) {
+                $ReleaseNotes = $entered
+                $notesSource = "手动填写"
+            }
+        }
     }
-    if (-not $ReleaseNotes) { $ReleaseNotes = $autoNotes }
+    if (-not $ReleaseNotes) {
+        $ReleaseNotes = Get-ChangelogNotes $baseCommit $target
+        if (-not $notesSource) { $notesSource = "按提交自动汇总" }
+    }
 
     Write-Host ""
     Write-Host "当前版本：$current"
@@ -433,7 +562,7 @@ function Invoke-ReleaseFlow {
     } else {
         Write-Host "只生成发布产物，不上传、不打 tag"
     }
-    Write-Host "更新说明："
+    Write-Host "更新说明（$notesSource）："
     Write-Host $ReleaseNotes
 
     if (-not $Confirm) {
@@ -500,6 +629,7 @@ function Invoke-ReleaseFlow {
         Write-PublishLog "运行发布流水线（version $target，branch release）"
         & (Join-Path $PSScriptRoot "publish-windows.ps1") `
             -Notes $ReleaseNotes `
+            -NotesMarkdown $notesMarkdown `
             -Remote $remote `
             -Repo $repo `
             -AppCode $publishAppCode `

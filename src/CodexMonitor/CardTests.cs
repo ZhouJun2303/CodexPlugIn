@@ -11,7 +11,7 @@ static unsafe partial class Surface
             "firstTokenMs":0,"trend":[10,12],"firstTokenTrend":[300,0]},
             {"id":"b","running":true,"sampled":false,"rate":15},
             {"id":"c","running":false,"completedAt":1}],
-            "hud":{"theme":"dark","deepseekActive":true,"deepseekEffort":"low","recentThreads":[{"id":"c"}]}}
+            "hud":{"theme":"light","deepseekActive":true,"deepseekEffort":"low","recentThreads":[{"id":"c"}]}}
             """;
         var visibility = new CardVisibility();
         visibility.Automatic(true);
@@ -34,7 +34,7 @@ static unsafe partial class Surface
             var snap = Card.Parse(sample)!;
             var card = Card.Compose(snap, 1);
             var row = card.Rows[0];
-            if (card.Header.Rate != "~12.5" || card.Header.Recent != 1 || row.Context != 53.9 ||
+            if (!card.Header.Dark || card.Header.Rate != "~12.5" || card.Header.Recent != 1 || row.Context != 53.9 ||
                 row.Latency != "首字 0 ms" || row.Average != "均 10.0" || row.Totals != "累计 100K tokens    总耗时 0秒" ||
                 card.Rows[1].Latency != "首字 —" || !card.SameAs(Card.Compose(Card.Parse(sample), 1))) return 11;
             snap.Rows![0].FirstTokenTrend![0]++;

@@ -59,7 +59,7 @@ Get-AppxPackage -AllUsers -Name OpenAI.Codex | Format-List PackageFullName, Inst
 - 侧栏「Codex 插件」和悬浮卡片显示所有生成中对话的合计 tok/s。只汇总已采样的速度，全部等待时显示省略号，空闲时显示短横线。拖动卡片顶部可移动，点击右上角箭头可收起或展开。
 - 桌面悬浮监控是单独的程序 `CodexMonitor.exe`，不是 `CodexPlugIn.exe`，也不是修改器里的 WebView2 窗口。开关在 Codex 的「插件设置 → 显示 → 显示桌面悬浮监控」，默认关闭。开启后，任务栏托盘出现图标。左键显示或隐藏卡片，右键打开菜单。提示文字跟着当前合计速度更新。Codex 最小化或隐藏时托盘和卡片都还在；Codex 进程退出后托盘图标和卡片一起退出。修改器窗口不会启动它，也不必保持打开。
 - 注入或重新注入会把 `CodexMonitor.exe` 复制到 `%LOCALAPPDATA%\CodexPlugIn\`，供 Codex 启动。卡片只读取不含凭据的快照 `monitor-snapshot.json`，看不到 API Key 或请求体。拖动卡片即可移动，位置和进度条设置保存在 `%LOCALAPPDATA%\CodexPlugIn\monitor-ui.json`。
-- 桌面卡片跟随 Codex 明暗主题，显示上下文圆环、速度与首字趋势、累计用量和模型。每次展示两条，滚轮或底部箭头可翻看。点击标题栏箭头折叠，点击对话行可定位对应对话。底部「全部对话」和供应商入口在 Codex 内打开，沿用原有确认流程。使用 DeepSeek 时也可在桌面卡片选择思考强度。
+- 桌面卡片固定使用深色背景和浅色文字，不随 Codex 明暗主题变化，显示上下文圆环、速度与首字趋势、累计用量和模型。每次展示两条，滚轮或底部箭头可翻看。点击标题栏箭头折叠，点击对话行可定位对应对话。底部「全部对话」和供应商入口在 Codex 内打开，沿用原有确认流程。使用 DeepSeek 时也可在桌面卡片选择思考强度。
 - 点击桌面卡片右上角的齿轮，可拖动调整背景不透明度（10%–100%，默认 96%）。打开「上下文进度条」后可单独调整进度条不透明度（10%–100%）和高度（2–14 px）。两处卡片共用进度条设置，背景不透明度仅影响桌面卡片。松开滑块后保存到 `monitor-ui.json`。
 - 「插件设置 → 显示」中的「显示悬浮速度条」和「显示桌面悬浮监控」可同时打开。另有两个独立选项，默认都关闭。「Codex 打开时自动隐藏桌面悬浮框」在任一 Codex 主窗口可见且未最小化时隐藏桌面卡片，保留托盘。所有窗口最小化或隐藏后恢复原状态，手动隐藏的卡片保持隐藏。「Codex 打开时自动显示内置悬浮面板」在窗口可见时自动显示内置速度卡片，无需修改原有显示开关。
 - 悬浮卡片置顶标记当前对话，列出所有生成中的对话。Codex 内点击对话行可定位到该对话。Codex 内点击卡片底部「全部对话」直接打开对话列表，可按标题或 ID 搜索，按页读取本机当前 CODEX_HOME 的会话和归档日志，包括压缩日志。没有标题时显示缩写 ID。点击内置卡片或列表顶部的齿轮可进入插件设置。设置页不再重复显示速度列表和图例。
@@ -138,7 +138,7 @@ dotnet publish src\CodexPlugIn.App\CodexPlugIn.App.csproj -c Release -r win-x64 
   4. 发布流水线依次执行：版本检查 → 构建 → 运行时/更新测试 → 修改器自检 → `dotnet publish` 自包含单文件 exe → `write-latest.mjs` 计算 SHA-256/size 并递增 `appCode`，生成 `publish/latest.json`、`SHA256SUMS.txt`、`release-notes.md` → 提交 `latest.json` 并打标签 `v<版本>` → 创建 GitHub 草稿 Release，逐个上传 `CodexPlugIn.exe`、`latest.json`、`SHA256SUMS.txt`，全部完成后公开 Release 并推送 `release` 分支；
   5. 失败保护：在发布阶段前失败会撤回本次 `release` 合并并切回原分支；若草稿 Release 或标签已创建，重新运行 `publish.bat current -Yes` 可复用已有 tag、清单和程序，只补传缺失附件，不升高版本号，也不会重复构建；
   6. 菜单 6「修订号 +1，只生成发布产物」会本地提交版本号但不推送；菜单 7「不改版本，只生成发布产物」不提交不推送；菜单 8 仅构建并自动打开 `publish\CodexPlugIn.exe`（会先结束正在运行的 CodexPlugIn 进程，管理员进程会请求 UAC 授权）；菜单 9 运行全部测试与自检；
-  7. 发布前需要：工作区干净、已安装 .NET 9、Node.js、Git 与 [GitHub CLI](https://cli.github.com/) 并执行 `gh auth login`；更新说明留空时自动从上次发布后的 git 提交生成，也可手动填写；
+  7. 发布前需要：工作区干净、已安装 .NET 9、Node.js、Git 与 [GitHub CLI](https://cli.github.com/) 并执行 `gh auth login`；正式发布时交互菜单会检测 `claude`、`codex`、`grok`、`cursor-agent`，默认用上次选择的 Agent 按上次发布后的提交总结更新说明，也可选择跳过或直接传 `-Notes` 手动填写；Agent 输出的 Markdown 用于 GitHub Release，纯文本版本写入 `latest.json`；
   8. 用户端下次检查更新即可看到新版本。仓库地址若不是 `ZhouJun2303/CodexPlugIn`，修改 `Core/ToolInfo.cs` 中的 `RepoOwner` / `RepoName` 及 `scripts/publish-menu.ps1`、`scripts/check-versions.mjs`、`scripts/write-latest.mjs` 中的仓库常量即可。
 - **云端发布（可选，`.github/workflows/release.yml`）**：该工作流改为仅手动触发（`workflow_dispatch`，填入已有 tag），避免与本地 `publish.bat` 发布重复；流程同样是测试 → 发布 exe → 生成清单 → 更新 `release` 分支 → 创建/更新 GitHub Release。先在本地提交并推送 tag，再在 Actions 页面手动运行并填入该 tag 即可。
 - 如需把发布版 exe 放到其它位置，注意自动替换依赖运行中的文件名是 `CodexPlugIn.exe`。

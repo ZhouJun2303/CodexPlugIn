@@ -107,6 +107,10 @@ function Invoke-GhOnce([string[]]$Arguments, [string]$What = "GitHub request") {
                 if ($Arguments -notcontains "--title" -or $Arguments -notcontains "--notes-file") {
                     throw "Unexpected release edit arguments"
                 }
+                $notesFile = $Arguments[[Array]::IndexOf($Arguments, "--notes-file") + 1]
+                if ($notesFile -and (Test-Path -LiteralPath $notesFile)) {
+                    Copy-Item -LiteralPath $notesFile -Destination (Join-Path $fixtureRoot ".git/mock-release-notes") -Force
+                }
                 [IO.File]::AppendAllText($eventsFile, "edit`n")
             }
         }
@@ -215,6 +219,7 @@ function Assert-ReleaseComplete([string]$Work, [string]$Version, [int]$ExpectedA
     Assert-True ((Get-LineCount (Join-Path $Work ".git/mock-builds")) -eq $ExpectedBuilds) "Unexpected package build count"
 }
 
+$originalLocation = Get-Location
 $testBase = Join-Path ([IO.Path]::GetTempPath()) ("codexplugin-publish-test-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $testBase -Force | Out-Null
 $savedEnvironment = @{}
@@ -268,10 +273,12 @@ try {
         . (Join-Path $fixture "scripts/publish-menu.ps1")
         $firstManifest = Get-ReleaseManifest $fixture
         Assert-True ([string]$firstManifest.notes -eq "cmd e2e") "Release notes were not preserved from publish.bat"
-        Invoke-ReleaseFlow -Bump minor -Publish -ReleaseNotes "second release`n- detail line" -Confirm -SkipTests 6>&1 | Out-Null
+        Invoke-ReleaseFlow -Bump minor -Publish -ReleaseNotes "second release`n- detail line" -ReleaseNotesMarkdown "### ✨ 新功能`n`n- 第二版说明" -Confirm -SkipTests 6>&1 | Out-Null
         Assert-ReleaseComplete $fixture $minorVersion 4 2
         $secondManifest = Get-ReleaseManifest $fixture
         Assert-True ([string]$secondManifest.notes -eq "second release`n- detail line") "Multiline release notes were not preserved"
+        $releaseNotes = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $fixture ".git/mock-release-notes")
+        Assert-True ($releaseNotes.Contains("### ✨ 新功能") -and $releaseNotes.Contains("第二版说明")) "Markdown release notes were not sent to GitHub"
         $mainLatest = Get-Content -Raw -LiteralPath (Join-Path $fixture "latest.json") | ConvertFrom-Json
         Assert-True ([string]$mainLatest.appVersion -eq $minorVersion -and [string]$mainLatest.downloads.windows.url -eq "") "Main branch should keep the manifest template after publishing"
         Write-Host "PASS: subsequent release resolves latest.json conflict and increments appCode"
@@ -329,6 +336,9 @@ try {
 
     Write-Host "All 5 publish regression scenarios passed."
 } finally {
+    if ($originalLocation -and $originalLocation.Provider.Name -eq "FileSystem") {
+        Set-Location -LiteralPath $originalLocation.ProviderPath
+    }
     foreach ($name in $savedEnvironment.Keys) {
         [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name], "Process")
     }

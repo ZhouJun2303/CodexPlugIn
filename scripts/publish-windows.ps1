@@ -3,6 +3,7 @@
 # release branch and merged the source branch.
 param(
     [string]$Notes = "",
+    [string]$NotesMarkdown = "",
     [string]$Remote = "",
     [string]$Repo = "ZhouJun2303/CodexPlugIn",
     [int]$AppCode = 0,
@@ -87,13 +88,21 @@ function Get-ChangelogNotes([string]$version) {
 }
 
 function Invoke-Tests {
-    Invoke-Checked "node" @("scripts\check-versions.mjs")
-    Invoke-Checked "dotnet" @("build", "CodexPlugIn.sln", "-c", "Release", "-v", "q")
-    Invoke-Checked "node" @("tests\runtime.test.js")
-    Invoke-Checked "node" @("tests\desktop-monitor.test.js")
-    Invoke-Checked "node" @("tests\update.test.js")
-    Invoke-Checked "dotnet" @("src\CodexPlugIn.App\bin\Release\net9.0-windows\win-x64\CodexPlugIn.dll", "--self-test")
-    & (Join-Path $PSScriptRoot "publish.test.ps1")
+    $savedLocation = Get-Location
+    try {
+        Invoke-Checked "node" @("scripts\check-versions.mjs")
+        Invoke-Checked "dotnet" @("build", "CodexPlugIn.sln", "-c", "Release", "-v", "q")
+        Invoke-Checked "node" @("tests\runtime.test.js")
+        Invoke-Checked "node" @("tests\desktop-monitor.test.js")
+        Invoke-Checked "node" @("tests\update.test.js")
+        Invoke-Checked "node" @("scripts\release-notes.test.mjs")
+        Invoke-Checked "dotnet" @("src\CodexPlugIn.App\bin\Release\net9.0-windows\win-x64\CodexPlugIn.dll", "--self-test")
+        & (Join-Path $PSScriptRoot "publish.test.ps1")
+    } finally {
+        if ($savedLocation.Provider.Name -eq "FileSystem") {
+            Set-Location -LiteralPath $savedLocation.ProviderPath
+        }
+    }
 }
 
 function Invoke-Package {
@@ -106,7 +115,7 @@ function Get-FileSha256([string]$path) {
     return (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
 }
 
-function Write-ReleaseFiles([object]$manifest, [string]$version) {
+function Write-ReleaseFiles([object]$manifest, [string]$version, [string]$markdown = "") {
     $publishDir = Join-Path $root "publish"
     New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
     $sourceLatest = Join-Path $root "latest.json"
@@ -117,7 +126,8 @@ function Write-ReleaseFiles([object]$manifest, [string]$version) {
     [IO.File]::WriteAllText((Join-Path $publishDir "SHA256SUMS.txt"), "$sha  CodexPlugIn.exe`n", $utf8NoBom)
     $notesText = [string]$manifest.notes
     if (-not $notesText.Trim()) { $notesText = "CodexPlugIn $version" }
-    $releaseNotes = "# CodexPlugIn $version`n`n$notesText`n`n**SHA-256** ``$sha```n"
+    $releaseBody = if ($markdown.Trim()) { $markdown.Trim() } else { $notesText }
+    $releaseNotes = "# CodexPlugIn $version`n`n$releaseBody`n`n**SHA-256** ``$sha```n"
     [IO.File]::WriteAllText((Join-Path $publishDir "release-notes.md"), $releaseNotes, $utf8NoBom)
 }
 
@@ -126,14 +136,15 @@ function Write-NewManifest([string]$version, [string]$notes, [int]$code) {
     if (-not (Test-Path -LiteralPath $exe)) { throw "未找到发布程序：$exe" }
     $tag = "v$version"
     $nodeArgs = @(
-        "scripts\write-latest.mjs",
+        (Join-Path $root "scripts\write-latest.mjs"),
+        "--root", $root,
         "--version", $version,
         "--tag", $tag,
         "--repo", $Repo,
-        "--exe", "publish\CodexPlugIn.exe",
-        "--out", "publish\latest.json",
-        "--sums", "publish\SHA256SUMS.txt",
-        "--notes-out", "publish\release-notes.md",
+        "--exe", $exe,
+        "--out", (Join-Path $root "publish\latest.json"),
+        "--sums", (Join-Path $root "publish\SHA256SUMS.txt"),
+        "--notes-out", (Join-Path $root "publish\release-notes.md"),
         "--app-code", "$code"
     )
     if ($notes.Trim()) { $nodeArgs += @("--notes", $notes) }
@@ -320,7 +331,7 @@ if (-not $manifestReady) {
             $manifest = Write-NewManifest $version $notesText $code
         }
     }
-    Write-ReleaseFiles $manifest $version
+    Write-ReleaseFiles $manifest $version $NotesMarkdown
     Invoke-Checked "node" @("scripts\check-versions.mjs", "--tag", $tag, "--release")
 }
 
@@ -337,7 +348,7 @@ if (-not $releaseExists) {
     Set-PublishStage "released"
 }
 
-Write-ReleaseFiles $manifest $version
+Write-ReleaseFiles $manifest $version $NotesMarkdown
 $notesFile = Join-Path $root "publish\release-notes.md"
 Invoke-GhRetry @(
     "release", "edit", $tag, "--repo", $Repo, "--title", "CodexPlugIn $version", "--notes-file", $notesFile

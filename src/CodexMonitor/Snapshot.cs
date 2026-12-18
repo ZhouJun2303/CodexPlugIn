@@ -165,7 +165,9 @@ sealed record Card(CardHeader Header, List<CardLine> Rows)
         string status = stale && snap != null ? "非实时" : count + " 个生成中";
         string draft = id.Length == 0 ? ProfileText(profile) : "";
         string effort = hud?.DeepseekActive == true ? hud.DeepseekEffort ?? "auto" : "";
-        return new Card(new CardHeader(rate, status, id, provider, draft, hud?.Theme == "dark",
+        // The desktop overlay keeps a dark surface so light text stays readable at any opacity.
+        const bool darkSurface = true;
+        return new Card(new CardHeader(rate, status, id, provider, draft, darkSurface,
             effort, hud?.EffortNote ?? "", stale, recent), lines);
     }
 
