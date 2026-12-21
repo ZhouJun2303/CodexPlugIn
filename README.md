@@ -1,6 +1,6 @@
 # CodexPlugIn
 
-当前版本：2.0.2 · Windows x64 · .NET 9 · [发布页](https://github.com/ZhouJun2303/CodexPlugIn/releases/latest)
+当前版本：2.0.3 · Windows x64 · .NET 9 · [发布页](https://github.com/ZhouJun2303/CodexPlugIn/releases/latest)
 
 工具支持已收录的 Codex 桌面端构建，并自动检测其他 `26.x` 构建的兼容性。目录安装可以原地修改。商店 MSIX 注入会保留商店注册，复制并校验独立目录，在当前用户的桌面和开始菜单创建「Codex」快捷方式。无需开启开发者模式或移除其他账号的安装记录。
 
