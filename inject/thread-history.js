@@ -79,7 +79,18 @@ class ThreadHistory {
   async _refreshNames() {
     const file = path.join(this.speed.codexHome, 'session_index.jsonl');
     let stat;
-    try { stat = await fs.promises.stat(file); } catch { return false; }
+    try { stat = await fs.promises.stat(file); }
+    catch (error) {
+      if (error?.code === 'ENOENT') {
+        this.names.clear();
+        this.pending = Buffer.alloc(0);
+        this.offset = 0;
+        this.ino = null;
+        this.mtimeMs = 0;
+        this.stamp = '';
+      }
+      return false;
+    }
     const stamp = [stat.ino, stat.mtimeMs, stat.size].join(':');
     if (stamp === this.stamp) return false;
     const reset = this.ino === null || stat.ino !== this.ino || stat.size < this.offset ||
@@ -138,7 +149,10 @@ class ThreadHistory {
     try {
       const stat = fs.statSync(file);
       stamp = [file, stat.size, stat.mtimeMs].join(':');
-    } catch { return {}; }
+    } catch (error) {
+      if (error?.code === 'ENOENT') this.summaries.delete(id);
+      return {};
+    }
     const cached = this.summaries.get(id);
     if (cached?.stamp === stamp) return cached.value;
     if (this.loading >= 2) return { loading: true };
@@ -158,8 +172,19 @@ class ThreadHistory {
     const query = String(request.query || '').slice(0, 160);
     const filter = query.trim().toLowerCase();
     const ids = new Set([selected, ...Object.keys(speeds), ...[...speed.historyFiles.keys()].sort().reverse()]);
-    const matches = [...ids].filter(id => id && !speed.guardianThreads.has(id) && (id.includes(filter) ||
-      (this.names.get(id) || '').toLowerCase().includes(filter)));
+    const matches = [...ids].filter(id => {
+      const file = speed.historyFiles.get(id);
+      // A rollout may be deleted between the periodic index pass and this
+      // page request. Keep the current/request-backed row, while removing
+      // stale historical rows instead of showing entries that cannot open.
+      if (file && !fs.existsSync(file) && id !== selected && !speeds[id]) {
+        speed.historyFiles.delete(id);
+        if (speed.index.get(id) === file) speed.index.delete(id);
+        return false;
+      }
+      return id && !speed.guardianThreads.has(id) && (id.includes(filter) ||
+        (this.names.get(id) || '').toLowerCase().includes(filter));
+    });
     const pages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
     const page = Math.min(pages - 1, Math.max(0, Math.trunc(request.page) || 0));
     const items = matches.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map(id => {

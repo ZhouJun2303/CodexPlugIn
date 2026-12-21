@@ -211,14 +211,15 @@ static class Program
         string snapPath = DataFiles.SnapshotPath(_dataDir);
         string prefPath = DataFiles.PreferencesPath(_dataDir);
         bool snapChanged = Touch(snapPath, ref _snapStamp);
-        bool prefChanged = Touch(prefPath, ref _prefStamp);
+        bool prefChanged = _slider == Surface.HitKind.None && !DataFiles.SavingPreferences &&
+            Touch(prefPath, ref _prefStamp);
         if (snapChanged)
         {
             if (DataFiles.TryReadSnapshot(snapPath, out var next)) _snapshot = next;
             else if (!File.Exists(snapPath)) _snapshot = null;
         }
         var previous = _style;
-        if (prefChanged && _slider == Surface.HitKind.None && !DataFiles.SavingPreferences)
+        if (prefChanged)
             _style = DataFiles.ReadProgress(prefPath);
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         bool stale = _snapshot == null || _snapshot.UpdatedAt <= 0 || now - _snapshot.UpdatedAt > 5000;
@@ -243,6 +244,8 @@ static class Program
         _card = card;
         Tray.SetTip(_trayHwnd == IntPtr.Zero ? _hwnd : _trayHwnd, card.Tip);
         Redraw();
+        if (previous.Layout == MonitorLayout.TopBar && _style.Layout == MonitorLayout.Card)
+            PlaceInitial();
         if (!visible && _cardVisible) ShowWindow(_hwnd, SwShowNoActivate);
     }
 
@@ -368,7 +371,7 @@ static class Program
         if (!Surface.InsideCard(point.X, point.Y)) return new IntPtr(HtTransparent);
         if (Surface.TryHit(point.X, point.Y, out _, out _))
             return new IntPtr(HtClient);
-        if (point.Y < Surface.HeaderHeight) return new IntPtr(HtCaption);
+        if (_style.Layout == MonitorLayout.Card && point.Y < Surface.HeaderHeight) return new IntPtr(HtCaption);
         return new IntPtr(HtClient);
     }
 
@@ -415,9 +418,10 @@ static class Program
     static void EndSlider()
     {
         if (_slider == Surface.HitKind.None) return;
+        var changed = _slider;
         _slider = _pressed = Surface.HitKind.None;
         if (GetCapture() == _hwnd) ReleaseCapture();
-        DataFiles.SavePreferences(_dataDir, _style);
+        DataFiles.SavePreferences(_dataDir, _style, changed: changed);
         Clamp();
     }
 
@@ -466,7 +470,7 @@ static class Program
         {
             Redraw();
             if (kind is Surface.HitKind.Fold or Surface.HitKind.Show)
-                DataFiles.SavePreferences(_dataDir, _style);
+                DataFiles.SavePreferences(_dataDir, _style, changed: kind);
             return;
         }
         try { DataFiles.WriteCommand(DataFiles.CommandPath(_dataDir), command, id, effort); }
@@ -549,6 +553,7 @@ static class Program
                 Tray.ShowMenu(hwnd, _cardVisible);
                 return IntPtr.Zero;
             case WmExitSizeMove:
+                if (_style.Layout == MonitorLayout.TopBar) return IntPtr.Zero;
                 Clamp();
                 SavePosition();
                 return IntPtr.Zero;

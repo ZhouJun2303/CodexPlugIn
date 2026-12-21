@@ -76,7 +76,7 @@ public partial class MainWindow : Window
         try
         {
             var source = UpdateSource.FromEnvironment();
-            var result = await Task.Run(() => UpdateService.CheckForUpdateAsync(source, auto: true));
+            var result = await Task.Run(() => UpdateService.CheckForUpdateAsync(source, auto: true, _closeCts.Token));
             if (_closed || !result.Ok || result.Notice == null) return;
             _bannerNotice = result.Notice;
             UpdateBannerText.Text = $"发现新版本 CodexPlugIn {result.Notice.AppVersion}";
@@ -224,7 +224,7 @@ public partial class MainWindow : Window
             panel.Children.Add(line1);
             panel.Children.Add(new TextBlock
             {
-                Text = $"版本 {(string.IsNullOrEmpty(inst.Version) ? "未知" : inst.Version)} · 来源 {inst.Source} · 当前用户注册 {(inst.CurrentUserRegistered ? "是" : "否")}",
+                Text = $"版本 {(string.IsNullOrEmpty(inst.Version) ? "未知" : inst.Version)} · 来源 {(inst.IsUnregisteredLayout ? "独立目录" : inst.IsAppx ? "应用包" : inst.Source)} · 当前用户注册 {(inst.CurrentUserRegistered ? "是" : "否")}",
                 Foreground = (Brush)FindResource("TextSecondary"),
                 FontSize = 12,
                 Margin = new Thickness(0, 2, 0, 0),

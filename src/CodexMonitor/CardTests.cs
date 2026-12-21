@@ -82,6 +82,37 @@ static unsafe partial class Surface
             style = style with { Expanded = true };
             Render(card);
             if (!HasAnimatedRings) return 38;
+            style = style with { Layout = MonitorLayout.TopBar };
+            snap = Card.Parse(sample)!;
+            snap.RunningCount = 13;
+            snap.TotalRate = 130;
+            snap.TotalProvisional = false;
+            var summary = Card.Compose(snap, 1);
+            if (summary.Header.Count != "13 个生成中" || summary.Header.Rate != "130") return 39;
+            snap.TotalRate = 0;
+            snap.TotalSampled = false;
+            if (Card.Compose(snap, 1).Header.Rate != "…") return 40;
+            snap.TotalSampled = true;
+            if (Card.Compose(snap, 1).Header.Rate != "0.0") return 41;
+            var many = new Card(card.Header, Enumerable.Range(0, 8)
+                .Select(i => card.Rows[0] with { Id = i.ToString() }).ToList());
+            foreach (var (pixels, dpi) in new[] { (1280, 96), (1920, 96), (3840, 144) })
+            {
+                Offset = 1;
+                RecentFolded = false;
+                Present(IntPtr.Zero, many, style, dpi, ref width, ref height, 0, pixels);
+                foreach (var kind in new[] { HitKind.Next, HitKind.Previous, HitKind.Recent })
+                {
+                    var button = Hots.Single(h => h.Kind == kind);
+                    if (!Hit((button.Left + button.Right) / 2, (button.Top + button.Bottom) / 2, kind)
+                        || !Hit(button.Left, button.Top, kind) || !Hit(button.Right - 1, button.Bottom - 1, kind)) return 42;
+                }
+                RecentFolded = true;
+                Offset = 100;
+                Present(IntPtr.Zero, many, style, dpi, ref width, ref height, 0, pixels);
+                if (Hots.Any(h => h.Id == "7") || !Hots.Any(h => h.Id == "6") ||
+                    !Hots.Any(h => h.Kind == HitKind.Reset)) return 43;
+            }
         }
         finally { Release(); }
         if (_pixels != null || _mask != null || Hots.Count != 0 || Fonts.Count != 0 || HasAnimatedRings) return 21;
@@ -93,9 +124,14 @@ static unsafe partial class Surface
             var style = DataFiles.ReadProgress(path);
             if (!style.Show || style.Opacity != 0.5) return 22;
             style = style with { Background = 0.41, Expanded = false };
-            DataFiles.WriteProgress(path, style);
+            DataFiles.WriteProgressAsync(path, style, HitKind.Background, HitKind.Fold).GetAwaiter().GetResult();
             if (DataFiles.ReadProgress(path) != style || !DataFiles.TryReadPosition(path, out int x, out int y) ||
                 x != 42 || y != 16 || !File.ReadAllText(path).Contains("other")) return 23;
+            File.WriteAllText(path, """{"layout":"topbar","progressOpacity":0.9,"Left":43}""");
+            DataFiles.WriteProgressAsync(path, style, HitKind.Fold).GetAwaiter().GetResult();
+            var saved = DataFiles.ReadProgress(path);
+            if (saved.Layout != MonitorLayout.TopBar || saved.Opacity != 0.9 || saved.Expanded ||
+                File.Exists(path + ".lock")) return 44;
         }
         finally { dir.Delete(true); }
         return 0;

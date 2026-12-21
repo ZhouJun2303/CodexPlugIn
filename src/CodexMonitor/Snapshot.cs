@@ -8,8 +8,10 @@ sealed class SnapshotFile
     public int Version { get; set; }
     public long UpdatedAt { get; set; }
     public string? CurrentThreadId { get; set; }
-    public int RunningCount { get; set; }
-    public double TotalRate { get; set; }
+    public int? RunningCount { get; set; }
+    public double? TotalRate { get; set; }
+    public bool? TotalSampled { get; set; }
+    public bool? TotalProvisional { get; set; }
     public List<SnapshotRow>? Rows { get; set; }
     public HudState? Hud { get; set; }
 }
@@ -167,6 +169,14 @@ sealed record Card(CardHeader Header, List<CardLine> Rows)
             if (!seen.Add(row.Id)) continue;
             lines.Add(RowLine(row, false, null, stale));
             recent++;
+        }
+        // Rows may be capped, with the current idle conversation occupying a slot.
+        if (!stale && snap?.RunningCount is >= 0 && snap.TotalRate is >= 0 && double.IsFinite(snap.TotalRate.Value))
+        {
+            count = snap.RunningCount.Value;
+            total = snap.TotalRate.Value;
+            sampled = count > 0 && (snap.TotalSampled ?? (sampled || total > 0));
+            provisional = snap.TotalProvisional ?? provisional;
         }
         string rate = sampled ? FormatRate(total, provisional) : count == 0 ? "—" : "…";
         string status = stale && snap != null ? "非实时" : count + " 个生成中";

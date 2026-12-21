@@ -11,10 +11,10 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="2*" MinHeight="108" MaxHeight="282" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
+            <RowDefinition Height="*" MinHeight="108" />
         </Grid.RowDefinitions>
 
         <!-- Header -->
@@ -63,8 +63,8 @@
         <!-- Detected installations -->
         <Border Grid.Row="2" Background="{StaticResource CardBrush}" BorderBrush="{StaticResource BorderBrushLight}"
                 BorderThickness="1" CornerRadius="10" Padding="16,12" Margin="0,0,0,12">
-            <StackPanel>
-                <Grid>
+            <DockPanel>
+                <Grid DockPanel.Dock="Top">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <TextBlock Text="检测到的 Codex 安装" FontWeight="SemiBold" FontSize="14" Foreground="{StaticResource TextPrimary}" />
                         <TextBlock x:Name="InstallCountText" Margin="8,0,0,0" VerticalAlignment="Center" Foreground="{StaticResource TextSecondary}" />
@@ -75,7 +75,7 @@
                 <ScrollViewer MaxHeight="210" VerticalScrollBarVisibility="Auto" Margin="0,8,0,0">
                     <StackPanel x:Name="InstallPanel" />
                 </ScrollViewer>
-            </StackPanel>
+            </DockPanel>
         </Border>
 
         <!-- Actions -->
@@ -88,7 +88,7 @@
                         <Button x:Name="ReinjectButton" Content="重新注入" Click="ReinjectButton_Click"
                                 ToolTip="用当前工具内嵌的插件更新勾选的已注入安装，保留原始备份和启动入口"
                                 Style="{StaticResource SecondaryButton}" Margin="10,0,0,0" MinWidth="116" />
-                        <Button x:Name="RestoreButton" Content="取消注入" Click="RestoreButton_Click"
+                        <Button x:Name="RestoreButton" Content="取消注入" ToolTip="还原所有已注入的安装，不受上方勾选影响" Click="RestoreButton_Click"
                                 Style="{StaticResource DangerButton}" Margin="10,0,0,0" MinWidth="116" />
                         <CheckBox x:Name="AutoRestartCheck" Content="操作成功后重启 Codex" IsChecked="False"
                                   VerticalAlignment="Center" Margin="18,0,0,0" Foreground="{StaticResource TextPrimary}" />
@@ -106,13 +106,17 @@
 
         <!-- Supported version / notes -->
         <Border Grid.Row="4" Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="10" Padding="14,10" Margin="0,0,0,12">
-            <StackPanel>
+            <Expander Header="兼容版本与操作说明" Foreground="#1E3A8A">
+              <ScrollViewer MaxHeight="86" VerticalScrollBarVisibility="Auto">
+               <StackPanel Margin="0,6,0,0">
                 <TextBlock x:Name="SupportText" FontWeight="SemiBold" Foreground="#1E3A8A" TextWrapping="Wrap" />
                 <TextBlock Margin="0,4,0,0" Foreground="#1E40AF" FontSize="12" TextWrapping="Wrap"
                            Text="商店版注入使用独立目录。桌面和 Windows 搜索中的「Codex」指向该目录，原商店入口保留。取消注入时还原快捷方式和协议注册。" />
                 <TextBlock Margin="0,2,0,0" Foreground="#1E40AF" FontSize="12" TextWrapping="Wrap"
                            Text="同主版本自动检测，无需勾选只读评估。勾选已注入的安装并点击「重新注入」即可更新插件。「取消注入」会恢复全部安装。" />
-            </StackPanel>
+               </StackPanel>
+              </ScrollViewer>
+            </Expander>
         </Border>
 
         <!-- Log -->

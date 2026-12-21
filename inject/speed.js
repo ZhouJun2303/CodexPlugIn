@@ -329,12 +329,14 @@ class RequestMeter {
   progress(sample) {
     const started = Number(sample && sample.started);
     const ended = Number(sample && sample.ended);
+    const elapsedMs = Number(sample && sample.elapsedMs);
     const tokens = Number(sample && sample.tokens);
+    const duration = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : ended - started;
     if (sample?.requestId == null || !Number.isFinite(started) || !Number.isFinite(ended) ||
-        ended <= started || !Number.isFinite(tokens) || tokens <= 0) return false;
+        !Number.isFinite(duration) || duration <= 0 || !Number.isFinite(tokens) || tokens <= 0) return false;
     if (sample.turnId && this.turnId && sample.turnId !== this.turnId) return true;
     if (this.requestId != null && sample.requestId !== this.requestId) return true;
-    this.live.set(String(sample.requestId), { turnId: sample.turnId || '', started, ended, tokens });
+    this.live.set(String(sample.requestId), { turnId: sample.turnId || '', started, ended, elapsedMs: duration, tokens });
     this.lastEvent = Math.max(this.lastEvent, ended);
     return true;
   }
@@ -373,14 +375,16 @@ class RequestMeter {
       if (this.turnId && item.turnId && item.turnId !== this.turnId) continue;
       if (!best || item.started >= best.started) best = item;
     }
-    return best ? +(best.tokens / (Math.max(1, best.ended - best.started) / 1000)).toFixed(3) : null;
+    return best ? +(best.tokens / (Math.max(1, best.elapsedMs) / 1000)).toFixed(3) : null;
   }
 
   accept(sample) {
     const started = Number(sample && sample.started);
     const ended = Number(sample && sample.ended);
+    const elapsedMs = Number(sample && sample.elapsedMs);
     const tokens = Number(sample && sample.outputTokens);
-    if (!Number.isFinite(started) || !Number.isFinite(ended) || ended <= started ||
+    const duration = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : ended - started;
+    if (!Number.isFinite(started) || !Number.isFinite(ended) || !Number.isFinite(duration) || duration <= 0 ||
         !Number.isFinite(tokens) || tokens < 0) return false;
     if (sample.requestId != null) {
       const entry = this.firstTokenEntries.find((item) => item.requestId === sample.requestId);
@@ -394,13 +398,12 @@ class RequestMeter {
     }
     if (sample.requestId == null || this.requestId == null) this.note(sample.turnId, started, sample.requestId);
     this.lastEvent = Math.max(this.lastEvent, ended);
-    const elapsed = ended - started;
     if (!sample.turnId || sample.turnId === this.turnId) {
-      this.points.push(+(tokens / (elapsed / 1000)).toFixed(3));
+      this.points.push(+(tokens / (duration / 1000)).toFixed(3));
       if (this.points.length > MAX_REQUEST_POINTS) this.points.shift();
     }
     this.totalTokens += tokens;
-    this.totalMs += elapsed;
+    this.totalMs += duration;
     return true;
   }
 
@@ -556,7 +559,7 @@ class SpeedMeter {
     visit(path.join(this.codexHome, 'archived_sessions'), 3);
     visit(path.join(this.codexHome, 'sessions'), 0);
     this.lastIndex = now;
-    return this.index.keys();
+    return this.historyFiles.keys();
   }
 
   // Rollouts stay in the creation date folder when an old thread is resumed.
@@ -663,6 +666,19 @@ class SpeedMeter {
         const id = match[1].toLowerCase();
         if (rescan || this.index.get(id) !== full) files.add(full);
         this.index.set(id, full);
+      }
+    }
+    // Codex can remove all history from its UI without emitting a file
+    // watcher event for every rollout. Reconcile the filename indexes during
+    // the bounded rescan so deleted conversations disappear from "全部对话"
+    // promptly while the currently selected/request-backed thread can still
+    // be shown from its in-memory state.
+    if (rescan) {
+      for (const [id, full] of this.index) {
+        if (!fs.existsSync(full)) this.index.delete(id);
+      }
+      for (const [id, full] of this.historyFiles) {
+        if (!fs.existsSync(full)) this.historyFiles.delete(id);
       }
     }
     for (const [full, session] of this.sessions) {

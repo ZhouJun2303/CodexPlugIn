@@ -186,8 +186,9 @@ public partial class UpdateWindow : Window
         {
             string stagedPath = await UpdateService.DownloadUpdateAsync(notice, source, progress =>
             {
-                Dispatcher.BeginInvoke(new Action(() => OnProgress(progress)));
+                if (!_closed) Dispatcher.BeginInvoke(new Action(() => OnProgress(progress)));
             }, _cts.Token);
+            if (_closed) return;
             _phase = UpdatePhase.Ready;
             _lastPercent = 100;
             ShowAvailable();
@@ -204,6 +205,7 @@ public partial class UpdateWindow : Window
         }
         catch (Exception ex)
         {
+            if (_closed) return;
             _phase = UpdatePhase.Error;
             _availableError = "更新失败：" + ex.Message;
             _downloading = false;
@@ -219,7 +221,7 @@ public partial class UpdateWindow : Window
 
     private void OnProgress(UpdateProgress progress)
     {
-        if (!_downloading) return;
+        if (_closed || !_downloading || _phase == UpdatePhase.Ready) return;
         if (progress.Phase == UpdatePhase.Downloading)
         {
             _lastPercent = progress.Percent;

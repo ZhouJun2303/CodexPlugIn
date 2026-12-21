@@ -86,6 +86,12 @@ function start() {
   let originalConfigExisted = false;
   let lastAppliedText = null;
   let restored = false;
+  // Older Electron/vm hosts may not expose a global AbortController. The
+  // preference writer already treats an absent signal as uncancellable, so
+  // keep startup compatible while using real cancellation when available.
+  const preferenceAbort = typeof AbortController === 'function'
+    ? new AbortController()
+    : { signal: undefined, abort() {} };
   let configTimer = null;
   let watcher = null;
   let speed = null;
@@ -530,6 +536,8 @@ function start() {
       .filter(([, stats]) => stats && stats.running);
     const summary = {
       runningCount: active.length,
+      totalSampled: active.some(([, s]) => s.sampled !== false && Number.isFinite(s.rate) && s.rate >= 0),
+      totalProvisional: active.some(([, s]) => s.sampled !== false && s.provisional && Number.isFinite(s.rate) && s.rate >= 0),
       totalRate: active.reduce((sum, [, stats]) => {
         if (stats.sampled === false) return sum;
         const rate = Number(stats.rate);
@@ -744,15 +752,22 @@ function start() {
       }
     }
     if (entry.pending) entry.threadId = '';
+    let writingPrefs;
     for (const action of actions) {
       if (!action || typeof action !== 'object' || typeof action.type !== 'string') continue;
       try {
-        handleAction(action, entry);
+        if (action.type === 'setMonitorPrefs') {
+          const save = () => handleAction(action, entry);
+          writingPrefs = (writingPrefs || Promise.resolve()).then(save).catch(e => {
+            if (!restored) setNotice('布局保存失败：' + e.message);
+          });
+        } else handleAction(action, entry);
       } catch (e) {
         util.log('action failed', action.type, e.message);
         setNotice(e.message || String(e));
       }
     }
+    return writingPrefs;
   }
 
   function providerName(id) {
@@ -869,8 +884,9 @@ function start() {
         break;
       }
       case 'setMonitorPrefs': {
-        monitorBridge.writeUiPrefs(monitorUiFile, action.prefs || {});
-        break;
+        return monitorBridge.writeUiPrefsAsync(monitorUiFile, action.prefs || {}, preferenceAbort.signal).then(prefs => {
+          if (!restored) setNotice(prefs.layout === 'topbar' ? '桌面悬浮已切换为顶部横条' : '桌面悬浮已切换为卡片');
+        });
       }
       default:
         util.log('unknown action', action.type);
@@ -1029,6 +1045,7 @@ function start() {
   }).catch((e) => util.log('whenReady failed', e.message));
 
   app.on('will-quit', () => {
+    preferenceAbort.abort();
     if (desktopTimer) {
       if (typeof clearInterval === 'function') clearInterval(desktopTimer);
       desktopTimer = null;

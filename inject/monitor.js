@@ -4,6 +4,7 @@
 // desktop monitor. Codex owns the snapshot file; the monitor only reads it.
 
 const fs = require('fs');
+const { performance } = require('node:perf_hooks');
 const path = require('path');
 const util = require('./util');
 
@@ -70,46 +71,36 @@ function readUiPrefs(file) {
   return normalizePreferences(util.readJson(file, null));
 }
 
-function sleepSync(ms) {
-  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
-  catch (_) { const end = Date.now() + ms; while (Date.now() < end) { /* bounded spin fallback */ } }
-}
-
-function acquireLock(file) {
+async function acquireLock(file, signal) {
   const lockFile = file + '.lock';
-  util.ensureDir(path.dirname(file));
-  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  await fs.promises.mkdir(path.dirname(file), { recursive: true });
+  const deadline = performance.now() + LOCK_TIMEOUT_MS;
   for (;;) {
+    signal?.throwIfAborted();
     try {
-      const fd = fs.openSync(lockFile, 'wx');
-      try { fs.writeSync(fd, String(process.pid)); } finally { fs.closeSync(fd); }
+      const fd = await fs.promises.open(lockFile, 'wx');
+      await fd.close();
       return lockFile;
     } catch (e) {
       if (!['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
       try {
-        const stat = fs.statSync(lockFile);
+        const stat = await fs.promises.stat(lockFile);
         if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-          try { fs.unlinkSync(lockFile); } catch (_) { /* another process may own it */ }
-          continue;
+          try { await fs.promises.unlink(lockFile); } catch (_) { /* another process may own it */ }
         }
       } catch (_) { /* lock disappeared, retry */ }
-      if (Date.now() >= deadline) throw new Error('监控偏好文件正被其他程序修改');
-      sleepSync(10);
+      if (performance.now() >= deadline) throw new Error('监控偏好文件正被其他程序修改');
+      await require('node:timers/promises').setTimeout(100, undefined, { signal });
     }
   }
 }
 
-function releaseLock(lockFile) {
-  if (!lockFile) return;
-  try { fs.unlinkSync(lockFile); } catch (_) { /* already removed */ }
-}
-
-function readPreferencesStrict(file) {
+async function readPreferencesStrict(file) {
   let raw;
   try {
-    const stat = fs.statSync(file);
+    const stat = await fs.promises.stat(file);
     if (stat.size > MAX_PREFS_FILE_BYTES) throw new Error('监控偏好文件过大');
-    raw = fs.readFileSync(file, 'utf8');
+    raw = await fs.promises.readFile(file, 'utf8');
   } catch (e) {
     if (e.code === 'ENOENT') return {};
     throw e;
@@ -123,11 +114,10 @@ function readPreferencesStrict(file) {
 // Codex settings and the external monitor share one preferences file. Preserve
 // window placement written by the WPF monitor and accept legacy PascalCase.
 // Both programs serialize read-modify-write with the same sidecar lock file.
-function writeUiPrefs(file, patch = {}) {
-  util.ensureDir(path.dirname(file));
-  const lock = acquireLock(file);
+async function writeUiPrefsAsync(file, patch = {}, signal) {
+  const lock = await acquireLock(file, signal);
   try {
-    const base = readPreferencesStrict(file);
+    const base = await readPreferencesStrict(file);
     const current = normalizePreferences(base);
     const source = patch && typeof patch === 'object' ? patch : {};
     const show = firstValue(source, ['showProgressBars', 'ShowProgressBars']);
@@ -150,11 +140,71 @@ function writeUiPrefs(file, patch = {}) {
     for (const key of ['left', 'Left', 'top', 'Top']) {
       if (base[key] !== undefined) output[key] = base[key];
     }
-    util.writeJsonAtomic(file, output);
+    signal?.throwIfAborted();
+    await util.writeJsonAtomicAsync(file, output);
     return merged;
   } finally {
-    releaseLock(lock);
+    await fs.promises.unlink(lock).catch(() => {});
   }
+}
+
+function writeUiPrefs(file, patch = {}) {
+  util.ensureDir(path.dirname(file));
+  const lockFile = file + '.lock';
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockFile, 'wx');
+      fs.closeSync(fd);
+      break;
+    } catch (e) {
+      if (!['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
+      try {
+        const stat = fs.statSync(lockFile);
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          try { fs.unlinkSync(lockFile); } catch (_) {}
+          continue;
+        }
+      } catch (_) {}
+      if (Date.now() >= deadline) throw new Error('监控偏好文件正被其他程序修改');
+      const end = Date.now() + 10;
+      while (Date.now() < end) {}
+    }
+  }
+  try {
+    const base = readPreferencesStrictSync(file);
+    const current = normalizePreferences(base);
+    const source = patch && typeof patch === 'object' ? patch : {};
+    const merged = normalizePreferences({
+      ...current,
+      ...(firstValue(source, ['showProgressBars', 'ShowProgressBars']) !== undefined ? { showProgressBars: firstValue(source, ['showProgressBars', 'ShowProgressBars']) } : {}),
+      ...(firstValue(source, ['progressOpacity', 'ProgressOpacity']) !== undefined ? { progressOpacity: firstValue(source, ['progressOpacity', 'ProgressOpacity']) } : {}),
+      ...(firstValue(source, ['progressHeight', 'ProgressHeight']) !== undefined ? { progressHeight: firstValue(source, ['progressHeight', 'ProgressHeight']) } : {}),
+      ...(firstValue(source, ['expanded', 'Expanded']) !== undefined ? { expanded: firstValue(source, ['expanded', 'Expanded']) } : {}),
+      ...(firstValue(source, ['layout', 'Layout']) !== undefined ? { layout: firstValue(source, ['layout', 'Layout']) } : {}),
+    });
+    const output = { ...base };
+    for (const key of ['showProgressBars','ShowProgressBars','progressOpacity','ProgressOpacity','progressHeight','ProgressHeight','expanded','Expanded','layout','Layout']) delete output[key];
+    Object.assign(output, merged);
+    for (const key of ['left','Left','top','Top']) if (base[key] !== undefined) output[key] = base[key];
+    util.writeJsonAtomic(file, output);
+    return merged;
+  } finally { try { fs.unlinkSync(lockFile); } catch (_) {} }
+}
+function readPreferencesStrictSync(file) {
+  let raw;
+  try {
+    const stat = fs.statSync(file);
+    if (stat.size > MAX_PREFS_FILE_BYTES) throw new Error('监控偏好文件过大');
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return {};
+    throw e;
+  }
+  if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1);
+  const parsed = JSON.parse(raw);
+  if (!util.isPlainObject(parsed)) throw new Error('监控偏好文件格式无效');
+  return parsed;
 }
 
 function publicThread(id, stats, name, provider, requestStats) {
@@ -209,6 +259,8 @@ function snapshot({ now = Date.now(), rows = [], codexHome = '', currentThreadId
     currentThreadId: String(currentThreadId || ''),
     runningCount,
     totalRate,
+    ...(typeof summarySource?.totalSampled === 'boolean' ? { totalSampled: summarySource.totalSampled } : {}),
+    ...(typeof summarySource?.totalProvisional === 'boolean' ? { totalProvisional: summarySource.totalProvisional } : {}),
     rows: cleanRows,
   };
   if (hud && typeof hud === 'object' && !Array.isArray(hud)) value.hud = hud;
@@ -342,6 +394,7 @@ module.exports = {
   normalizePreferences,
   readUiPrefs,
   writeUiPrefs,
+  writeUiPrefsAsync,
   publicThread,
   snapshot,
   createPublisher,

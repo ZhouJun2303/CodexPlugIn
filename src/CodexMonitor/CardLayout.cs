@@ -69,10 +69,10 @@ static unsafe partial class Surface
     {
         int height = Header + SettingsHeight(style);
         if (!style.Expanded) return height;
-        int count = card.Rows.Count;
+        int count = VisibleCount(card);
         if (card.Header.Draft.Length > 0 || count == 0) height += 34;
         if (count > 0) height += 111;
-        return height + 28;
+        return height + (count > TopBarSlots(width) ? 30 : 0);
     }
 
     static int Measure(Card card, ProgressStyle style, int width)
@@ -181,16 +181,20 @@ static unsafe partial class Surface
         var head = card.Header;
         Text("合计", Muted, 17, 0, 31, Header, 13);
         Text(head.Rate + " tok/s", Ink, 50, 0, 175, Header, 15, 700);
-        Text(head.Count, Muted, 226, 0, 150, Header, 12, 400, Align.Left);
-        if (head.Recent > 0 && width > 600)
-        {
-            Text("最近完成 " + head.Recent, Muted, 380, 0, 130, Header, 11, 400);
-            Add(HitKind.Recent, 374, 3, 138, 36);
-        }
+        if (width >= 560 || head.Recent == 0)
+            Text(head.Count, Muted, 226, 0, Math.Min(150, width - (head.Recent > 0 ? 464 : 328)), Header, 12);
         int right = Math.Max(420, width);
-        Icon("\uE72C", right - 126, 7, 30, Muted, 15);
+        if (head.Recent > 0)
+        {
+            int x = Math.Min(380, right - 236);
+            Box(x, 7, 128, 30, 7, Accent, 20);
+            Text("最近完成 " + head.Recent, Muted, x + 10, 7, 91, 30, 12);
+            Icon(RecentFolded ? "\uE70D" : "\uE70E", x + 99, 8, 26, Muted, 11);
+            Add(HitKind.Recent, x, 4, 128, 36);
+        }
         Icon("\uE713", right - 94, 7, 30, SettingsOpen ? Accent : Muted, 16);
         Icon(style.Expanded ? "\uE70E" : "\uE70D", right - 62, 7, 30, Muted, 12);
+        Icon("\uE72C", right - 126, 7, 30, Muted, 15);
         Add(HitKind.Reset, right - 126, 4, 32, 36);
         Add(HitKind.Settings, right - 94, 4, 30, 36);
         Add(HitKind.Fold, right - 62, 4, 30, 36);
@@ -201,7 +205,7 @@ static unsafe partial class Surface
             y += SettingsHeight(style);
         }
         if (!style.Expanded) return;
-        int count = card.Rows.Count;
+        int count = VisibleCount(card);
         Offset = Math.Clamp(Offset, 0, Math.Max(0, count - TopBarSlots(width)));
         if (head.Draft.Length > 0 || count == 0)
         {
@@ -221,11 +225,12 @@ static unsafe partial class Surface
                 DrawTopRow(card.Rows[i], 18 + (i - start) * (cellWidth + gap), y, cellWidth, style, i >= recentStart);
             if (count > slots)
             {
-                Text($"{start + 1}–{end} / {count}", Muted, width - 190, y + 84, 86, 22, 11, 400, Align.Right);
-                Icon("\uE76B", width - 99, y + 80, 24, start > 0 ? Accent : Track, 10);
-                Icon("\uE76C", width - 69, y + 80, 24, end < count ? Accent : Track, 10);
-                if (start > 0) Add(HitKind.Previous, width - 101, y + 78, 26, 28);
-                if (end < count) Add(HitKind.Next, width - 71, y + 78, 26, 28);
+                int footer = y + 106;
+                Text($"{start + 1}–{end} / {count}", Muted, width - 190, footer, 86, 30, 12, 400, Align.Right);
+                Icon("\uE76B", width - 92, footer, 30, start > 0 ? Accent : Track, 12);
+                Icon("\uE76C", width - 54, footer, 30, end < count ? Accent : Track, 12);
+                if (start > 0) Add(HitKind.Previous, width - 94, footer, 34, 30);
+                if (end < count) Add(HitKind.Next, width - 56, footer, 34, 30);
             }
         }
     }

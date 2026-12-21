@@ -849,6 +849,7 @@ class ResponseUsageObserver {
     this.skippingLine = false;
     this.eventName = '';
     this.terminal = false;
+    this.failed = false;
     this.decoder = isSse ? new StringDecoder('utf8') : null;
   }
 
@@ -877,10 +878,15 @@ class ResponseUsageObserver {
       this.estimated += estimatedOutputTokens(data.delta);
       if (this.onProgress && this.estimated > 0) this.onProgress(this.estimated);
     }
-    // Some relays send placeholder usage in response.created.
-    this.tokens = outputTokensFrom(data) ?? this.tokens;
-    this.terminal = this.tokens !== null &&
-      (type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed');
+    const terminal = type === 'response.completed' || type === 'response.incomplete' ||
+      type === 'response.failed';
+    // response.created may contain a placeholder usage object. It is not a
+    // completed sample and must not replace an authoritative terminal usage.
+    if (terminal) {
+      this.failed = type === 'response.failed';
+      this.tokens = outputTokensFrom(data);
+      this.terminal = this.tokens !== null && !this.failed;
+    }
   }
 
   _text(text, final) {
@@ -1133,12 +1139,13 @@ function createGateway(options) {
         let reportedProgress = false;
         let metricSettled = false;
         const progress = trackProgress ? (tokens) => {
-          const now = Date.now();
-          if (reportedProgress && now - lastProgressAt < 250) return;
-          lastProgressAt = now;
+          const nowClock = performance.now();
+          if (reportedProgress && nowClock - lastProgressAt < 250) return;
+          lastProgressAt = nowClock;
           reportedProgress = true;
+          const elapsedMs = Math.max(1, nowClock - startClock);
           notify(onRequestProgress, { threadId, turnId, providerId, requestId, started: upstreamStarted,
-            ended: Math.max(now, upstreamStarted + 1), tokens, provisional: true });
+            ended: Math.max(Date.now(), upstreamStarted), elapsedMs, tokens, provisional: true });
         } : null;
         const clearProgress = () => {
           if (metricSettled) return;
@@ -1152,13 +1159,14 @@ function createGateway(options) {
           ? new ResponseUsageObserver(isSse, firstToken, progress) : null;
         const reportMetric = () => {
           if (!usage) return;
+          const failed = usage.failed;
           const outputTokens = usage.finish();
           usage = null;
-          if (outputTokens === null) { clearProgress(); return; }
+          if (failed || outputTokens === null) { clearProgress(); return; }
           metricSettled = true;
           reportedProgress = false;
           notify(onRequestMetric, { threadId, turnId, providerId, requestId, started: upstreamStarted,
-            ended: Math.max(Date.now(), upstreamStarted + 1), outputTokens });
+            ended: Math.max(Date.now(), upstreamStarted), elapsedMs: Math.max(1, performance.now() - startClock), outputTokens });
         };
         const dropMetric = () => {
           usage = null;

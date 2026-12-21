@@ -24,6 +24,8 @@
   var H = window.__codexHud;
   var toastTimer = null;
   var saving = '';
+  var saveTimer = null;
+  var savingAction = null;
 
   // ---------- helpers ----------
   function el(tag, attrs, children) {
@@ -125,6 +127,9 @@
   var panel = el('aside', { id: 'cp-panel', hidden: true });
   var quick = el('div', { id: 'cp-quick', hidden: true, role: 'menu', 'aria-label': '选择供应商' });
   var hud = el('div', { id: 'cp-hud', hidden: true, role: 'group', 'aria-label': '对话输出速度' });
+  var saveShield = el('div', { id: 'cp-saving', hidden: true, role: 'status', 'aria-live': 'polite' });
+  saveShield.innerHTML = '<span>正在保存供应商设置…</span>';
+  layer.appendChild(saveShield);
   var toast = el('div', { id: 'cp-toast' });
   layer.appendChild(panel);
   layer.appendChild(quick);
@@ -928,6 +933,7 @@
       currentProfile: currentProfile(state),
       picker: ui.picker,
       prefs: state.prefs,
+      layout: state.monitor?.prefs?.layout || 'card',
       cc: ui.ccOpen && state.ccSwitch && state.ccRevision,
       status: state.status && {
         g: state.status.gatewayOk, ge: state.status.gatewayError, oe: state.status.overlayError,
@@ -992,8 +998,17 @@
       ui.ccOpen = false;
     }
   }
+  function blockSend(ev) {
+    if (!saving) return;
+    ev.preventDefault();
+    if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+    else ev.stopPropagation();
+  }
+  // Cover pointer sequences already in progress and keyboard/form submissions.
+  window.addEventListener('click', blockSend, true);
+  window.addEventListener('submit', blockSend, true);
   window.addEventListener('keydown', function (ev) {
-    if (saving && ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); return; }
+    if (saving && ev.key === 'Enter') { blockSend(ev); return; }
     if (ev.key !== 'Escape') return;
     if (ui.quickOpen) { ev.stopPropagation(); toggleQuick(false); return; }
     if (ui.panelOpen) { ev.stopPropagation(); togglePanel(false); }
@@ -1093,7 +1108,7 @@
     var provider = findProvider(st, pid);
     if (!provider) { showToast('目标供应商不存在'); return; }
     toggleQuick(false);
-    applyProviderChange(st.threadId, pid, provider, false);
+    applyProviderChange(st.threadId, pid, provider);
   });
 
   quick.addEventListener('keydown', function (ev) {
@@ -1164,7 +1179,7 @@
       if (!isReset && st.bindingProviderId === id && !st.pendingProviderId) return;
       var targetProvider = findProvider(st, isReset ? (st.defaultProviderId || '__original__') : id);
       if (!targetProvider) { showToast('目标供应商不存在'); return; }
-      applyProviderChange(st.threadId, isReset ? '' : id, targetProvider, isReset);
+      applyProviderChange(st.threadId, isReset ? '' : id, targetProvider);
       return;
     }
     if (action === 'new-provider') {
@@ -1175,7 +1190,7 @@
     }
     if (action === 'set-default-provider') {
       var provider = findProvider(st, id);
-      if (provider && st.defaultProviderId !== id) applyProviderChange('', id, provider, false);
+      if (provider && st.defaultProviderId !== id) applyProviderChange('', id, provider);
       return;
     }
     if (action === 'edit-provider') {
@@ -1284,12 +1299,26 @@
       return;
     }
     if (field === 'pref-recent-count') { send({ type: 'setPrefs', prefs: { recentCount: Number(t.value) } }); return; }
-    if (field === 'pref-monitor-layout') { send({ type: 'setMonitorPrefs', prefs: { layout: t.value } }); showToast(t.value === 'topbar' ? '独立悬浮已切换为顶部横条' : '独立悬浮已切换为卡片'); return; }
+    if (field === 'pref-monitor-layout') {
+      send({ type: 'setMonitorPrefs', prefs: { layout: t.value } });
+      ui.lastSig = ''; // Refresh from the authoritative value even on a failed save.
+      return;
+    }
     if (field === 'pref-entry') { send({ type: 'setPrefs', prefs: { entrySpeedVisible: !!t.checked } }); updateEntryBadge(); return; }
   });
 
   // ---------- provider changes ----------
-  function applyProviderChange(threadId, providerId, provider, isReset) {
+  function finishSaving(message) {
+    if (saveTimer !== null) clearTimeout(saveTimer);
+    if (saving === 'queued') outbox = outbox.filter(function (a) { return a !== savingAction; });
+    savingAction = null;
+    saveTimer = null;
+    saving = '';
+    saveShield.hidden = true;
+    if (message) showToast(message);
+  }
+  window.addEventListener('pagehide', function () { finishSaving(); });
+  function applyProviderChange(threadId, providerId, provider) {
     if (saving || !sameSelection(detectThread()) || !provider) return;
     var action;
     if (threadId) {
@@ -1298,8 +1327,15 @@
       action = { type: 'setDefaultProvider', providerId: providerId || provider.id };
       if (state && state.clientDraft && state.clientThreadId) action.draftClient = state.clientThreadId;
     }
-    send(action);
     saving = 'queued';
+    savingAction = action;
+    saveShield.hidden = false;
+    send(action);
+    if (typeof setTimeout === 'function') {
+      saveTimer = setTimeout(function () {
+        finishSaving('未收到保存结果，请核对当前供应商后再发送');
+      }, 8000);
+    }
   }
   // ---------- HUD ----------
   var hudPos = null;
@@ -1310,8 +1346,8 @@
 
   function applyHudPosition() {
     if (hudPos && typeof hudPos.left === 'number' && typeof hudPos.top === 'number') {
-      var maxLeft = Math.max(8, window.innerWidth - hud.offsetWidth - 8);
-      var maxTop = Math.max(8, window.innerHeight - hud.offsetHeight - 8);
+      var maxLeft = Math.max(8, window.innerWidth - (drag?.width || hud.offsetWidth) - 8);
+      var maxTop = Math.max(8, window.innerHeight - (drag?.height || hud.offsetHeight) - 8);
       var left = Math.min(Math.max(8, hudPos.left), maxLeft);
       var top = Math.min(Math.max(8, hudPos.top), maxTop);
       hud.style.left = left + 'px';
@@ -1377,7 +1413,7 @@
   hud.addEventListener('pointerdown', function (ev) {
     if (ev.button !== 0 || ev.target?.closest('button,select,input,label')) return;
     var rect = hud.getBoundingClientRect();
-    drag = { startX: ev.clientX, startY: ev.clientY, left: rect.left, top: rect.top, moved: false };
+    drag = { startX: ev.clientX, startY: ev.clientY, left: rect.left, top: rect.top, width: rect.width, height: rect.height, moved: false };
     try { hud.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
     hud.classList.add('dragging');
     ev.preventDefault();
@@ -1391,11 +1427,23 @@
     var left = Math.min(Math.max(4, drag.left + dx), window.innerWidth - 80);
     var top = Math.min(Math.max(4, drag.top + dy), window.innerHeight - 40);
     hudPos = { left: left, top: top };
+    if (drag.frame != null) return;
+    if (typeof window.requestAnimationFrame === 'function') {
+      drag.frame = window.requestAnimationFrame(drawDrag);
+    } else drawDrag();
+  });
+  function drawDrag() {
+    if (!drag) return;
+    drag.frame = null;
     applyHudPosition();
     if (ui.quickOpen) positionQuick();
-  });
+  }
   function endDrag(ev) {
     if (!drag) return;
+    if (drag.frame != null) {
+      window.cancelAnimationFrame?.(drag.frame);
+      drawDrag();
+    }
     var moved = drag.moved;
     drag = null;
     hud.classList.remove('dragging');
@@ -1519,7 +1567,10 @@
     } else {
       actions = actions.filter(function (a) { return actionMatchesThread(a, info); });
     }
-    if (saving === 'queued' && !holding) saving = 'sent';
+    if (saving === 'queued' && !holding) {
+      if (actions.indexOf(savingAction) >= 0) saving = 'sent';
+      else finishSaving('当前对话已变化，未切换供应商');
+    }
     ui.threadTitle = info.title;
     return { threadId: info.id, theme: theme, clientThreadId: info.clientThreadId || '', hasMessages: !!info.hasMessages,
       browse: ui.browse,
@@ -1531,7 +1582,7 @@
 
   window.__codexPluginApply = function (next) {
     if (!next || typeof next !== 'object') return;
-    if (saving === 'sent') saving = '';
+    if (saving === 'sent') finishSaving();
     if (state && (next.threadId !== state.threadId || next.clientThreadId !== state.clientThreadId ||
         next.pending !== state.pending) && shadow.activeElement?.id?.endsWith('-deepseek-effort')) {
       shadow.activeElement.blur();

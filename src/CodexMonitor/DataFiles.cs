@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Text;
+using Hit = CodexMonitor.Surface.HitKind;
 using System.Text.Json;
 
 namespace CodexMonitor;
@@ -117,119 +119,120 @@ static class DataFiles
 
     static readonly object PreferenceLock = new();
     static ProgressStyle? _pendingStyle;
+    static readonly HashSet<Hit> PendingFields = [];
     static (int Left, int Top)? _pendingPosition;
     static volatile bool _saving;
     public static bool SavingPreferences => _saving;
 
     // Keep only the latest position and style, with one writer for the shared file.
-    public static void SavePreferences(string dir, ProgressStyle? style = null, (int, int)? position = null)
+    public static void SavePreferences(string dir, ProgressStyle? style = null, (int, int)? position = null, Hit changed = Hit.None)
     {
         lock (PreferenceLock)
         {
             _pendingStyle = style ?? _pendingStyle;
+            if (style.HasValue) PendingFields.Add(changed);
             _pendingPosition = position ?? _pendingPosition;
             if (_saving) return;
             _saving = true;
         }
-        ThreadPool.QueueUserWorkItem(_ =>
+        _ = Task.Run(async () =>
         {
             string path = PreferencesPath(dir);
             while (true)
             {
                 ProgressStyle? next;
+                HashSet<Hit> fields;
                 (int Left, int Top)? move;
                 lock (PreferenceLock)
                 {
                     next = _pendingStyle;
                     move = _pendingPosition;
                     if (move == null && next == null) { _saving = false; return; }
+                    fields = [.. PendingFields];
+                    PendingFields.Clear();
                     _pendingStyle = null;
                     _pendingPosition = null;
                 }
                 try
                 {
-                    if (next.HasValue) WriteProgress(path, next.Value);
-                    if (move.HasValue) WritePosition(path, move.Value.Left, move.Value.Top);
+                    await MergePreferencesAsync(path, next, fields, move);
                 }
                 catch (IOException) { /* keep the last good file */ }
                 catch (UnauthorizedAccessException) { /* keep in-memory settings */ }
+                catch (JsonException) { /* preserve damaged files for recovery */ }
             }
         });
     }
 
-    public static void WriteProgress(string path, ProgressStyle style)
+    // Match monitor.js: hold a common sidecar lock across the entire read/modify/replace.
+    static async Task<FileStream> AcquireAsync(string path)
     {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string file = path + ".lock";
+        long start = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                return new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                    1, FileOptions.DeleteOnClose);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (Stopwatch.GetElapsedTime(start).TotalSeconds >= 1) throw;
+                if (File.Exists(file) && DateTime.UtcNow - File.GetLastWriteTimeUtc(file) > TimeSpan.FromSeconds(10))
+                {
+                    try { File.Delete(file); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+                await Task.Delay(100).ConfigureAwait(false);
+            }
+        }
+    }
+
+    static async Task MergePreferencesAsync(string path, ProgressStyle? style, HashSet<Hit> fields,
+        (int Left, int Top)? position)
+    {
+        using var guard = await AcquireAsync(path).ConfigureAwait(false);
+        var changes = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        if (style is { } value)
+        {
+            if (fields.Contains(Hit.Show)) changes["showProgressBars"] = value.Show ? 1 : 0;
+            if (fields.Contains(Hit.Fold)) changes["expanded"] = value.Expanded ? 1 : 0;
+            if (fields.Contains(Hit.Opacity)) changes["progressOpacity"] = value.Opacity;
+            if (fields.Contains(Hit.Height)) changes["progressHeight"] = value.HeightPx;
+            if (fields.Contains(Hit.Background)) changes["backgroundOpacity"] = value.Background;
+        }
+        if (position is { } point)
+        {
+            changes["left"] = point.Left;
+            changes["top"] = point.Top;
+        }
         using var stream = new MemoryStream();
         using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true }))
         {
             writer.WriteStartObject();
-            try
+            if (File.Exists(path))
             {
-                if (File.Exists(path))
-                {
-                    using var doc = JsonDocument.Parse(File.ReadAllText(path));
-                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
-                    {
-                        foreach (var property in doc.RootElement.EnumerateObject())
-                        {
-                            if (IsProgressKey(property.Name)) continue;
-                            property.WriteTo(writer);
-                        }
-                    }
-                }
+                if (new FileInfo(path).Length > 65536) throw new IOException("Preferences too large");
+                using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(path).ConfigureAwait(false));
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) throw new JsonException();
+                foreach (var property in doc.RootElement.EnumerateObject())
+                    if (!changes.Keys.Contains(property.Name, StringComparer.OrdinalIgnoreCase)) property.WriteTo(writer);
             }
-            catch (IOException) { /* keep the new progress values */ }
-            catch (JsonException) { /* a damaged preferences file is replaced */ }
-            writer.WriteBoolean("showProgressBars", style.Show);
-            writer.WriteNumber("progressOpacity", style.Opacity);
-            writer.WriteNumber("progressHeight", style.HeightPx);
-            writer.WriteNumber("backgroundOpacity", style.Background);
-            writer.WriteBoolean("expanded", style.Expanded);
-            writer.WriteString("layout", style.Layout == MonitorLayout.TopBar ? "topbar" : "card");
+            foreach (var (key, number) in changes)
+            {
+                if (key is "expanded" or "showProgressBars") writer.WriteBoolean(key, number != 0);
+                else writer.WriteNumber(key, number);
+            }
             writer.WriteEndObject();
         }
         WriteAtomic(path, Encoding.UTF8.GetString(stream.ToArray()) + "\n");
     }
 
-    static bool IsProgressKey(string name)
-        => name.Equals("showProgressBars", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("progressOpacity", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("progressHeight", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("backgroundOpacity", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("expanded", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("layout", StringComparison.OrdinalIgnoreCase);
-
-    public static void WritePosition(string path, int left, int top)
-    {
-        using var stream = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true }))
-        {
-            writer.WriteStartObject();
-            try
-            {
-                if (File.Exists(path))
-                {
-                    using var doc = JsonDocument.Parse(File.ReadAllText(path));
-                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
-                    {
-                        foreach (var property in doc.RootElement.EnumerateObject())
-                        {
-                            if (property.NameEquals("left") || property.NameEquals("Left") ||
-                                property.NameEquals("top") || property.NameEquals("Top"))
-                                continue;
-                            property.WriteTo(writer);
-                        }
-                    }
-                }
-            }
-            catch (IOException) { /* rewrite the position keys only */ }
-            catch (JsonException) { /* a damaged preferences file is replaced with the keys we own */ }
-            writer.WriteNumber("left", left);
-            writer.WriteNumber("top", top);
-            writer.WriteEndObject();
-        }
-        WriteAtomic(path, Encoding.UTF8.GetString(stream.ToArray()) + "\n");
-    }
+    internal static Task WriteProgressAsync(string path, ProgressStyle style, params Hit[] fields) =>
+        MergePreferencesAsync(path, style, [.. fields], null);
 
     static bool TryValue(JsonElement root, string name, out JsonElement property)
         => root.TryGetProperty(name, out property) ||
@@ -248,7 +251,15 @@ static class DataFiles
         string? dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         string temp = path + ".tmp-" + Environment.ProcessId;
-        File.WriteAllText(temp, text);
-        File.Move(temp, path, true);
+        try
+        {
+            File.WriteAllText(temp, text);
+            File.Move(temp, path, true);
+        }
+        catch
+        {
+            try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            throw;
+        }
     }
 }
