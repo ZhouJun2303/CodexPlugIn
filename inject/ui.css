@@ -288,6 +288,9 @@
 }
 .cp-draft-profile { padding: 6px 10px; border-radius: 8px; background: var(--cp-accent-soft); }
 .cp-draft-profile .cp-request-profile { margin: 0; font-size: 12px; }
+.cp-draft-summary { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.cp-draft-provider-name { font-size: 12px; font-weight: 650; color: var(--cp-text); }
+.cp-draft-summary .cp-request-profile { flex: 1; min-width: 0; }
 .cp-follow { margin: 10px 0; }
 .cp-idle { font-size: 12px; line-height: 23px; color: var(--cp-text-2); }
 .cp-rates {

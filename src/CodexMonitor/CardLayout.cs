@@ -9,7 +9,7 @@ static unsafe partial class Surface
     public static bool SettingsOpen { get; set; }
     public static bool RecentFolded { get; set; }
     public static int Offset { get; set; }
-    public enum HitKind { None, Row, Settings, Fold, Recent, Previous, Next, Browse, Provider, Effort, Show, Background, Opacity, Height }
+    public enum HitKind { None, Row, Settings, Fold, Recent, Previous, Next, Browse, Provider, Effort, Show, Reset, Background, Opacity, Height }
     readonly record struct Hot(HitKind Kind, int Left, int Top, int Right, int Bottom, string Id);
     static readonly List<Hot> Hots = [];
     static bool _dark;
@@ -63,8 +63,21 @@ static unsafe partial class Surface
 
     static int SettingsHeight(ProgressStyle style) => !SettingsOpen ? 0 : style.Show ? 146 : 80;
 
-    static int Measure(Card card, ProgressStyle style)
+    static int TopBarSlots(int width) => Math.Max(1, Math.Min(6, Math.Max(1, (width - 36) / 300)));
+
+    static int MeasureTopBar(Card card, ProgressStyle style, int width)
     {
+        int height = Header + SettingsHeight(style);
+        if (!style.Expanded) return height;
+        int count = card.Rows.Count;
+        if (card.Header.Draft.Length > 0 || count == 0) height += 34;
+        if (count > 0) height += 111;
+        return height + 28;
+    }
+
+    static int Measure(Card card, ProgressStyle style, int width)
+    {
+        if (style.Layout == MonitorLayout.TopBar) return MeasureTopBar(card, style, width);
         int height = Header + SettingsHeight(style);
         if (!style.Expanded) return height;
         var head = card.Header;
@@ -80,20 +93,28 @@ static unsafe partial class Surface
     static void Icon(string glyph, int x, int y, int side, uint color, int size = 14)
         => Text(glyph, color, x, y, side, side, size, 400, Align.Center, true);
 
-    static void Draw(Card card, ProgressStyle style)
+    static void Draw(Card card, ProgressStyle style, int width)
     {
         var head = card.Header;
         _dark = head.Dark;
         Hots.Clear();
         int opacity = (int)Math.Round(style.Background * 255);
         new Span<uint>(_pixels, _width * _height).Clear();
-        Box(0, 0, CardWidth, (int)Math.Round(_height * 96d / _dpi), 14, _dark ? 0x1c1d21u : 0xffffffu, opacity, border: true);
+        Box(0, 0, width, (int)Math.Round(_height * 96d / _dpi), style.Layout == MonitorLayout.TopBar ? 0 : 14,
+            _dark ? 0x1c1d21u : 0xffffffu, opacity, border: style.Layout != MonitorLayout.TopBar);
+        if (style.Layout == MonitorLayout.TopBar)
+        {
+            DrawTopBar(card, style, width);
+            return;
+        }
         Text("合计", Muted, 17, 0, 31, Header, 13);
         Text(head.Rate + " tok/s", Ink, 50, 0, 175, Header, 15, 700);
-        Text(head.Count, Muted, 226, 0, 119, Header, 12, 400, Align.Right);
+        Text(head.Count, Muted, 220, 0, 96, Header, 12, 400, Align.Right);
         if (SettingsOpen) Box(355, 7, 30, 30, 8, Accent, 30);
+        Icon("\uE72C", 322, 7, 30, Muted, 15);
         Icon("\uE713", 355, 7, 30, SettingsOpen ? Accent : Muted, 16);
         Icon(style.Expanded ? "\uE70E" : "\uE70D", 386, 7, 30, Muted, 12);
+        Add(HitKind.Reset, 322, 4, 32, 36);
         Add(HitKind.Settings, 354, 4, 32, 36);
         Add(HitKind.Fold, 386, 4, 32, 36);
         int y = Header;
@@ -153,6 +174,74 @@ static unsafe partial class Surface
         Text("全部对话", Accent, 320, y + 1, 63, 42, 13, 400, Align.Right);
         Icon("\uE72A", 383, y + 7, 28, Accent, 13);
         Add(HitKind.Browse, 319, y + 3, 96, 36);
+    }
+
+    static void DrawTopBar(Card card, ProgressStyle style, int width)
+    {
+        var head = card.Header;
+        Text("合计", Muted, 17, 0, 31, Header, 13);
+        Text(head.Rate + " tok/s", Ink, 50, 0, 175, Header, 15, 700);
+        Text(head.Count, Muted, 226, 0, 150, Header, 12, 400, Align.Left);
+        if (head.Recent > 0 && width > 600)
+        {
+            Text("最近完成 " + head.Recent, Muted, 380, 0, 130, Header, 11, 400);
+            Add(HitKind.Recent, 374, 3, 138, 36);
+        }
+        int right = Math.Max(420, width);
+        Icon("\uE72C", right - 126, 7, 30, Muted, 15);
+        Icon("\uE713", right - 94, 7, 30, SettingsOpen ? Accent : Muted, 16);
+        Icon(style.Expanded ? "\uE70E" : "\uE70D", right - 62, 7, 30, Muted, 12);
+        Add(HitKind.Reset, right - 126, 4, 32, 36);
+        Add(HitKind.Settings, right - 94, 4, 30, 36);
+        Add(HitKind.Fold, right - 62, 4, 30, 36);
+        int y = Header;
+        if (SettingsOpen)
+        {
+            DrawSettings(style, y);
+            y += SettingsHeight(style);
+        }
+        if (!style.Expanded) return;
+        int count = card.Rows.Count;
+        Offset = Math.Clamp(Offset, 0, Math.Max(0, count - TopBarSlots(width)));
+        if (head.Draft.Length > 0 || count == 0)
+        {
+            Box(18, y, Math.Max(200, width - 36), 30, 7, Accent, 20);
+            Text(head.Draft.Length > 0 ? head.Draft : "等待 Codex 数据", Muted, 28, y, Math.Max(180, width - 56), 30);
+            y += 34;
+        }
+        if (count > 0)
+        {
+            int slots = TopBarSlots(width);
+            int gap = 8;
+            int cellWidth = Math.Max(220, (width - 36 - gap * (slots - 1)) / slots);
+            int start = Offset;
+            int end = Math.Min(count, start + slots);
+            int recentStart = Math.Max(0, count - card.Header.Recent);
+            for (int i = start; i < end; i++)
+                DrawTopRow(card.Rows[i], 18 + (i - start) * (cellWidth + gap), y, cellWidth, style, i >= recentStart);
+            if (count > slots)
+            {
+                Text($"{start + 1}–{end} / {count}", Muted, width - 190, y + 84, 86, 22, 11, 400, Align.Right);
+                Icon("\uE76B", width - 99, y + 80, 24, start > 0 ? Accent : Track, 10);
+                Icon("\uE76C", width - 69, y + 80, 24, end < count ? Accent : Track, 10);
+                if (start > 0) Add(HitKind.Previous, width - 101, y + 78, 26, 28);
+                if (end < count) Add(HitKind.Next, width - 71, y + 78, 26, 28);
+            }
+        }
+    }
+
+    static void DrawTopRow(CardLine row, int x, int y, int width, ProgressStyle style, bool recent)
+    {
+        Box(x, y, width, 102, 10, row.Current ? Accent : Muted, row.Current ? 24 : 12);
+        int left = x + 12;
+        Text(row.Current ? "当前 · " + row.Title : recent ? "最近 · " + row.Title : row.Title,
+            Ink, left, y + 8, width - 24, 22, 13, 700);
+        Text(row.Provider, Muted, left, y + 31, width - 24, 18, 11, 400);
+        Ring(left, y + 54, row.Context, Tone(row.Context), row.AnimateRing);
+        Text(row.Usage, Muted, left + 36, y + 53, Math.Max(100, width - 150), 22, 11);
+        Text(row.Rate, BandColor(row.Band), x + width - 112, y + 51, 100, 20, 14, 700, Align.Right);
+        if (row.Totals.Length > 0) Text(row.Totals, Muted, left, y + 78, width - 24, 17, 10);
+        Add(HitKind.Row, x, y, width, 102, row.Id);
     }
 
     public static string EffortLabel(string effort) => effort switch

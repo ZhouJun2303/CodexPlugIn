@@ -12,11 +12,13 @@ const MAX_PREFS_FILE_BYTES = 64 * 1024;
 const MAX_SNAPSHOT_FILE_BYTES = 1024 * 1024;
 const LOCK_STALE_MS = 10000;
 const LOCK_TIMEOUT_MS = 1000;
+const MONITOR_LAYOUTS = Object.freeze({ CARD: 'card', TOPBAR: 'topbar' });
 const DEFAULT_UI_PREFS = Object.freeze({
   showProgressBars: false,
   progressOpacity: 0.36,
   progressHeight: 4,
   expanded: true,
+  layout: 'card',
 });
 
 function finite(value, fallback = 0) {
@@ -53,12 +55,15 @@ function normalizePreferences(value) {
   const opacity = firstValue(source, ['progressOpacity', 'ProgressOpacity']);
   const height = firstValue(source, ['progressHeight', 'ProgressHeight']);
   const expanded = firstValue(source, ['expanded', 'Expanded']);
-  return {
+  const layoutValue = String(firstValue(source, ['layout', 'Layout']) || '').trim().toLowerCase();
+  const result = {
     showProgressBars: show === true || show === 'true' || show === 1,
     progressOpacity: clamp(opacity, 0.1, 1, DEFAULT_UI_PREFS.progressOpacity),
     progressHeight: Math.round(clamp(height, 2, 14, DEFAULT_UI_PREFS.progressHeight)),
     expanded: expanded === undefined ? true : !(expanded === false || expanded === 'false' || expanded === 0),
   };
+  if (layoutValue) result.layout = layoutValue === MONITOR_LAYOUTS.TOPBAR ? MONITOR_LAYOUTS.TOPBAR : MONITOR_LAYOUTS.CARD;
+  return result;
 }
 
 function readUiPrefs(file) {
@@ -129,16 +134,18 @@ function writeUiPrefs(file, patch = {}) {
     const opacity = firstValue(source, ['progressOpacity', 'ProgressOpacity']);
     const height = firstValue(source, ['progressHeight', 'ProgressHeight']);
     const expanded = firstValue(source, ['expanded', 'Expanded']);
+    const layout = firstValue(source, ['layout', 'Layout']);
     const merged = normalizePreferences({
       ...current,
       ...(show !== undefined ? { showProgressBars: show } : {}),
       ...(opacity !== undefined ? { progressOpacity: opacity } : {}),
       ...(height !== undefined ? { progressHeight: height } : {}),
       ...(expanded !== undefined ? { expanded } : {}),
+      ...(layout !== undefined ? { layout } : {}),
     });
     const output = { ...base };
     for (const key of ['showProgressBars', 'ShowProgressBars', 'progressOpacity', 'ProgressOpacity',
-      'progressHeight', 'ProgressHeight', 'expanded', 'Expanded']) delete output[key];
+      'progressHeight', 'ProgressHeight', 'expanded', 'Expanded', 'layout', 'Layout']) delete output[key];
     Object.assign(output, merged);
     for (const key of ['left', 'Left', 'top', 'Top']) {
       if (base[key] !== undefined) output[key] = base[key];
@@ -331,6 +338,7 @@ function createPublisher(options = {}) {
 module.exports = {
   VERSION,
   DEFAULT_UI_PREFS,
+  MONITOR_LAYOUTS,
   normalizePreferences,
   readUiPrefs,
   writeUiPrefs,

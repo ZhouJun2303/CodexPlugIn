@@ -71,9 +71,16 @@ sealed class SnapshotRow : Profile
 [JsonSerializable(typeof(SnapshotFile))]
 sealed partial class SnapshotJsonContext : JsonSerializerContext;
 
+enum MonitorLayout
+{
+    Card = 0,
+    TopBar = 1,
+}
+
 readonly record struct ProgressStyle(bool Show, double Opacity, int HeightPx, double Background, bool Expanded)
 {
     public static ProgressStyle Default { get; } = new(false, 0.36, 4, 0.96, true);
+    public MonitorLayout Layout { get; init; } = MonitorLayout.Card;
 
     public static ProgressStyle Clamp(bool show, double opacity, double height, double background, bool expanded)
         => new(show,

@@ -78,9 +78,16 @@ static class DataFiles
                 };
             }
             double Number(string key, double fallback) => TryNumber(root, key, out var n) ? n : fallback;
-            return ProgressStyle.Clamp(Flag("showProgressBars", false), Number("progressOpacity", defaults.Opacity),
+            var style = ProgressStyle.Clamp(Flag("showProgressBars", false), Number("progressOpacity", defaults.Opacity),
                 Number("progressHeight", defaults.HeightPx), Number("backgroundOpacity", defaults.Background),
                 Flag("expanded", true));
+            if (TryValue(root, "layout", out var layout))
+            {
+                string value = layout.ValueKind == JsonValueKind.String ? layout.GetString() ?? "" : layout.ToString();
+                style = style with { Layout = value.Equals("topbar", StringComparison.OrdinalIgnoreCase) || value == "1"
+                    ? MonitorLayout.TopBar : MonitorLayout.Card };
+            }
+            return style;
         }
         catch (IOException) { return ProgressStyle.Default; }
         catch (JsonException) { return ProgressStyle.Default; }
@@ -178,6 +185,7 @@ static class DataFiles
             writer.WriteNumber("progressHeight", style.HeightPx);
             writer.WriteNumber("backgroundOpacity", style.Background);
             writer.WriteBoolean("expanded", style.Expanded);
+            writer.WriteString("layout", style.Layout == MonitorLayout.TopBar ? "topbar" : "card");
             writer.WriteEndObject();
         }
         WriteAtomic(path, Encoding.UTF8.GetString(stream.ToArray()) + "\n");
@@ -188,7 +196,8 @@ static class DataFiles
         || name.Equals("progressOpacity", StringComparison.OrdinalIgnoreCase)
         || name.Equals("progressHeight", StringComparison.OrdinalIgnoreCase)
         || name.Equals("backgroundOpacity", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("expanded", StringComparison.OrdinalIgnoreCase);
+        || name.Equals("expanded", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("layout", StringComparison.OrdinalIgnoreCase);
 
     public static void WritePosition(string path, int left, int top)
     {

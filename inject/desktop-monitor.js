@@ -69,7 +69,12 @@ function windowVisible(wc) {
   try {
     if (!wc || wc.isDestroyed?.() || !/^app:\/\/-\//.test(wc.getURL())) return false;
     const owner = wc.getOwnerBrowserWindow?.();
-    return !!owner && !owner.isDestroyed?.() && owner.isVisible() && !owner.isMinimized();
+    if (!owner) {
+      // BrowserView-backed Codex windows may not expose an owner BrowserWindow.
+      // Their web contents are attached only while the app surface is alive.
+      return typeof wc.isVisible === 'function' ? wc.isVisible() : true;
+    }
+    return !owner.isDestroyed?.() && owner.isVisible() && !owner.isMinimized();
   } catch (_) { return false; }
 }
 

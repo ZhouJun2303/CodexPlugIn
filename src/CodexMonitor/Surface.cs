@@ -9,7 +9,7 @@ static unsafe partial class Surface
     const byte AcSrcAlpha = 1;
     static IntPtr _dc, _dib, _maskDc, _maskDib;
     static uint* _pixels, _mask;
-    static int _width, _height, _dpi = 96;
+    static int _width, _height, _maskWidth, _dpi = 96;
     static readonly Dictionary<(int Size, int Weight, bool Icon), IntPtr> Fonts = [];
     // Only the visible arcs change between snapshots. Keep the original background
     // for antialiased pixels so successive frames never accumulate opacity.
@@ -18,7 +18,7 @@ static unsafe partial class Surface
     public static bool HasAnimatedRings => RingPixels.Count != 0;
 
     public static void Present(IntPtr hwnd, Card card, ProgressStyle style, int dpi,
-        ref int width, ref int height, double elapsedMs = 0)
+        ref int width, ref int height, double elapsedMs = 0, int availableWidth = 0)
     {
         RingPixels.Clear();
         if (dpi != _dpi)
@@ -26,10 +26,13 @@ static unsafe partial class Surface
             ReleaseBuffers();
             _dpi = Math.Max(96, dpi);
         }
-        width = Scale(CardWidth);
-        height = Scale(Measure(card, style));
+        int logicalWidth = style.Layout == MonitorLayout.TopBar
+            ? Math.Max(CardWidth, availableWidth > 0 ? availableWidth * 96 / Math.Max(96, _dpi) : CardWidth)
+            : CardWidth;
+        width = Scale(logicalWidth);
+        height = Scale(Measure(card, style, logicalWidth));
         if (!Ensure(width, height)) return;
-        Draw(card, style);
+        Draw(card, style, logicalWidth);
         PaintRings(elapsedMs);
         PresentBuffer(hwnd);
     }
@@ -64,7 +67,7 @@ static unsafe partial class Surface
         Fonts.Clear();
         _dib = _dc = _maskDib = _maskDc = IntPtr.Zero;
         _pixels = _mask = null;
-        _width = _height = 0;
+        _width = _height = _maskWidth = 0;
     }
 
     static bool Ensure(int width, int height)
@@ -73,12 +76,20 @@ static unsafe partial class Surface
         if (_dc == IntPtr.Zero) _dc = CreateCompatibleDC(IntPtr.Zero);
         if (_maskDc == IntPtr.Zero) _maskDc = CreateCompatibleDC(IntPtr.Zero);
         if (_dc == IntPtr.Zero || _maskDc == IntPtr.Zero) return false;
-        if (_maskDib == IntPtr.Zero)
+        if (_maskDib == IntPtr.Zero || _maskWidth != width)
         {
+            if (_maskDib != IntPtr.Zero)
+            {
+                DeleteDC(_maskDc);
+                _maskDc = CreateCompatibleDC(IntPtr.Zero);
+                DeleteObject(_maskDib);
+                _maskDib = IntPtr.Zero;
+            }
             _maskDib = CreateBuffer(_maskDc, width, Scale(44), out var mask);
             if (_maskDib == IntPtr.Zero) return false;
             SelectObject(_maskDc, _maskDib);
             _mask = (uint*)mask;
+            _maskWidth = width;
             SetBkMode(_maskDc, 2);
             SetTextColor(_maskDc, 0);
         }

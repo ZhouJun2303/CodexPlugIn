@@ -111,6 +111,7 @@ static class Program
             SetProcessDpiAwarenessContext(new IntPtr(-4));
             _dpi = 96;
             if (!CreateCardWindow()) return 3;
+            _style = DataFiles.ReadProgress(DataFiles.PreferencesPath(_dataDir));
             PlaceInitial();
             if (CreateTrayWindow()) Tray.Add(_trayHwnd);
             Refresh(force: true);
@@ -249,7 +250,12 @@ static class Program
     {
         if (!_cardVisible || _card == null) { StopRings(); return; }
         int oldWidth = _width, oldHeight = _height;
-        Surface.Present(_hwnd, _card, _style, _dpi, ref _width, ref _height, RingClock.Elapsed.TotalMilliseconds);
+        var work = WorkArea(_hwnd);
+        int availableWidth = _style.Layout == MonitorLayout.TopBar ? Math.Max(1, work.Right - work.Left) : 0;
+        Surface.Present(_hwnd, _card, _style, _dpi, ref _width, ref _height,
+            RingClock.Elapsed.TotalMilliseconds, availableWidth);
+        if (_style.Layout == MonitorLayout.TopBar && _slider == Surface.HitKind.None)
+            SetWindowPos(_hwnd, HwndTopmost, work.Left, work.Top, _width, _height, SwpNoActivate);
         if (!Surface.HasAnimatedRings) StopRings();
         else if (!RingClock.IsRunning && SetTimer(_hwnd, RingTimer, RingFrameMs, IntPtr.Zero) != IntPtr.Zero)
             RingClock.Start();
@@ -319,6 +325,17 @@ static class Program
     {
         if (!GetWindowRect(_hwnd, out var rect)) return;
         DataFiles.SavePreferences(_dataDir, position: (rect.Left, rect.Top));
+    }
+
+    static void ResetPosition()
+    {
+        var work = WorkArea(_hwnd);
+        int width = Math.Max(1, _width);
+        int height = Math.Max(1, _height);
+        int x = Math.Max(work.Left, work.Right - width - Scale(20));
+        int y = Math.Max(work.Top, work.Bottom - height - Scale(20));
+        SetWindowPos(_hwnd, HwndTopmost, x, y, width, height, SwpNoActivate);
+        DataFiles.SavePreferences(_dataDir, position: (x, y));
     }
 
     static void Clamp()
@@ -419,6 +436,9 @@ static class Program
         string command = "", effort = "";
         switch (kind)
         {
+            case Surface.HitKind.Reset:
+                ResetPosition();
+                break;
             case Surface.HitKind.Settings: Surface.SettingsOpen = !Surface.SettingsOpen; break;
             case Surface.HitKind.Fold:
                 Surface.SettingsOpen = false;
