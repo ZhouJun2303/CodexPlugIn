@@ -13,6 +13,17 @@ const HOP_BY_HOP = new Set([
   'te', 'trailer', 'transfer-encoding', 'upgrade',
 ]);
 
+const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_JSON_REPAIR_BYTES = 8 * 1024 * 1024;
+const MAX_SSE_PENDING_CHARS = 4 * 1024 * 1024;
+const MAX_MESSAGE_TEXT_CHARS = 4 * 1024 * 1024;
+const MAX_TOTAL_TEXT_CHARS = 16 * 1024 * 1024;
+const MAX_SSE_MESSAGES = 512;
+const MAX_PRELUDE_EVENTS = 64;
+const MAX_OUTPUT_INDEX = 2048;
+const MAX_OBSERVER_LINE_CHARS = 1024 * 1024;
+const MAX_OBSERVER_EVENT_CHARS = 1024 * 1024;
+
 const DSML_BAR = '[｜|]{1,4}';
 const DSML_CALLS_RE = new RegExp(`<${DSML_BAR}\\s*DSML\\s*${DSML_BAR}\\s*calls>([\\s\\S]*?)<\\/${DSML_BAR}\\s*DSML\\s*${DSML_BAR}\\s*calls>`, 'gi');
 const DSML_OPEN_RE = new RegExp(`<${DSML_BAR}\\s*DSML\\s*${DSML_BAR}\\s*calls>`, 'i');
@@ -213,10 +224,40 @@ class SseRepair {
     this.maxOutputIndex = -1;
     this.sawDone = false;
     this.repaired = 0;
+    this.totalText = 0;
+    this.disabled = false;
+  }
+
+  _degrade(text) {
+    this._flushAbandoned();
+    const buffered = this.pending + (text || '');
+    this.pending = '';
+    this.disabled = true;
+    this.messages.clear();
+    if (buffered) this.write(buffered);
+  }
+
+  _flushAbandoned() {
+    for (const state of this.messages.values()) {
+      if (state.finalized || state.truncated) continue;
+      const remaining = state.fullText.slice(state.emittedLength);
+      if (remaining) this.emitText(state, state.lastDelta || {}, remaining);
+      this.flushPrelude(state);
+      state.pendingText = '';
+      state.fullText = '';
+      state.prelude = [];
+      state.truncated = true;
+    }
+    this.totalText = 0;
   }
 
   feed(text) {
     if (!text) return;
+    if (this.disabled) { this.write(text); return; }
+    if (this.pending.length + text.length > MAX_SSE_PENDING_CHARS) {
+      this._degrade(text);
+      return;
+    }
     let data = this.pending + text;
     this.pending = '';
     const trailingCR = data.endsWith('\r');
@@ -228,6 +269,7 @@ class SseRepair {
       data = data.slice(idx + 2);
       this.handleBlock(block);
     }
+    if (this.disabled) { if (data) this.write(data); return; }
     this.pending = data + (trailingCR ? '\r' : '');
   }
 
@@ -262,12 +304,15 @@ class SseRepair {
     if (!id) return null;
     let state = this.messages.get(id);
     if (!state) {
+      if (this.messages.size >= MAX_SSE_MESSAGES) return null;
       state = { id, outputIndex: data && data.output_index, fullText: '', pendingText: '',
         emittedLength: 0, prelude: [], preludeEmitted: false, suspicious: false,
-        finalized: false, conversion: null, toolsEmitted: false, lastDelta: null };
+        finalized: false, conversion: null, toolsEmitted: false, lastDelta: null, truncated: false };
       this.messages.set(id, state);
     }
-    if (typeof data?.output_index === 'number') state.outputIndex = data.output_index;
+    if (typeof data?.output_index === 'number' && Number.isFinite(data.output_index)) {
+      state.outputIndex = Math.max(0, Math.min(MAX_OUTPUT_INDEX, Math.floor(data.output_index)));
+    }
     return state;
   }
 
@@ -294,8 +339,18 @@ class SseRepair {
     if (!state) { this.emit('response.output_text.delta', data); return; }
     const delta = typeof data.delta === 'string' ? data.delta : '';
     state.lastDelta = data;
+    if (state.truncated || this.totalText > MAX_TOTAL_TEXT_CHARS) {
+      if (this.totalText > MAX_TOTAL_TEXT_CHARS) this._abandonAllText();
+      this.emitText(state, data, delta);
+      return;
+    }
     state.fullText += delta;
     state.pendingText += delta;
+    this.totalText += delta.length;
+    if (state.fullText.length > MAX_MESSAGE_TEXT_CHARS || this.totalText > MAX_TOTAL_TEXT_CHARS) {
+      this._abandonAllText();
+      return;
+    }
     if (state.suspicious) return;
 
     while (state.pendingText) {
@@ -334,8 +389,28 @@ class SseRepair {
     }
   }
 
+  _abandonAllText() {
+    for (const state of this.messages.values()) {
+      if (state.finalized || state.truncated) continue;
+      if (state.pendingText) {
+        this.emitText(state, state.lastDelta || {}, state.pendingText);
+        state.pendingText = '';
+      }
+      state.fullText = '';
+      state.truncated = true;
+      state.prelude = [];
+      state.preludeEmitted = true;
+    }
+    this.totalText = 0;
+  }
+
   finalizeState(state, text, template) {
     if (!state || state.finalized) return state && state.conversion;
+    if (state.truncated) {
+      state.pendingText = '';
+      state.finalized = true;
+      return null;
+    }
     if (typeof text === 'string' && text) state.fullText = text;
     const parsed = parseTerminalDsmlMessage(state.fullText, this.tools);
     if (parsed) {
@@ -395,15 +470,21 @@ class SseRepair {
   }
 
   handleEvent(type, data) {
-    if (typeof data.output_index === 'number') this.maxOutputIndex = Math.max(this.maxOutputIndex, data.output_index);
+    if (typeof data.output_index === 'number' && Number.isFinite(data.output_index)) {
+      this.maxOutputIndex = Math.max(this.maxOutputIndex,
+        Math.max(0, Math.min(MAX_OUTPUT_INDEX, Math.floor(data.output_index))));
+    }
     if (type === 'response.output_item.added' && data.item?.type === 'message' && data.item.id) {
       const state = this.stateFor(data.item.id, data);
+      if (!state) { this.emit(type, data); return; }
+      if (state.prelude.length >= MAX_PRELUDE_EVENTS) this.flushPrelude(state);
       state.prelude.push({ type, data });
       return;
     }
     if (type === 'response.content_part.added' && data.part?.type === 'output_text' && data.item_id) {
       const state = this.stateFor(data.item_id, data);
-      if (state.preludeEmitted) this.emit(type, data);
+      if (!state) { this.emit(type, data); return; }
+      if (state.preludeEmitted || state.prelude.length >= MAX_PRELUDE_EVENTS) this.emit(type, data);
       else state.prelude.push({ type, data });
       return;
     }
@@ -439,6 +520,11 @@ class SseRepair {
   }
 
   finish() {
+    if (this.disabled) {
+      this.pending = '';
+      this.messages.clear();
+      return;
+    }
     if (this.pending.trim()) {
       const rest = this.pending;
       this.pending = '';
@@ -452,7 +538,16 @@ class SseRepair {
     } catch (e) {
       this.log('deepseek stream repair failed', e.message);
     }
+    this.messages.clear();
+    this.totalText = 0;
     if (this.sawDone) this.write('data: [DONE]\n\n');
+  }
+
+  dispose() {
+    this.pending = '';
+    this.disabled = true;
+    this.messages.clear();
+    this.totalText = 0;
   }
 }
 
@@ -749,14 +844,20 @@ class ResponseUsageObserver {
     this.chunks = [];
     this.pending = '';
     this.data = [];
+    this.dataChars = 0;
+    this.droppingEvent = false;
+    this.skippingLine = false;
     this.eventName = '';
     this.terminal = false;
+    this.failed = false;
     this.decoder = isSse ? new StringDecoder('utf8') : null;
   }
 
   _event() {
     const eventName = this.eventName;
     this.eventName = '';
+    this.droppingEvent = false;
+    this.dataChars = 0;
     if (!this.data.length || this.terminal) { this.data = []; return; }
     const text = this.data.join('\n');
     this.data = [];
@@ -777,13 +878,24 @@ class ResponseUsageObserver {
       this.estimated += estimatedOutputTokens(data.delta);
       if (this.onProgress && this.estimated > 0) this.onProgress(this.estimated);
     }
-    // Some relays send placeholder usage in response.created.
-    this.tokens = outputTokensFrom(data) ?? this.tokens;
-    this.terminal = this.tokens !== null &&
-      (type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed');
+    const terminal = type === 'response.completed' || type === 'response.incomplete' ||
+      type === 'response.failed';
+    // response.created may contain a placeholder usage object. It is not a
+    // completed sample and must not replace an authoritative terminal usage.
+    if (terminal) {
+      this.failed = type === 'response.failed';
+      this.tokens = outputTokensFrom(data);
+      this.terminal = this.tokens !== null && !this.failed;
+    }
   }
 
   _text(text, final) {
+    if (this.skippingLine) {
+      const nl = text.indexOf('\n');
+      if (nl < 0) return;
+      text = text.slice(nl + 1);
+      this.skippingLine = false;
+    }
     this.pending += text;
     let newline;
     while ((newline = this.pending.indexOf('\n')) >= 0) {
@@ -791,12 +903,31 @@ class ResponseUsageObserver {
       this.pending = this.pending.slice(newline + 1);
       if (line.endsWith('\r')) line = line.slice(0, -1);
       if (!line) this._event();
-      else if (line.startsWith('event:')) this.eventName = line.slice(6).trim();
-      else if (line.startsWith('data:')) this.data.push(line.slice(5).replace(/^ /, ''));
+      else if (this.droppingEvent) { /* ignore oversized event payload */ }
+      else if (line.startsWith('event:')) this.eventName = line.slice(6).trim().slice(0, 256);
+      else if (line.startsWith('data:')) {
+        const value = line.slice(5).replace(/^ /, '');
+        if (this.dataChars + value.length > MAX_OBSERVER_EVENT_CHARS) {
+          this.data = [];
+          this.dataChars = 0;
+          this.droppingEvent = true;
+        } else {
+          this.data.push(value);
+          this.dataChars += value.length;
+        }
+      }
+    }
+    if (this.pending.length > MAX_OBSERVER_LINE_CHARS) {
+      this.pending = '';
+      this.skippingLine = true;
     }
     if (final) {
-      if (this.pending.startsWith('data:')) this.data.push(this.pending.slice(5).replace(/^ /, ''));
+      if (this.pending.startsWith('data:') && !this.droppingEvent) {
+        const value = this.pending.slice(5).replace(/^ /, '');
+        if (this.dataChars + value.length <= MAX_OBSERVER_EVENT_CHARS) this.data.push(value);
+      }
       this.pending = '';
+      this.skippingLine = false;
       this._event();
     }
   }
@@ -806,9 +937,11 @@ class ResponseUsageObserver {
       this._text(this.decoder.write(chunk), false);
       return;
     }
-    this.size += chunk.length;
-    if (this.size <= 8 * 1024 * 1024) this.chunks.push(chunk);
-    else this.chunks = [];
+    if (this.size <= MAX_JSON_REPAIR_BYTES) {
+      this.size += chunk.length;
+      if (this.size <= MAX_JSON_REPAIR_BYTES) this.chunks.push(chunk);
+      else { this.chunks = []; this.size = MAX_JSON_REPAIR_BYTES + 1; }
+    }
   }
 
   finish() {
@@ -816,6 +949,10 @@ class ResponseUsageObserver {
     else if (this.chunks.length) {
       try { this.tokens = outputTokensFrom(JSON.parse(Buffer.concat(this.chunks).toString('utf8'))); } catch (_) { /* ignore */ }
     }
+    this.chunks = [];
+    this.pending = '';
+    this.data = [];
+    this.decoder = null;
     return this.tokens;
   }
 }
@@ -934,7 +1071,7 @@ function createGateway(options) {
     let requestTools = new Map();
     let routedModel = provider.model || '';
     let routedEffort = provider.reasoningEffort || '';
-    let repairMode = reasoningPolicy.isDeepSeekProvider(route.provider, provider.model);
+    let repairMode = reasoningPolicy.isDeepSeekProvider(provider);
     let reviewRequest = !!route.review;
     let inFlightEntry = null;
     const notify = (callback, value) => {
@@ -990,35 +1127,46 @@ function createGateway(options) {
         const contentType = String(outHeaders['content-type'] || '').toLowerCase();
         const isSse = contentType.includes('text/event-stream');
         const isJson = contentType.includes('application/json');
-        const firstToken = isSse && onFirstToken ? () => notify(onFirstToken, {
-          threadId, requestId, firstTokenMs: Math.round(performance.now() - startClock),
-        }) : null;
+        let firstTokenReported = false;
+        const firstToken = isSse && onFirstToken ? () => {
+          firstTokenReported = true;
+          notify(onFirstToken, {
+            threadId, requestId, firstTokenMs: Math.round(performance.now() - startClock),
+          });
+        } : null;
         const trackProgress = !!(isSse && measure && statusCode === 200 && onRequestProgress && onRequestMetric);
         let lastProgressAt = 0;
         let reportedProgress = false;
+        let metricSettled = false;
         const progress = trackProgress ? (tokens) => {
-          const now = Date.now();
-          if (reportedProgress && now - lastProgressAt < 250) return;
-          lastProgressAt = now;
+          const nowClock = performance.now();
+          if (reportedProgress && nowClock - lastProgressAt < 250) return;
+          lastProgressAt = nowClock;
           reportedProgress = true;
+          const elapsedMs = Math.max(1, nowClock - startClock);
           notify(onRequestProgress, { threadId, turnId, providerId, requestId, started: upstreamStarted,
-            ended: Math.max(now, upstreamStarted + 1), tokens, provisional: true });
+            ended: Math.max(Date.now(), upstreamStarted), elapsedMs, tokens, provisional: true });
         } : null;
         const clearProgress = () => {
-          if (!reportedProgress) return;
+          if (metricSettled) return;
+          metricSettled = true;
+          if (!reportedProgress && !firstTokenReported) return;
           reportedProgress = false;
-          notify(onRequestProgress, { threadId, requestId, cancelled: true });
+          firstTokenReported = false;
+          notify(onRequestProgress, { threadId, turnId, providerId, requestId, cancelled: true });
         };
         let usage = measure && statusCode === 200 && (isSse || isJson) && (onRequestMetric || firstToken || progress)
           ? new ResponseUsageObserver(isSse, firstToken, progress) : null;
         const reportMetric = () => {
           if (!usage) return;
+          const failed = usage.failed;
           const outputTokens = usage.finish();
           usage = null;
-          if (outputTokens === null) { clearProgress(); return; }
+          if (failed || outputTokens === null) { clearProgress(); return; }
+          metricSettled = true;
           reportedProgress = false;
           notify(onRequestMetric, { threadId, turnId, providerId, requestId, started: upstreamStarted,
-            ended: Math.max(Date.now(), upstreamStarted + 1), outputTokens });
+            ended: Math.max(Date.now(), upstreamStarted), elapsedMs: Math.max(1, performance.now() - startClock), outputTokens });
         };
         const dropMetric = () => {
           usage = null;
@@ -1061,6 +1209,7 @@ function createGateway(options) {
           });
           const decoder = new StringDecoder('utf8');
           res.on('drain', () => upstreamRes.resume());
+          res.once('close', () => repair.dispose());
           upstreamRes.on('data', (chunk) => { observe(chunk); repair.feed(decoder.write(chunk)); });
           upstreamRes.on('end', () => {
             reportMetric();
@@ -1081,25 +1230,54 @@ function createGateway(options) {
         }
         if (canRepair && isJson && !isSse) {
           const chunks = [];
-          upstreamRes.on('data', (chunk) => { observe(chunk); chunks.push(chunk); });
+          let size = 0;
+          let streaming = false;
+          res.on('drain', () => { if (streaming) upstreamRes.resume(); });
+          res.once('close', () => { chunks.length = 0; });
+          upstreamRes.on('data', (chunk) => {
+            observe(chunk);
+            if (streaming) {
+              if (!res.write(chunk)) upstreamRes.pause();
+              return;
+            }
+            if (size + chunk.length > MAX_JSON_REPAIR_BYTES) {
+              streaming = true;
+              const buffered = chunks.concat([chunk]);
+              chunks.length = 0;
+              if (!startHeaders()) return;
+              for (const item of buffered) {
+                if (res.destroyed) break;
+                if (!res.write(item)) upstreamRes.pause();
+              }
+              return;
+            }
+            size += chunk.length;
+            chunks.push(chunk);
+          });
           upstreamRes.on('end', () => {
             reportMetric();
-            let body = Buffer.concat(chunks);
-            try {
-              const fixed = repairJsonResponse(body, requestTools);
-              if (fixed) {
-                body = fixed;
-                log(`gateway deepseek tool-call repair thread=${threadId || '-'} provider=${providerId} json`);
+            if (!streaming) {
+              let body = Buffer.concat(chunks);
+              chunks.length = 0;
+              try {
+                const fixed = repairJsonResponse(body, requestTools);
+                if (fixed) {
+                  body = fixed;
+                  log(`gateway deepseek tool-call repair thread=${threadId || '-'} provider=${providerId} json`);
+                }
+              } catch (e) {
+                log('gateway deepseek json repair failed', e.message);
               }
-            } catch (e) {
-              log('gateway deepseek json repair failed', e.message);
+              outHeaders['content-length'] = String(body.length);
+              if (!startHeaders()) return;
+              try { res.end(body); } catch (_) { /* ignore */ }
+            } else {
+              try { res.end(); } catch (_) { /* ignore */ }
             }
-            outHeaders['content-length'] = String(body.length);
-            if (!startHeaders()) return;
-            try { res.end(body); } catch (_) { /* ignore */ }
             log(`gateway ${req.method} ${suffix} thread=${threadId || '-'} provider=${providerId} status=${statusCode} ${Date.now() - started}ms`);
           });
           upstreamRes.on('error', (err) => {
+            chunks.length = 0;
             dropMetric();
             log(`gateway response error thread=${threadId || '-'} provider=${providerId}: ${err.message}`);
             try { res.destroy(err); } catch (_) { /* ignore */ }
@@ -1146,10 +1324,30 @@ function createGateway(options) {
     log(`gateway >> ${req.method} ${suffix} thread=${threadId || '-'} provider=${providerId} upstream=${upstream.protocol}//${upstream.host}${fullPath}`);
     if (rewriteBody) {
       const chunks = [];
-      req.on('data', (chunk) => chunks.push(chunk));
+      let size = 0;
+      let tooLarge = false;
+      let ended = false;
+      const clearBody = () => { chunks.length = 0; size = 0; };
+      res.once('close', () => { if (!ended) clearBody(); });
+      req.on('data', (chunk) => {
+        if (tooLarge) return;
+        if (size + chunk.length > MAX_REQUEST_BODY_BYTES) {
+          tooLarge = true;
+          clearBody();
+          return;
+        }
+        size += chunk.length;
+        chunks.push(chunk);
+      });
       req.on('end', () => {
-        if (res.destroyed) return;
+        ended = true;
+        if (res.destroyed) { clearBody(); return; }
+        if (tooLarge) {
+          sendJson(res, 413, { error: { message: '请求体超过网关处理上限', type: 'codex_plugin_error' } });
+          return;
+        }
         const original = Buffer.concat(chunks);
+        clearBody();
         let parsed, rewritten;
         try { parsed = JSON.parse(original.toString('utf8')); } catch (_) { /* forward unmodified */ }
         if (isPlainObject(parsed)) {
@@ -1159,8 +1357,7 @@ function createGateway(options) {
             requestMeta.reasoningEffort = route.metadata.reasoningEffort;
           }
           const effectiveModel = provider.model || requestMeta.model;
-          repairMode = reasoningPolicy.isDeepSeekProvider(route.provider, requestMeta.model) ||
-            reasoningPolicy.isDeepSeekProvider(provider, effectiveModel);
+          repairMode = reasoningPolicy.isDeepSeekProvider(provider, effectiveModel);
           const review = reasoningPolicy.isReviewRequest(route, headers, parsed);
           reviewRequest = review;
           if (review && inFlightEntry) inFlightEntry.background = true;
@@ -1177,7 +1374,7 @@ function createGateway(options) {
             }
             effectiveEffort = reasoningPolicy.chooseDeepSeekEffort({
               requested: requestMeta.reasoningEffort,
-              model: requestMeta.model || effectiveModel,
+              model: effectiveModel,
               manual,
               review,
               fallback: provider.reasoningEffort,
@@ -1193,7 +1390,7 @@ function createGateway(options) {
         if (!openUpstream()) return;
         upstreamReq.end(body);
       });
-      req.on('error', () => { if (upstreamReq) { try { upstreamReq.destroy(); } catch (_) { /* ignore */ } } });
+      req.on('error', () => { clearBody(); if (upstreamReq) { try { upstreamReq.destroy(); } catch (_) { /* ignore */ } } });
       return;
     }
     if (!openUpstream()) return;

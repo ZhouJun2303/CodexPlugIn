@@ -8,8 +8,10 @@ sealed class SnapshotFile
     public int Version { get; set; }
     public long UpdatedAt { get; set; }
     public string? CurrentThreadId { get; set; }
-    public int RunningCount { get; set; }
-    public double TotalRate { get; set; }
+    public int? RunningCount { get; set; }
+    public double? TotalRate { get; set; }
+    public bool? TotalSampled { get; set; }
+    public bool? TotalProvisional { get; set; }
     public List<SnapshotRow>? Rows { get; set; }
     public HudState? Hud { get; set; }
 }
@@ -71,9 +73,16 @@ sealed class SnapshotRow : Profile
 [JsonSerializable(typeof(SnapshotFile))]
 sealed partial class SnapshotJsonContext : JsonSerializerContext;
 
+enum MonitorLayout
+{
+    Card = 0,
+    TopBar = 1,
+}
+
 readonly record struct ProgressStyle(bool Show, double Opacity, int HeightPx, double Background, bool Expanded)
 {
     public static ProgressStyle Default { get; } = new(false, 0.36, 4, 0.96, true);
+    public MonitorLayout Layout { get; init; } = MonitorLayout.Card;
 
     public static ProgressStyle Clamp(bool show, double opacity, double height, double background, bool expanded)
         => new(show,
@@ -85,7 +94,7 @@ readonly record struct ProgressStyle(bool Show, double Opacity, int HeightPx, do
 readonly record struct CardHeader(string Rate, string Count, string ThreadId, string Provider, string Draft,
     bool Dark, string Effort, string EffortNote, bool Stale, int Recent);
 
-readonly record struct CardLine(string Id, string Title, string Provider, bool Current, double Context,
+readonly record struct CardLine(string Id, string Title, string Provider, bool Current, bool AnimateRing, double Context,
     string Usage, string Rate, string Average, int Band, string Latency, string Totals, string Profile,
     double Mean, double[] Trend, double[] FirstTokens)
 {
@@ -161,6 +170,14 @@ sealed record Card(CardHeader Header, List<CardLine> Rows)
             lines.Add(RowLine(row, false, null, stale));
             recent++;
         }
+        // Rows may be capped, with the current idle conversation occupying a slot.
+        if (!stale && snap?.RunningCount is >= 0 && snap.TotalRate is >= 0 && double.IsFinite(snap.TotalRate.Value))
+        {
+            count = snap.RunningCount.Value;
+            total = snap.TotalRate.Value;
+            sampled = count > 0 && (snap.TotalSampled ?? (sampled || total > 0));
+            provisional = snap.TotalProvisional ?? provisional;
+        }
         string rate = sampled ? FormatRate(total, provisional) : count == 0 ? "—" : "…";
         string status = stale && snap != null ? "非实时" : count + " 个生成中";
         string draft = id.Length == 0 ? ProfileText(profile) : "";
@@ -190,7 +207,8 @@ sealed record Card(CardHeader Header, List<CardLine> Rows)
         if (row.TotalMs is >= 0) totals += (totals.Length == 0 ? "" : "    ") + "总耗时 " + FormatDuration(row.TotalMs.Value);
         var latency = Series(row.FirstTokenTrend, 32);
         if (latency.Length == 0 && row.FirstTokenMs is >= 0) latency = [row.FirstTokenMs.Value];
-        return new CardLine(row.Id!, title, row.Provider ?? "", current, ContextPercent(row), usage, rate,
+        return new CardLine(row.Id!, title, row.Provider ?? "", current, running && row.CompletedAt is not > 0,
+            ContextPercent(row), usage, rate,
             running ? avg : row.Avg > 0 ? status : "", band, FirstTokenText(row), totals,
             ProfileText(profile ?? row), row.Avg, Series(row.Trend, 48), latency);
     }

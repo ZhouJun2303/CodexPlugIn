@@ -14,7 +14,8 @@
     unknown: { symbol: '', label: '' }
   };
   var icons = {
-    settings: 'M10 2h4l.6 2.6 1.8 1L19 5l2 3.5-1.9 1.9v3.2l1.9 1.9-2 3.5-2.6-.6-1.8 1L14 22h-4l-.6-2.6-1.8-1L5 19l-2-3.5 1.9-1.9v-3.2L3 8.5 5 5l2.6.6 1.8-1L10 2ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0Z',
+    settings: 'M10 2h4l.6 2.6 1.8 1L19 5l2 3.5-1.9 1.9v3.2l1.9 1.9-2 3.5-2.6-.6-1.8 1L14 22h-4l-.6-2.6-1.8-1L5 19l-2-3.5 1.9-1.9v-3.2L3 8.5 5 5l2.6.6 1.8-1L10 2ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0Z',
+    refresh: 'M20 10a8 8 0 1 0-.8 6M20 4v6h-6',
     chevron: 'M6 9l6 6 6-6',
     layers: 'M12 3 2 8l10 5 10-5zM2 12l10 5 10-5M2 16l10 5 10-5',
     arrow: 'M4 12h15m-6-6 6 6-6 6',
@@ -446,8 +447,8 @@
     };
     if (st.threadId) rows += speedRow(st, Object.assign({ id: st.threadId }, st.speed || {}), rowOpts);
     else if (!st.pending) rows += '<div class="cp-draft-profile">' +
-      requestProfileHtml(opts.currentProfile || currentProfile(st, opts.picker), true) +
-      threadProviderHtml(st, '') + '</div>';
+      (opts.draftProviderHtml ? opts.draftProviderHtml(st, opts.currentProfile || currentProfile(st, opts.picker)) :
+        requestProfileHtml(opts.currentProfile || currentProfile(st, opts.picker), true) + threadProviderHtml(st, '')) + '</div>';
     var active = st.activeThreads || [];
     for (var i = 0; i < active.length; i++) {
       if (active[i].id !== st.threadId) rows += speedRow(st, Object.assign({ running: true }, active[i]), rowOpts);
@@ -503,6 +504,11 @@
       icon('settings', 17) + '</button>';
   }
 
+  function resetPositionButton() {
+    return '<button class="cp-close" data-cp-action="reset-hud-position" title="重置内置悬浮位置" aria-label="重置内置悬浮位置">' +
+      icon('refresh', 17) + '</button>';
+  }
+
   function hudParts(st, options) {
     var opts = options || {};
     if (!st) return { live: '', controls: '' };
@@ -510,7 +516,7 @@
     if (st.pendingProviderId) name += ' · 待切换 ' + providerNameOf(st, st.pendingProviderId);
     if (st.pending) name = st.selectionError || '正在识别对话…';
     var controls = '';
-    var html = '<div class="hud-head" title="拖动可移动">' + totalHtml(st, opts) + settingsButton() +
+    var html = '<div class="hud-head" title="拖动可移动，点击刷新图标可重置到右下角">' + totalHtml(st, opts) + resetPositionButton() + settingsButton() +
       '<button class="cp-close" data-cp-action="fold" aria-expanded="' + !opts.folded +
       '" aria-label="' + (opts.folded ? '展开对话' : '收起对话') + '">' + icon('chevron', 15) + '</button></div>';
     if (!opts.folded) {
@@ -532,7 +538,7 @@
   }
 
   return {
-    settingsButton: settingsButton, hudParts: hudParts,
+    settingsButton: settingsButton, resetPositionButton: resetPositionButton, hudParts: hudParts,
     esc: esc, fmtRate: fmtRate, fmtInt: fmtInt, fmtDuration: fmtDuration, fmtTokens: fmtTokens,
     shortId: shortId, speedBand: speedBand, contextTone: contextTone, knownContext: knownContext,
     contextPercent: contextPercent, findProvider: findProvider, providerNameOf: providerNameOf,

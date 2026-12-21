@@ -9,8 +9,10 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>CodexMonitor</AssemblyName>
     <RootNamespace>CodexMonitor</RootNamespace>
-    <Version>2.0.2</Version>
+    <Version>2.0.3</Version>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <RuntimeFrameworkVersion>9.0.23</RuntimeFrameworkVersion>
+    <SelfContained>true</SelfContained>
     <PublishAot>true</PublishAot>
     <InvariantGlobalization>true</InvariantGlobalization>
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
@@ -21,5 +23,10 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>..\CodexPlugIn.App\Assets\app.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <KnownILCompilerPack Update="Microsoft.DotNet.ILCompiler"
+                         ILCompilerPackVersion="$(RuntimeFrameworkVersion)" />
+  </ItemGroup>
 
 </Project>

@@ -49,7 +49,8 @@ function installUiHooks(options) {
           if (typeof drained.threadId === 'string') entry.threadId = drained.threadId;
           entry.pending = !!drained.pending;
           if (!trusted(wc)) return;
-          onDrain(drained, entry);
+          await onDrain(drained, entry);
+          if (!attached.has(entry.id) || wc.isDestroyed()) return;
         }
         if (!drained || !trusted(wc)) return;
         const state = buildState(entry);

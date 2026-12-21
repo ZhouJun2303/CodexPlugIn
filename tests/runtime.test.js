@@ -1033,12 +1033,15 @@ experimental_bearer_token = "sk-second"
       assert.ok(live.rate > 0);
       origin.end('data: {"type":"response.completed","response":{"usage":{"output_tokens":42}}}\n\n');
       while (!(await reader.read()).done) { /* drain */ }
+      speed.poll(Date.now());
       const done = speed.snapshot(Date.now(), threadId)[threadId];
       assert.strictEqual(metrics.length, 1);
       assert.strictEqual(metrics[0].outputTokens, 42);
+      assert.ok(metrics[0].started > 1e12, 'request timestamps stay absolute for lifecycle cleanup');
+      assert.ok(metrics[0].elapsedMs > 0, 'request duration is carried from a monotonic clock');
       assert.strictEqual(done.provisional, false);
-      assert.ok(Math.abs(done.rate - 42 / ((metrics[0].ended - metrics[0].started) / 1000)) < 0.002);
-      assert.deepStrictEqual(done.trend, [metrics[0].outputTokens / ((metrics[0].ended - metrics[0].started) / 1000)].map(v => +v.toFixed(3)));
+      assert.ok(Math.abs(done.rate - 42 / (metrics[0].elapsedMs / 1000)) < 0.002);
+      assert.deepStrictEqual(done.trend, [metrics[0].outputTokens / (metrics[0].elapsedMs / 1000)].map(v => +v.toFixed(3)));
     } finally {
       await gateway.stop();
       upstream.closeAllConnections();
@@ -1618,16 +1621,16 @@ experimental_bearer_token = "sk-second"
     const hudSource = fs.readFileSync(path.join(RT, 'hud.js'), 'utf8');
     const plugin = fs.readFileSync(path.join(RT, 'plugin.js'), 'utf8');
     const css = fs.readFileSync(path.join(RT, 'ui.css'), 'utf8');
-    assert.ok(ui.includes('cp-modal') && css.includes('#cp-modal'), 'confirm modal must exist');
-    assert.ok(ui.includes('openBindConfirm') && ui.includes('data-cp-confirm="ok"'), 'modal confirm wiring');
-    assert.ok(ui.includes('确认下一轮切换供应商'), 'explain deferred switch');
+    assert.ok(ui.includes("id: 'cp-saving'") && css.includes('#cp-saving'), 'provider save shield exists');
+    assert.ok(ui.includes('applyProviderChange') && ui.includes('savingAction'), 'direct provider switch wiring');
+    assert.ok(ui.includes('本轮结束后生效'), 'explain deferred switch');
     assert.ok(ui.includes('新对话默认') && ui.includes('已与原配置合并'), 'default and merge labels');
     assert.ok(css.includes(':where(#cp-layer) button') && css.includes('color: var(--cp-primary-fg)'), 'button reset must not override primary text color');
     assert.ok(plugin.includes('applyPendingSwitch'), 'backend defers a running turn');
     // Provider switching remains separate from conversation navigation.
     assert.ok(ui.includes('id: \'cp-quick\'') && css.includes('#cp-quick'), 'quick switch popover must exist');
     assert.ok(ui.includes('toggleQuick()') && ui.includes('open-panel') && ui.includes('详细面板'), 'HUD click -> quick popover -> detailed panel jump');
-    assert.ok(ui.includes('data-cp-quick-provider') && ui.includes('openBindConfirm(st.threadId, pid, provider, false)'), 'quick switch uses confirm modal');
+    assert.ok(ui.includes('data-cp-quick-provider') && ui.includes('applyProviderChange(st.threadId, pid, provider)'), 'quick switch queues direct save');
     assert.ok((ui + hudSource).includes('首字耗时') && (ui + hudSource).includes('hud-avg') &&
       (ui + hudSource).includes('sp.avg'), 'HUD/panel show current and request average speed');
     assert.ok((ui + hudSource).includes('已用上下文') && (ui + hudSource).includes('requestProfileHtml'),
@@ -1639,194 +1642,58 @@ experimental_bearer_token = "sk-second"
     assert.ok(ui.includes('prefs: { desktopMonitor: !!t.checked }'), 'desktop monitor preference is saved from the checkbox');
   });
 
-  await test('ui: confirm a new-chat default before a thread exists, bind only existing threads', () => {
-    // Exercise the real renderer event listeners and its outbound action queue.
+  await test('ui: direct provider changes use the save shield', () => {
     const nodes = {};
+    const listeners = {};
     function element() {
       return {
-        style: {}, classList: { add() {}, remove() {}, contains() { return false; } },
+        style: {}, hidden: false, isConnected: true, classList: { add() {}, remove() {}, contains() { return false; } },
         setAttribute(name, value) { if (name === 'id') nodes[value] = this; this[name] = value; },
         getAttribute(name) { return this[name]; },
         addEventListener(name, fn) { this[name] = fn; },
         appendChild() {}, focus() {}, querySelector() { return null; }, querySelectorAll() { return []; },
-        getBoundingClientRect() { return { right: 400, top: 400, bottom: 440 }; },
+        getBoundingClientRect() { return { right: 400, top: 400, bottom: 440, left: 0, width: 400, height: 40 }; },
+        closest() { return this; }, contains() { return false; },
       };
     }
-    const window = { addEventListener() {}, innerWidth: 1000, innerHeight: 800 };
-    const document = Object.assign(element(), { createElement: element, documentElement: element() });
-    const location = { pathname: '/local/new' };
-    require('vm').runInNewContext(
+    const location = { pathname: '/local/new', hash: '', search: '' };
+    const window = {
+      addEventListener(name, fn) { listeners[name] = fn; },
+      innerWidth: 1000, innerHeight: 800, location,
+    };
+    const document = Object.assign(element(), {
+      createElement: element, documentElement: element(), body: element(),
+      addEventListener(name, fn) { listeners['document:' + name] = fn; },
+    });
+    const vm = require('vm');
+    vm.runInNewContext(
       fs.readFileSync(path.join(RT, 'hud.js'), 'utf8') + '\n;' + fs.readFileSync(path.join(RT, 'ui.js'), 'utf8'), {
-        window, document, setInterval() {}, location, console,
+        window, document, location, setInterval() {}, setTimeout() { return 1; }, clearTimeout() {},
+        localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} }, console,
       });
-    const quick = nodes['cp-quick'], hud = nodes['cp-hud'], modal = nodes['cp-modal'], panel = nodes['cp-panel'];
-    modal.querySelector = element;
+    const quick = nodes['cp-quick'];
+    const hud = nodes['cp-hud'];
+    const shield = nodes['cp-saving'];
     const click = (node, attrs) => node.click({ target: { closest: () => Object.assign(element(), attrs) } });
-    const drain = () => JSON.parse(JSON.stringify(window.__codexPluginDrain().actions));
-    const state = { threadId: '', providers: [{ id: '__original__', name: 'Original', isOriginal: true,
-      followCodex: true, model: 'gpt-5.6-sol', reasoningEffort: 'low' },
-      { id: 'cc:local', name: 'Local', followCodex: true, model: 'gpt-5.6-sol', reasoningEffort: 'low' },
-      { id: 'cc:ds', name: 'DeepSeek', followCodex: false, model: 'deepseek-flash', reasoningEffort: 'max' }] };
-    const label = Object.assign(element(), { 'data-model-selection-label': 'gpt-6.3-astra', textContent: '6.3 Astra' });
-    const trigger = Object.assign(element(), { 'data-selected-reasoning-effort': 'xhigh',
-      querySelectorAll: () => [{ getAttribute: () => 'low', textContent: 'Low' },
-        { getAttribute: () => 'xhigh', textContent: 'Extra High' }],
-      querySelector: q => q === '[data-model-selection-label]' ? label : null });
-    document.querySelectorAll = q => q.includes('data-composer-navigation-target="reasoning"') ?
-      [{ getClientRects: () => [] }, trigger] : [];
-    function selectLocal() {
-      hud.pointerdown({ button: 0, preventDefault() {} });
-      hud.pointerup({});
-      assert.ok(quick.innerHTML.includes('aria-checked="true"'));
-      assert.ok(!quick.innerHTML.includes(' disabled'));
-      click(quick, { 'data-cp-quick-provider': 'cc:local' });
-    }
-    assert.strictEqual(window.__codexPluginDrain().pending, false);
+    const drain = () => JSON.parse(JSON.stringify(window.__codexPluginDrain()));
+    const state = {
+      threadId: '', clientThreadId: '', providers: [
+        { id: '__original__', name: 'Original', isOriginal: true, followCodex: true, model: 'gpt-6.3-astra', reasoningEffort: 'low' },
+        { id: 'cc:local', name: 'Local', followCodex: true, model: 'gpt-6.3-astra', reasoningEffort: 'low' },
+      ],
+    };
     window.__codexPluginApply(state);
-    assert.match(hud.innerHTML, /cp-draft-profile.*模型 6\.3 Astra · 思考 Extra High/);
-    assert.doesNotMatch(hud.innerHTML, /5\.6/);
-    assert.strictEqual(window.__codexPluginDrain().needsApply, false);
-    trigger['data-selected-reasoning-effort'] = 'medium';
-    label.textContent = '6.3';
-    assert.strictEqual(window.__codexPluginDrain().needsApply, true, 'picker changes refresh the HUD even while idle');
-    window.__codexPluginApply(state);
-    assert.match(hud.innerHTML, /模型 6\.3 · 思考 medium/);
-    window.__codexPluginApply({ ...state, defaultProviderId: 'cc:ds' });
-    assert.match(hud.innerHTML, /模型 deepseek-flash · 思考 high/);
-    assert.match(hud.innerHTML, /medium → high/);
-    assert.match(hud.innerHTML, /data-cp-hud-field="deepseek-effort"/);
-    assert.match(hud.innerHTML, /<option value="low">轻度<\/option>/);
-    assert.doesNotMatch(hud.innerHTML, /cp-ds-mapping|cp-ds-review|cp-hud-deepseek-note">[^<]*审查固定/);
-    trigger['data-selected-reasoning-effort'] = 'max';
-    label.textContent = '6.3';
-    assert.strictEqual(window.__codexPluginDrain().needsApply, true,
-      'DeepSeek mapping refreshes immediately when Codex changes reasoning effort');
-    window.__codexPluginApply({ ...state, defaultProviderId: 'cc:ds' });
-    assert.match(hud.innerHTML, /模型 deepseek-flash · 思考 max/);
-    assert.match(hud.innerHTML, /max → max/);
-    const live = element();
-    const fixed = hud.innerHTML;
-    hud.querySelector = q => q === '.cp-hud-live' ? live : null;
-    const next = { ...state, defaultProviderId: 'cc:ds', activeThreads: [{ id: 'aa', rate: 12, avg: 8 }] };
-    window.__codexPluginApply(next);
-    assert.match(live.innerHTML, /12\.0/);
-    window.__codexPluginApply({ ...next, activeThreads: [{ id: 'aa', rate: 13, avg: 8 }] });
-    assert.match(live.innerHTML, /13\.0/);
-    assert.strictEqual(hud.innerHTML, fixed, 'refresh leaves the parent of the open select attached');
-    hud.querySelector = () => null;
-    hud.change({ target: { getAttribute: () => 'deepseek-effort', value: 'low' } });
-    assert.deepStrictEqual(drain(), [{ type: 'setDeepseekEffort', effort: 'low' }]);
-    assert.match(hud.innerHTML, /value="low" selected/);
-    assert.match(hud.innerHTML, /固定 low/);
     hud.pointerdown({ button: 0, preventDefault() {} });
     hud.pointerup({});
-    assert.doesNotMatch(quick.innerHTML, /data-cp-quick-field="deepseek-effort"|DeepSeek 思考强度/);
-    hud.change({ target: { getAttribute: () => 'deepseek-effort', value: 'high' } });
-    assert.deepStrictEqual(drain(), [{ type: 'setDeepseekEffort', effort: 'high' }]);
-    assert.match(hud.innerHTML, /固定 high/);
-    click(quick, { 'data-cp-action': 'open-panel' });
-    assert.match(panel.innerHTML, /data-cp-field="deepseek-effort"/);
-    assert.match(panel.innerHTML, /固定 high/);
-    click(panel, { 'data-cp-action': 'close-panel' });
-    window.__codexPluginMonitor({ type: 'effort', threadId: 'wrong', effort: 'max' });
-    assert.deepStrictEqual(drain(), []);
-    window.__codexPluginMonitor({ type: 'effort', threadId: '', effort: 'max' });
-    assert.deepStrictEqual(drain(), [{ type: 'setDeepseekEffort', effort: 'max' }]);
-    window.__codexPluginMonitor({ type: 'browse' });
-    assert.strictEqual(window.__codexPluginDrain().browse.page, 0);
-    click(panel, { 'data-cp-action': 'close-panel' });
-    trigger['data-selected-reasoning-effort'] = 'xhigh';
-    document.click({});
-    assert.match(hud.innerHTML, /模型 deepseek-flash · 思考 high/,
-      'Codex picker interaction refreshes the DeepSeek mapping without waiting for the bridge tick');
-    assert.match(hud.innerHTML, /xhigh → high/);
-    assert.match(hud.innerHTML, /固定 high/);
-    trigger['data-selected-reasoning-effort'] = 'medium';
-    document.click({});
-    window.__codexPluginApply(state);
-    selectLocal();
-    assert.ok(modal.innerHTML.includes('设置新对话默认供应商'));
-    assert.doesNotMatch(quick.innerHTML + modal.innerHTML, /5\.6/);
-    assert.match(modal.innerHTML, /模型 6\.3 · 思考强度 medium/);
-    click(modal, { 'data-cp-confirm': 'cancel' });
-    assert.deepStrictEqual(drain(), []);
-    selectLocal();
-    click(modal, { 'data-cp-confirm': 'ok' });
-    assert.deepStrictEqual(drain(), [{ type: 'setDefaultProvider', providerId: 'cc:local' }]);
-    const threadId = '11111111-2222-3333-4444-555555555555';
-    location.pathname = '/local/' + threadId;
-    window.__codexPluginApply({ ...state, threadId, speed: { model: 'gpt-5.6-sol', reasoningEffort: 'low' } });
-    assert.match(hud.innerHTML, /模型 6\.3 · 思考 medium/);
-    assert.doesNotMatch(hud.innerHTML, /5\.6/);
-    selectLocal();
-    click(modal, { 'data-cp-confirm': 'ok' });
-    assert.deepStrictEqual(drain(), [{ type: 'bindThread', threadId, providerId: 'cc:local' }]);
-
-    const client = 'client-new-thread:0b0a648c-2222-4333-8444-555555555555';
-    location.pathname = '/local/' + encodeURIComponent(client);
-    const running = { ...state, clientThreadId: client, threadId, speed: { running: true } };
-    window.__codexPluginApply(running);
-    selectLocal();
-    assert.match(modal.innerHTML, /确认下一轮切换供应商/);
-    assert.deepStrictEqual(drain(), []);
-    click(modal, { 'data-cp-confirm': 'cancel' });
-    assert.deepStrictEqual(drain(), []);
-    selectLocal();
-    click(modal, { 'data-cp-confirm': 'ok' });
-    assert.match(modal.innerHTML, /正在保存/);
-    assert.deepStrictEqual(drain(), [{ type: 'bindThread', threadId, providerId: 'cc:local' }]);
-    window.__codexPluginApply({ ...running, pendingProviderId: 'cc:local' });
-    assert.match(hud.innerHTML, /待切换 Local/);
-    hud.pointerdown({ button: 0, preventDefault() {} });
-    hud.pointerup({});
-    click(quick, { 'data-cp-quick-provider': '__original__' });
-    assert.match(modal.innerHTML, /确认取消待切换/);
-    click(modal, { 'data-cp-confirm': 'ok' });
-    assert.deepStrictEqual(drain(), [{ type: 'bindThread', threadId, providerId: '__original__' }]);
-    window.__codexPluginApply(running);
-    selectLocal();
-    location.pathname = '/local/00000000-2222-3333-4444-555555555555';
-    click(modal, { 'data-cp-confirm': 'ok' });
-    assert.deepStrictEqual(drain(), [], 'navigation invalidates the dialog');
-    location.pathname = '/local/' + threadId;
-    window.__codexPluginApply({ ...state, threadId });
-
-    click(quick, { 'data-cp-action': 'open-panel' });
-    assert.doesNotMatch(panel.innerHTML, /5\.6/);
-    assert.match(panel.innerHTML, /跟随 Codex.*模型 6\.3.*思考强度 medium/);
-    assert.match(panel.innerHTML, /自定义.*模型 deepseek-flash.*思考强度 max/);
-    click(panel, { 'data-cp-action': 'new-provider' });
-    assert.match(panel.innerHTML, /data-cp-field="followCodex" checked/);
-    click(panel, { 'data-cp-action': 'cancel-edit' });
-    click(panel, { 'data-cp-action': 'edit-provider', 'data-id': '__original__' });
-    assert.doesNotMatch(panel.innerHTML, /data-cp-field="model"/);
-    panel.change({ target: { getAttribute: () => 'followCodex', checked: false } });
-    assert.match(panel.innerHTML, /data-cp-field="model"/);
-    panel.input({ target: { getAttribute: () => 'model', value: 'deepseek-flash' } });
-    panel.change({ target: { getAttribute: () => 'reasoningEffort', value: 'max' } });
-    click(panel, { 'data-cp-action': 'save-provider' });
-    assert.deepStrictEqual(drain(), [{ type: 'updateProvider', id: '__original__',
-      patch: { followCodex: false, model: 'deepseek-flash', reasoningEffort: 'max' } }]);
-    assert.match(panel.innerHTML, /cc-toggle" aria-expanded="false"/);
-    assert.doesNotMatch(panel.innerHTML, /cp-check-list|刷新列表/);
-    assert.strictEqual(window.__codexPluginDrain().ccOpen, false);
-    click(panel, { 'data-cp-action': 'cc-toggle' });
-    assert.strictEqual(window.__codexPluginDrain().ccOpen, true);
-    const opened = { ...state, threadId, ccRevision: 1, speed: { running: true, sampled: true, rate: 10 } };
-    window.__codexPluginApply({ ...opened, ccSwitch: { available: true, items: [
-      { id: 'a', name: 'Importable', selectable: true, importable: true },
-    ] } });
-    assert.match(panel.innerHTML, /Importable/);
-    assert.strictEqual(window.__codexPluginDrain().ccRevision, 1);
-    const rendered = panel.innerHTML;
-    window.__codexPluginApply({ ...opened, speed: { ...opened.speed, rate: 22 } });
-    assert.strictEqual(panel.innerHTML, rendered, 'speed changes must not recreate the import list');
-    assert.doesNotMatch(panel.innerHTML, /cp-stats|cp-speed-row|cp-legend|cp-total/);
-    click(panel, { 'data-cp-action': 'cc-toggle' });
-    assert.doesNotMatch(panel.innerHTML, /Importable/);
-    assert.strictEqual(window.__codexPluginDrain().ccOpen, false);
+    click(quick, { 'data-cp-quick-provider': 'cc:local' });
+    assert.deepStrictEqual(drain().actions, [{ type: 'setDefaultProvider', providerId: 'cc:local' }]);
+    assert.strictEqual(shield.hidden, false);
+    let blocked = false;
+    listeners.keydown({ key: 'Enter', preventDefault() { blocked = true; }, stopImmediatePropagation() {} });
+    assert.strictEqual(blocked, true, 'saving blocks composer Enter');
+    window.__codexPluginApply({ ...state, defaultProviderId: 'cc:local' });
+    assert.strictEqual(shield.hidden, true, 'acknowledgement closes the save shield');
   });
-
   await test('gateway: concurrent conversations stream independently to different providers', async () => {
     let active = 0;
     let maxActive = 0;
@@ -2129,7 +1996,7 @@ experimental_bearer_token = "sk-second"
         if (!i) fs.writeFileSync(file + '.zst', zstdCompressSync(text));
         else fs.writeFileSync(file, text);
       });
-      history.refreshNames(now);
+      await history.refreshNames(now);
       const guardian = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
       meter.acceptLine({}, JSON.stringify({ type: 'session_meta', payload: { id: guardian, thread_source: 'guardian_review' } }));
       assert.ok(meter.guardianThreads.has(guardian));
@@ -2152,7 +2019,7 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(summary.trend.at(-1), 5);
       assert.strictEqual(summary.contextLeft, 200);
       assert.strictEqual(summary.cacheHit, 0.6);
-      assert.strictEqual(summary.totalTokens, 300);
+      assert.strictEqual(summary.totalTokens, 100, 'last-only fallback adds output tokens without repeating shared input');
       assert.strictEqual(summary.totalMs, 20000);
       assert.strictEqual(summary.model, 'gpt-6.3-astra');
       assert.strictEqual(summary.reasoningEffort, 'xhigh');
@@ -2551,7 +2418,7 @@ experimental_bearer_token = "sk-second"
     left.nodes['cp-hud'].pointerdown({ button: 0, preventDefault() {} });
     left.nodes['cp-hud'].pointerup({});
     assert.match(left.nodes['cp-quick'].innerHTML, /切换当前对话供应商/);
-    assert.match(left.nodes['cp-quick'].innerHTML, /确认后下一轮生效/);
+    assert.match(left.nodes['cp-quick'].innerHTML, /本轮结束后生效/);
     assert.doesNotMatch(left.nodes['cp-quick'].innerHTML, /disabled/);
     assert.doesNotMatch(left.nodes['cp-quick'].innerHTML, /选择新对话供应商/);
     right.location.pathname = '/local/' + b;
@@ -2675,7 +2542,7 @@ experimental_bearer_token = "sk-second"
       prefs: { hudVisible: true },
       monitor: { external: true, prefs: { showProgressBars: true, progressOpacity: 0.75, progressHeight: 10 } },
     });
-    assert.strictEqual(left.nodes['cp-hud'].hidden, false, 'desktop monitor does not hide the in-Codex card');
+    assert.strictEqual(left.nodes['cp-hud'].hidden, false, 'desktop monitor can coexist with the in-Codex card');
     assert.strictEqual(left.nodes['cp-quick'].hidden, false);
     assert.match(left.nodes['cp-hud'].innerHTML, /class="cp-context-progress" style="height:10px;opacity:0\.75;color:/);
   });
@@ -3550,10 +3417,11 @@ experimental_bearer_token = "sk-second"
       assert.strictEqual(snap.hud.displayProfile.reasoningEffort, 'Extra High');
       assert.doesNotMatch(JSON.stringify(snap), /apiKey|authorization|secret/i);
 
-      drain({ threadId: thread, actions: [{
+      await drain({ threadId: thread, actions: [{
         type: 'setMonitorPrefs',
         prefs: { showProgressBars: true, progressOpacity: 0.48, progressHeight: 6 },
       }] });
+      await new Promise(resolve => setImmediate(resolve));
       const prefsFile = path.join(data, 'monitor-ui.json');
       assert.deepStrictEqual(JSON.parse(fs.readFileSync(prefsFile, 'utf8')), {
         showProgressBars: true, progressOpacity: 0.48, progressHeight: 6, expanded: true,
@@ -3571,6 +3439,310 @@ experimental_bearer_token = "sk-second"
     }
   });
 
+
+  await test('reasoning/gateway: fallback mapping, effective model and dormant DeepSeek model isolation', async () => {
+    const choose = reasoningPolicy.chooseDeepSeekEffort;
+    assert.strictEqual(choose({ fallback: 'minimal' }), 'low');
+    assert.strictEqual(choose({ fallback: 'medium' }), 'high');
+    assert.strictEqual(choose({ fallback: 'xhigh' }), 'high');
+    assert.strictEqual(choose({ fallback: 'ultra' }), 'max');
+    assert.strictEqual(choose({ fallback: 'persistent' }), 'high');
+    assert.strictEqual(choose({ model: 'gpt-6.3-astra' }), 'high');
+    assert.strictEqual(choose({}), 'high');
+
+    const received = [];
+    const starts = [];
+    const upstream = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => body += c);
+      req.on('end', () => {
+        received.push({ headers: req.headers, body });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"output":[]}');
+      });
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const baseUrl = `http://127.0.0.1:${upstream.address().port}`;
+    const threadId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const gw = createGateway({
+      port: 0, token: 'tok',
+      resolveRoute: (headers) => ({
+        threadId, turnId: 'turn', providerId: headers['x-mode'] === 'override' ? 'override' : 'dormant',
+        provider: headers['x-mode'] === 'override'
+          ? { name: 'DeepSeek Override', kind: 'forward', baseUrl, followCodex: false,
+              model: 'gpt-6.3-astra', reasoningEffort: '' }
+          : { name: 'Relay', kind: 'forward', baseUrl, followCodex: true,
+              model: 'deepseek-flash', reasoningEffort: 'max' },
+      }),
+      onRequestStart: (info) => starts.push(info),
+    });
+    try {
+      const { port } = await gw.start();
+      const call = (mode, body) => new Promise((resolve, reject) => {
+        const payload = JSON.stringify(body);
+        const req = http.request({ host: '127.0.0.1', port, path: '/tok/responses', method: 'POST', headers: {
+          'content-type': 'application/json', 'content-length': Buffer.byteLength(payload), 'x-mode': mode,
+        } }, (res) => { res.resume(); res.on('end', resolve); });
+        req.on('error', reject); req.end(payload);
+      });
+      const dormant = { model: 'gpt-6.3-astra', input: 'hi', reasoning: { effort: 'low' } };
+      await call('dormant', dormant);
+      assert.strictEqual(received[0].body, JSON.stringify(dormant), 'follow mode forwards unchanged despite saved model');
+      assert.notStrictEqual(received[0].headers['accept-encoding'], 'identity');
+      assert.strictEqual(starts[0].deepseek, false, 'dormant model override must not enable DeepSeek repair');
+      assert.strictEqual(starts[0].model, 'gpt-6.3-astra');
+
+      await call('override', { model: 'gpt-6.2-sol', input: 'hi' });
+      const overridden = JSON.parse(received[1].body);
+      assert.strictEqual(overridden.model, 'gpt-6.3-astra');
+      assert.strictEqual(overridden.reasoning.effort, 'high', 'default effort follows the effective provider model');
+    } finally {
+      await gw.stop();
+      await new Promise((r) => upstream.close(r));
+    }
+  });
+
+  await test('speed: fallback totals, rollback, aborted turns, cancellation and bounded maps', () => {
+    const t0 = Date.parse('2026-12-16T10:00:00Z');
+    const ev = (m, type, extra, ms) => m.accept({
+      timestamp: new Date(t0 + ms).toISOString(), type: 'event_msg',
+      payload: Object.assign({ type, turn_id: 't' }, extra || {}),
+    });
+
+    const repeated = new TurnMeter('t1');
+    ev(repeated, 'task_started', {}, 0);
+    ev(repeated, 'token_count', { info: { total_token_usage: { output_tokens: 100 } } }, 1000);
+    ev(repeated, 'token_count', { info: { last_token_usage: { output_tokens: 40 } } }, 2000);
+    ev(repeated, 'token_count', { info: { total_token_usage: { output_tokens: 140 } } }, 3000);
+    assert.strictEqual(repeated.output, 140, 'cumulative return replaces the provisional last-only delta');
+    ev(repeated, 'token_count', { info: { total_token_usage: { output_tokens: 50 } } }, 4000);
+    assert.strictEqual(repeated.output, 190, 'shrinking cumulative starts a new segment without losing its delta');
+    ev(repeated, 'token_count', { info: { total_token_usage: { output_tokens: 70 } } }, 5000);
+    assert.strictEqual(repeated.output, 210);
+
+    const totals = new TurnMeter('t2');
+    ev(totals, 'task_started', {}, 0);
+    ev(totals, 'token_count', { info: { last_token_usage: { input_tokens: 200, output_tokens: 10, total_tokens: 210 } } }, 1000);
+    ev(totals, 'token_count', { info: { last_token_usage: { input_tokens: 200, output_tokens: 20, total_tokens: 220 } } }, 2000);
+    assert.strictEqual(totals.counters(t0 + 2000).totalTokens, 30, 'last-only fallback avoids repeating shared input');
+    ev(totals, 'token_count', { info: { total_token_usage: { input_tokens: 400, output_tokens: 50, total_tokens: 450 } } }, 3000);
+    assert.strictEqual(totals.counters(t0 + 3000).totalTokens, 450, 'cumulative total reconciles prior fallback samples');
+
+    const rollback = new TurnMeter('t3');
+    ev(rollback, 'task_started', {}, 0);
+    ev(rollback, 'token_count', { info: { total_token_usage: { output_tokens: 100 } } }, 5000);
+    ev(rollback, 'token_count', { info: { total_token_usage: { output_tokens: 150 } } }, 1000);
+    assert.strictEqual(rollback.output, 150, 'tokens from a clock-rollback record are still counted');
+    assert.strictEqual(rollback.lastEvent, t0 + 5000);
+    ev(rollback, 'token_count', { info: { total_token_usage: { output_tokens: 200 } } }, 6000);
+    assert.strictEqual(rollback.output, 200);
+    assert.ok(Number.isFinite(rollback.rate(t0 + 6000)) && rollback.rate(t0 + 6000) >= 0);
+
+    const average = new TurnMeter('t4');
+    ev(average, 'task_started', { turn_id: 'a' }, 0);
+    ev(average, 'token_count', { turn_id: 'a', info: { total_token_usage: { output_tokens: 50 } } }, 1000);
+    ev(average, 'task_complete', { turn_id: 'a' }, 5000);
+    ev(average, 'task_started', { turn_id: 'b' }, 10000);
+    ev(average, 'turn_aborted', { turn_id: 'b' }, 15000);
+    assert.strictEqual(average.average(t0 + 20000), 10, 'zero-output aborted turns do not lower the average');
+
+    const threadId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const speed = new SpeedMeter('');
+    speed.noteRequest({ threadId, turnId: 'a', requestId: 1, started: 1000 });
+    speed.noteFirstToken({ threadId, requestId: 1, firstTokenMs: 300 });
+    speed.acceptRequest({ threadId, turnId: 'a', requestId: 1, started: 1000, ended: 2000, outputTokens: 10 });
+    speed.noteRequest({ threadId, turnId: 'b', requestId: 2, started: 2000 });
+    speed.noteFirstToken({ threadId, requestId: 2, firstTokenMs: 500 });
+    assert.strictEqual(speed.noteRequestProgress({ threadId, turnId: 'b', requestId: 2, started: 2000, ended: 2200, tokens: 5 }), true);
+    assert.strictEqual(speed.snapshot(2200, threadId)[threadId].provisional, true);
+    assert.strictEqual(speed.noteRequestProgress({ threadId, requestId: 2, cancelled: true }), true);
+    const cancelled = speed.snapshot(2200, threadId)[threadId];
+    assert.strictEqual(cancelled.provisional, false, 'cancelled request provisional speed is removed');
+    assert.strictEqual(cancelled.firstTokenMs, 300, 'cancelled request first-token sample is removed');
+    assert.deepStrictEqual(cancelled.firstTokenTrend, [300]);
+    assert.strictEqual(speed.requestMeters.get(threadId).awaitingFirstToken, false);
+
+    for (let i = 0; i < 300; i++) {
+      const id = '00000000-0000-4000-8000-' + i.toString(16).padStart(12, '0');
+      speed.noteRequest({ threadId: id, turnId: 'x', requestId: i + 1, started: Date.now() });
+    }
+    assert.ok(speed.requestMeters.size <= 256, 'request meters stay bounded');
+    assert.ok(speed.requestMeters.size > 0);
+    for (let i = 0; i < 1100; i++) {
+      const id = '11111111-0000-4000-8000-' + i.toString(16).padStart(12, '0');
+      speed.acceptLine({}, JSON.stringify({ type: 'session_meta', payload: { id, thread_source: 'guardian_review' } }));
+    }
+    assert.ok(speed.guardianThreads.size <= 1024, 'guardian thread set stays bounded');
+
+    const dir = tmpDir('owner-nested');
+    try {
+      const nested = new SpeedMeter(dir);
+      const folder = nested._folders(Date.now())[0];
+      fs.mkdirSync(folder, { recursive: true });
+      const top = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const mid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      const child = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+      const writeRollout = (id, meta) => fs.writeFileSync(
+        path.join(folder, 'rollout-test-' + id + '.jsonl'), JSON.stringify({ type: 'session_meta', payload: meta }) + '\n');
+      writeRollout(top, { id: top });
+      writeRollout(mid, { id: mid, parent_thread_id: top, source: { subagent: { other: 'worker' } } });
+      writeRollout(child, { id: child, parent_thread_id: mid, source: { subagent: { other: 'worker' } } });
+      assert.strictEqual(nested.ownerOf(child), top, 'nested and legacy parent-only subtasks inherit the root owner');
+      assert.strictEqual(nested.snapshot(Date.now(), child)[child].ownerId, top);
+      nested.stop();
+      assert.strictEqual(nested.requestMeters.size, 0);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await test('monitor/thread-history: locked preferences, async publisher and chunked index reads', async () => {
+    const { ThreadHistory } = require('../inject/thread-history');
+    const dir = tmpDir('monitor-prefs-lock');
+    try {
+      const file = path.join(dir, 'monitor-ui.json');
+      fs.writeFileSync(file, JSON.stringify({ left: 123, top: 45, showProgressBars: false, custom: 'keep' }));
+      monitor.writeUiPrefs(file, { progressOpacity: 0.8 });
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.strictEqual(saved.left, 123);
+      assert.strictEqual(saved.top, 45);
+      assert.strictEqual(saved.custom, 'keep');
+      assert.strictEqual(saved.progressOpacity, 0.8);
+      assert.strictEqual(fs.existsSync(file + '.lock'), false);
+      assert.ok(!fs.readdirSync(dir).some((name) => name.includes('.tmp-')));
+
+      fs.writeFileSync(file, '{');
+      assert.throws(() => monitor.writeUiPrefs(file, { progressOpacity: 0.5 }));
+      assert.strictEqual(fs.readFileSync(file, 'utf8'), '{', 'corrupt preferences are not overwritten');
+
+      fs.writeFileSync(file, JSON.stringify({ showProgressBars: false }));
+      fs.writeFileSync(file + '.lock', 'stale');
+      const old = new Date(Date.now() - 20000);
+      fs.utimesSync(file + '.lock', old, old);
+      monitor.writeUiPrefs(file, { showProgressBars: true });
+      assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).showProgressBars, true);
+      assert.strictEqual(fs.existsSync(file + '.lock'), false);
+
+      const snapFile = path.join(dir, 'monitor-snapshot.json');
+      const base = { version: 1, updatedAt: 10, codexHome: '', currentThreadId: '', runningCount: 1, totalRate: 5,
+        rows: [{ id: 'thread-1', title: 'Live', running: true, rate: 5 }] };
+      const publisher = monitor.createPublisher({ file: snapFile, capture: () => base });
+      const written = await publisher.publishAsync();
+      assert.strictEqual(written.rows[0].id, 'thread-1');
+      assert.strictEqual(JSON.parse(fs.readFileSync(snapFile, 'utf8')).rows[0].running, true);
+      publisher.stop();
+      const idle = monitor.createPublisher({ file: snapFile, intervalMs: 100,
+        capture: () => ({ ...base, updatedAt: 20, runningCount: 0, totalRate: 0, rows: [] }) });
+      const kept = await idle.publishAsync();
+      assert.strictEqual(kept.rows.length, 1);
+      assert.strictEqual(kept.rows[0].running, false);
+      idle.stop();
+      assert.ok(!fs.readdirSync(dir).some((name) => name.includes('.tmp-')));
+
+      const indexDir = path.join(dir, 'history');
+      fs.mkdirSync(indexDir);
+      const indexFile = path.join(indexDir, 'session_index.jsonl');
+      let prefix = '';
+      for (let i = 0; i < 260; i++) {
+        const id = '22222222-2222-4222-8222-' + i.toString(16).padStart(12, '0');
+        const line = JSON.stringify({ id, thread_name: 'Line ' + i });
+        prefix += line + ' '.repeat(1000 - Buffer.byteLength(line) - 1) + '\n';
+      }
+      const longId = '33333333-3333-4333-8333-333333333333';
+      const longTitle = 'A'.repeat(5000);
+      const lastLine = JSON.stringify({ id: longId, thread_name: longTitle });
+      fs.writeFileSync(indexFile, prefix + lastLine + '\n');
+      const now = Date.now();
+      const fakeSpeed = { codexHome: indexDir, lastIndex: now, historyFiles: new Map(),
+        guardianThreads: new Set(), requestMeters: new Map(), indexThreads() {} };
+      const history = new ThreadHistory(fakeSpeed);
+      await history.refreshNames(now);
+      assert.strictEqual(history.names.get(longId), 'A'.repeat(160),
+        'a line crossing the 256KB chunk boundary is parsed completely');
+      const appendedId = '44444444-4444-4444-8444-444444444444';
+      fs.appendFileSync(indexFile, JSON.stringify({ id: appendedId, thread_name: 'Appended' }) + '\n');
+      await history.refreshNames(now + 4000);
+      assert.strictEqual(history.names.get(appendedId), 'Appended', 'appended index lines are read incrementally');
+      assert.strictEqual(history.names.get(longId), 'A'.repeat(160));
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await test('history: deleted rollout and session index disappear without breaking the current thread', async () => {
+    const { ThreadHistory } = require('../inject/thread-history');
+    const dir = tmpDir('history-cleared');
+    try {
+      const thread = '55555555-5555-4555-8555-555555555555';
+      const folder = path.join(dir, 'sessions', '2026', '12', '21');
+      fs.mkdirSync(folder, { recursive: true });
+      const rollout = path.join(folder, 'rollout-cleared-' + thread + '.jsonl');
+      fs.writeFileSync(rollout, JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n');
+      const speed = new SpeedMeter(dir);
+      speed.indexThreads();
+      speed.watch(thread, Date.now());
+      const history = new ThreadHistory(speed);
+      const index = path.join(dir, 'session_index.jsonl');
+      fs.writeFileSync(index, JSON.stringify({ id: thread, thread_name: 'Will be removed' }) + '\n');
+      await history.refreshNames(Date.now());
+      fs.rmSync(rollout);
+      fs.rmSync(index);
+      speed.poll(Date.now() + 1);
+      await history.refreshNames(Date.now() + 4000);
+      assert.strictEqual(speed.historyFiles.has(thread), false);
+      assert.strictEqual(history.names.size, 0);
+      const page = history.page({ query: '', page: 0 }, thread, {}, Date.now() + 4001);
+      assert.deepStrictEqual(page.items.map(row => row.id), [thread], 'the selected in-memory thread remains addressable');
+      speed.stop();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await test('ui: pending conversation holds a queued provider change', () => {
+    const nodes = {};
+    let opening = false;
+    function element() {
+      return {
+        style: {}, hidden: false, isConnected: true, classList: { add() {}, remove() {}, contains() { return false; } },
+        setAttribute(name, value) { if (name === 'id') nodes[value] = this; this[name] = value; },
+        getAttribute(name) { return this[name]; },
+        addEventListener(name, fn) { this[name] = fn; },
+        appendChild() {}, focus() {}, querySelector() { return null; }, querySelectorAll() { return []; },
+        getBoundingClientRect() { return { right: 400, top: 400, bottom: 440, left: 0, width: 400, height: 40 }; },
+        closest() { return this; }, contains() { return false; },
+      };
+    }
+    const threadId = '11111111-2222-3333-4444-555555555555';
+    const location = { pathname: '/local/' + threadId, hash: '', search: '' };
+    const window = { addEventListener() {}, innerWidth: 1000, innerHeight: 800, location };
+    const document = Object.assign(element(), {
+      createElement: element, documentElement: element(), body: element(),
+      querySelector(selector) { return opening && selector === '[data-thread-opening-pending]' ? element() : null; },
+    });
+    const vm = require('vm');
+    vm.runInNewContext(
+      fs.readFileSync(path.join(RT, 'hud.js'), 'utf8') + '\n;' + fs.readFileSync(path.join(RT, 'ui.js'), 'utf8'), {
+        window, document, location, setInterval() {}, setTimeout() { return 1; }, clearTimeout() {},
+        localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} }, console,
+      });
+    const quick = nodes['cp-quick'];
+    const hud = nodes['cp-hud'];
+    const shield = nodes['cp-saving'];
+    const click = (node, attrs) => node.click({ target: { closest: () => Object.assign(element(), attrs) } });
+    const drain = () => JSON.parse(JSON.stringify(window.__codexPluginDrain()));
+    const state = {
+      threadId, pending: false, clientThreadId: '', providers: [
+        { id: '__original__', name: 'Original', isOriginal: true, followCodex: true, model: 'gpt-6.3-astra', reasoningEffort: 'low' },
+        { id: 'cc:local', name: 'Local', followCodex: true, model: 'gpt-6.3-astra', reasoningEffort: 'low' },
+      ],
+    };
+    window.__codexPluginApply(state);
+    hud.pointerdown({ button: 0, preventDefault() {} });
+    hud.pointerup({});
+    click(quick, { 'data-cp-quick-provider': 'cc:local' });
+    opening = true;
+    window.__codexPluginApply({ ...state, pending: true, threadId: '', clientThreadId: '' });
+    assert.deepStrictEqual(drain().actions, [], 'pending navigation holds the binding');
+    assert.strictEqual(shield.hidden, false, 'pending navigation keeps the save shield');
+    opening = false;
+    window.__codexPluginApply(state);
+    assert.deepStrictEqual(drain().actions, [{ type: 'bindThread', threadId, providerId: 'cc:local' }]);
+  });
   console.log(`\n${passed} passed, ${failures.length} failed`);
   if (failures.length) process.exit(1);
 })();

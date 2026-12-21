@@ -28,12 +28,13 @@ function start({ exe, parentPid, dataDir, spawn } = {}) {
   }
   try {
     if (child && typeof child.unref === 'function') child.unref();
+    if (child && typeof child.on === 'function') child.on('error', () => { /* handled by alive/restart loop */ });
   } catch (_) { /* a live child still counts if unref fails */ }
   return child;
 }
 
 function alive(child) {
-  return !!child && child.exitCode === null && child.killed !== true;
+  return !!child && child.exitCode === null && child.signalCode == null && child.killed !== true;
 }
 
 const THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -68,7 +69,12 @@ function windowVisible(wc) {
   try {
     if (!wc || wc.isDestroyed?.() || !/^app:\/\/-\//.test(wc.getURL())) return false;
     const owner = wc.getOwnerBrowserWindow?.();
-    return !!owner && !owner.isDestroyed?.() && owner.isVisible() && !owner.isMinimized();
+    if (!owner) {
+      // BrowserView-backed Codex windows may not expose an owner BrowserWindow.
+      // Their web contents are attached only while the app surface is alive.
+      return typeof wc.isVisible === 'function' ? wc.isVisible() : true;
+    }
+    return !owner.isDestroyed?.() && owner.isVisible() && !owner.isMinimized();
   } catch (_) { return false; }
 }
 

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -31,6 +32,9 @@ static class Program
     const uint WmPaint = 0x000F;
     const uint WmErase = 0x0014;
     const uint WmTimer = 0x0113;
+    const int RingTimer = 3;
+    const uint RingFrameMs = 100;
+    static readonly Stopwatch RingClock = new();
     const uint WmLButtonDown = 0x0201;
     const uint WmDpiChanged = 0x02E0;
     const uint WmExitSizeMove = 0x0232;
@@ -107,6 +111,7 @@ static class Program
             SetProcessDpiAwarenessContext(new IntPtr(-4));
             _dpi = 96;
             if (!CreateCardWindow()) return 3;
+            _style = DataFiles.ReadProgress(DataFiles.PreferencesPath(_dataDir));
             PlaceInitial();
             if (CreateTrayWindow()) Tray.Add(_trayHwnd);
             Refresh(force: true);
@@ -206,14 +211,15 @@ static class Program
         string snapPath = DataFiles.SnapshotPath(_dataDir);
         string prefPath = DataFiles.PreferencesPath(_dataDir);
         bool snapChanged = Touch(snapPath, ref _snapStamp);
-        bool prefChanged = Touch(prefPath, ref _prefStamp);
+        bool prefChanged = _slider == Surface.HitKind.None && !DataFiles.SavingPreferences &&
+            Touch(prefPath, ref _prefStamp);
         if (snapChanged)
         {
             if (DataFiles.TryReadSnapshot(snapPath, out var next)) _snapshot = next;
             else if (!File.Exists(snapPath)) _snapshot = null;
         }
         var previous = _style;
-        if (prefChanged && _slider == Surface.HitKind.None && !DataFiles.SavingPreferences)
+        if (prefChanged)
             _style = DataFiles.ReadProgress(prefPath);
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         bool stale = _snapshot == null || _snapshot.UpdatedAt <= 0 || now - _snapshot.UpdatedAt > 5000;
@@ -238,15 +244,32 @@ static class Program
         _card = card;
         Tray.SetTip(_trayHwnd == IntPtr.Zero ? _hwnd : _trayHwnd, card.Tip);
         Redraw();
+        if (previous.Layout == MonitorLayout.TopBar && _style.Layout == MonitorLayout.Card)
+            PlaceInitial();
         if (!visible && _cardVisible) ShowWindow(_hwnd, SwShowNoActivate);
     }
 
     static void Redraw()
     {
-        if (!_cardVisible || _card == null) return;
+        if (!_cardVisible || _card == null) { StopRings(); return; }
         int oldWidth = _width, oldHeight = _height;
-        Surface.Present(_hwnd, _card, _style, _dpi, ref _width, ref _height);
+        var work = WorkArea(_hwnd);
+        int availableWidth = _style.Layout == MonitorLayout.TopBar ? Math.Max(1, work.Right - work.Left) : 0;
+        Surface.Present(_hwnd, _card, _style, _dpi, ref _width, ref _height,
+            RingClock.Elapsed.TotalMilliseconds, availableWidth);
+        if (_style.Layout == MonitorLayout.TopBar && _slider == Surface.HitKind.None)
+            SetWindowPos(_hwnd, HwndTopmost, work.Left, work.Top, _width, _height, SwpNoActivate);
+        if (!Surface.HasAnimatedRings) StopRings();
+        else if (!RingClock.IsRunning && SetTimer(_hwnd, RingTimer, RingFrameMs, IntPtr.Zero) != IntPtr.Zero)
+            RingClock.Start();
         if (_slider == Surface.HitKind.None && (oldWidth != _width || oldHeight != _height)) Clamp();
+    }
+
+    static void StopRings()
+    {
+        if (!RingClock.IsRunning) return;
+        KillTimer(_hwnd, RingTimer);
+        RingClock.Reset();
     }
 
     public static void ShowCard()
@@ -260,6 +283,7 @@ static class Program
     {
         EndSlider();
         _visibility.Manual(false);
+        StopRings();
         ShowWindow(_hwnd, 0);
     }
 
@@ -306,6 +330,17 @@ static class Program
         DataFiles.SavePreferences(_dataDir, position: (rect.Left, rect.Top));
     }
 
+    static void ResetPosition()
+    {
+        var work = WorkArea(_hwnd);
+        int width = Math.Max(1, _width);
+        int height = Math.Max(1, _height);
+        int x = Math.Max(work.Left, work.Right - width - Scale(20));
+        int y = Math.Max(work.Top, work.Bottom - height - Scale(20));
+        SetWindowPos(_hwnd, HwndTopmost, x, y, width, height, SwpNoActivate);
+        DataFiles.SavePreferences(_dataDir, position: (x, y));
+    }
+
     static void Clamp()
     {
         if (!GetWindowRect(_hwnd, out var rect)) return;
@@ -336,7 +371,7 @@ static class Program
         if (!Surface.InsideCard(point.X, point.Y)) return new IntPtr(HtTransparent);
         if (Surface.TryHit(point.X, point.Y, out _, out _))
             return new IntPtr(HtClient);
-        if (point.Y < Surface.HeaderHeight) return new IntPtr(HtCaption);
+        if (_style.Layout == MonitorLayout.Card && point.Y < Surface.HeaderHeight) return new IntPtr(HtCaption);
         return new IntPtr(HtClient);
     }
 
@@ -383,9 +418,10 @@ static class Program
     static void EndSlider()
     {
         if (_slider == Surface.HitKind.None) return;
+        var changed = _slider;
         _slider = _pressed = Surface.HitKind.None;
         if (GetCapture() == _hwnd) ReleaseCapture();
-        DataFiles.SavePreferences(_dataDir, _style);
+        DataFiles.SavePreferences(_dataDir, _style, changed: changed);
         Clamp();
     }
 
@@ -404,6 +440,9 @@ static class Program
         string command = "", effort = "";
         switch (kind)
         {
+            case Surface.HitKind.Reset:
+                ResetPosition();
+                break;
             case Surface.HitKind.Settings: Surface.SettingsOpen = !Surface.SettingsOpen; break;
             case Surface.HitKind.Fold:
                 Surface.SettingsOpen = false;
@@ -431,7 +470,7 @@ static class Program
         {
             Redraw();
             if (kind is Surface.HitKind.Fold or Surface.HitKind.Show)
-                DataFiles.SavePreferences(_dataDir, _style);
+                DataFiles.SavePreferences(_dataDir, _style, changed: kind);
             return;
         }
         try { DataFiles.WriteCommand(DataFiles.CommandPath(_dataDir), command, id, effort); }
@@ -514,6 +553,7 @@ static class Program
                 Tray.ShowMenu(hwnd, _cardVisible);
                 return IntPtr.Zero;
             case WmExitSizeMove:
+                if (_style.Layout == MonitorLayout.TopBar) return IntPtr.Zero;
                 Clamp();
                 SavePosition();
                 return IntPtr.Zero;
@@ -524,13 +564,16 @@ static class Program
                 return IntPtr.Zero;
             case WmTimer:
                 if (wParam == new IntPtr(1)) Refresh(force: false);
-                else Heartbeat();
+                else if (wParam == new IntPtr(2)) Heartbeat();
+                else if (wParam == RingTimer && RingClock.IsRunning && _cardVisible)
+                    Surface.AnimateRings(_hwnd, RingClock.Elapsed.TotalMilliseconds);
                 return IntPtr.Zero;
             case WmDestroy:
                 if (hwnd != _hwnd) return IntPtr.Zero;
                 Tray.Remove(_trayHwnd == IntPtr.Zero ? hwnd : _trayHwnd);
                 if (_trayHwnd != IntPtr.Zero) DestroyWindow(_trayHwnd);
                 EndSlider();
+                StopRings();
                 _card = null;
                 _snapshot = null;
                 Surface.Release();
@@ -631,6 +674,7 @@ static class Program
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32")] static extern IntPtr SetTimer(IntPtr hwnd, IntPtr id, uint ms, IntPtr proc);
+    [DllImport("user32")] static extern bool KillTimer(IntPtr hwnd, IntPtr id);
     [DllImport("user32")] static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
     [DllImport("user32")] static extern int GetMessage(out Msg message, IntPtr hwnd, uint min, uint max);
     [DllImport("user32")] static extern bool TranslateMessage(ref Msg message);

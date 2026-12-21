@@ -52,6 +52,32 @@ public static class ConfigRecovery
     /// <summary>Removes a leftover runtime config.toml overlay (e.g. after an unclean exit or a Store update).</summary>
     public static bool RecoverIfNeeded(Action<string> log) => Recover(ConfigPath, DataDirectory(), log);
 
+    private sealed class OverlayDescriptor
+    {
+        public bool Existed;
+        public string? OriginalHash;
+        public string? AppliedHash;
+        public string BackupPath = "";
+    }
+
+    private static OverlayDescriptor? ReadDescriptor(JsonElement root, string backupPath)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return null;
+        if (!root.TryGetProperty("existed", out var existed) ||
+            (existed.ValueKind != JsonValueKind.True && existed.ValueKind != JsonValueKind.False))
+            return null;
+        var descriptor = new OverlayDescriptor
+        {
+            Existed = existed.GetBoolean(),
+            BackupPath = backupPath,
+        };
+        if (root.TryGetProperty("originalHash", out var originalHash) && originalHash.ValueKind == JsonValueKind.String)
+            descriptor.OriginalHash = originalHash.GetString();
+        if (root.TryGetProperty("appliedHash", out var appliedHash) && appliedHash.ValueKind == JsonValueKind.String)
+            descriptor.AppliedHash = appliedHash.GetString();
+        return descriptor;
+    }
+
     internal static bool Recover(string path, string directory, Action<string> log)
     {
         if (!File.Exists(path)) return false;
@@ -61,44 +87,83 @@ public static class ConfigRecovery
         if (!text.Contains(EndMark, StringComparison.Ordinal)) throw new InvalidDataException("接管段不完整，已保留配置");
         var snapshot = Path.Combine(directory, "overlay-state.json");
         if (!File.Exists(snapshot)) throw new InvalidDataException("缺少配置恢复记录，已保留配置");
+        string hash = AsarUtil.Sha256Hex(current);
+
+        byte[] output = [];
+        byte[] chosenOriginal = [];
+        bool merged = false;
+        bool existed = true;
+        bool found = false;
+        Exception? lastError = null;
         using var state = JsonDocument.Parse(File.ReadAllBytes(snapshot));
         var root = state.RootElement;
-        var existed = root.GetProperty("existed").GetBoolean();
-        string hash = AsarUtil.Sha256Hex(current);
-        string? appliedHash = root.TryGetProperty("appliedHash", out var applied) && applied.ValueKind == JsonValueKind.String
-            ? applied.GetString() : null;
-        byte[] original = existed ? File.ReadAllBytes(Path.Combine(directory, "original-config.toml")) : [];
-        if (root.TryGetProperty("originalHash", out var expected) && AsarUtil.Sha256Hex(original) != expected.GetString())
-            throw new InvalidDataException("原始配置备份校验失败，已保留现场");
-        string originalText = Encoding.UTF8.GetString(original);
-        if (originalText.Contains(StartMark, StringComparison.Ordinal))
-            throw new InvalidDataException("备份仍包含接管段");
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("配置恢复记录无效，已保留配置");
+        var descriptors = new List<OverlayDescriptor>();
+        if (root.TryGetProperty("pending", out var pendingNode))
+        {
+            var pending = ReadDescriptor(pendingNode, Path.Combine(directory, "original-config.next.toml"));
+            if (pending != null) descriptors.Add(pending);
+        }
+        var committed = ReadDescriptor(root, Path.Combine(directory, "original-config.toml"));
+        if (committed != null) descriptors.Add(committed);
+        if (descriptors.Count == 0)
+            throw new InvalidDataException("配置恢复记录无效，已保留配置");
 
-        byte[] output;
-        bool merged = false;
-        if (appliedHash == null)
+        foreach (var descriptor in descriptors)
         {
-            // v1 has no hashes. Only undo the exact managed form, never discard unrelated edits.
-            string Normalize(string value) => string.Join("\n", value.TrimStart('\uFEFF').ReplaceLineEndings("\n")
-                .Split('\n').Where(line => !Regex.IsMatch(line, @"^\s*model_provider\s*="))).TrimEnd();
-            int marker = text.IndexOf(StartMark, StringComparison.Ordinal);
-            if (!text.TrimEnd().EndsWith(EndMark, StringComparison.Ordinal) ||
-                !text.Contains("model_provider = \"codex_plugin\"", StringComparison.Ordinal) ||
-                Normalize(text[..marker]) != Normalize(originalText))
-                throw new InvalidDataException("旧版配置包含额外修改，无法安全恢复");
-            output = original;
+            try
+            {
+                byte[] original = descriptor.Existed ? File.ReadAllBytes(descriptor.BackupPath) : [];
+                if (descriptor.OriginalHash != null &&
+                    !string.Equals(AsarUtil.Sha256Hex(original), descriptor.OriginalHash, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("原始配置备份校验失败，已保留现场");
+                string originalText = Encoding.UTF8.GetString(original);
+                if (originalText.Contains(StartMark, StringComparison.Ordinal))
+                    throw new InvalidDataException("备份仍包含接管段");
+
+                byte[] candidate;
+                bool candidateMerged = false;
+                if (descriptor.AppliedHash == null)
+                {
+                    // v1 has no hashes. Only undo the exact managed form, never discard unrelated edits.
+                    string Normalize(string value) => string.Join("\n", value.TrimStart('\uFEFF').ReplaceLineEndings("\n")
+                        .Split('\n').Where(line => !Regex.IsMatch(line, @"^\s*model_provider\s*="))).TrimEnd();
+                    int marker = text.IndexOf(StartMark, StringComparison.Ordinal);
+                    if (!text.TrimEnd().EndsWith(EndMark, StringComparison.Ordinal) ||
+                        !text.Contains("model_provider = \"codex_plugin\"", StringComparison.Ordinal) ||
+                        Normalize(text[..marker]) != Normalize(originalText))
+                        throw new InvalidDataException("旧版配置包含额外修改，无法安全恢复");
+                    candidate = original;
+                }
+                else if (string.Equals(hash, descriptor.AppliedHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    candidate = original;
+                }
+                else
+                {
+                    // Codex rewrites unrelated settings (e.g. computer-use pipe env) while running.
+                    // Rebuild the exact applied form from the intact managed block, then merge edits.
+                    string baseText = RecoverOverlay(text, originalText, descriptor.AppliedHash);
+                    candidate = AsarUtil.Utf8(baseText);
+                    candidateMerged = true;
+                }
+                output = candidate;
+                chosenOriginal = original;
+                merged = candidateMerged;
+                existed = descriptor.Existed;
+                found = true;
+                break;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or JsonException)
+            {
+                lastError = ex;
+            }
         }
-        else if (string.Equals(hash, appliedHash, StringComparison.OrdinalIgnoreCase))
+        if (!found)
         {
-            output = original;
-        }
-        else
-        {
-            // Codex rewrites unrelated settings (e.g. computer-use pipe env) while running.
-            // Rebuild the exact applied form from the intact managed block, then merge edits.
-            string baseText = RecoverOverlay(text, originalText, appliedHash);
-            output = AsarUtil.Utf8(baseText);
-            merged = true;
+            if (lastError is InvalidDataException invalid) throw invalid;
+            throw new InvalidDataException("配置恢复记录或备份不可用，已保留配置", lastError);
         }
 
         if (AsarUtil.Sha256File(path) != hash) throw new IOException("恢复时配置已变化");
@@ -116,7 +181,7 @@ public static class ConfigRecovery
             if (AsarUtil.Sha256File(path) != AsarUtil.Sha256Hex(output)) throw new IOException("恢复后配置校验失败");
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
-        log(merged && !output.AsSpan().SequenceEqual(original) ? "已还原配置并保留外部修改，已校验" : "已还原并校验原始配置");
+        log(merged && !output.AsSpan().SequenceEqual(chosenOriginal) ? "已还原配置并保留外部修改，已校验" : "已还原并校验原始配置");
         return true;
     }
 

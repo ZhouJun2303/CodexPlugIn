@@ -53,7 +53,9 @@ static unsafe partial class Surface
             var style = ProgressStyle.Default;
             void Render(Card value, int dpi = 96) => Present(IntPtr.Zero, value, style, dpi, ref width, ref height);
             Render(Card.Compose(null, 1));
-            if (_pixels == null || _pixels[0] != 0 || !InsideCard(20, 20)) return 15;
+            if (_pixels == null || _pixels[0] != 0 || !InsideCard(20, 20) || HasAnimatedRings) return 15;
+            int ringResult = TestRings(Card.Parse(sample)!);
+            if (ringResult != 0) return ringResult;
             SettingsOpen = true;
             style = style with { Show = true };
             Render(card);
@@ -76,10 +78,44 @@ static unsafe partial class Surface
             SettingsOpen = false;
             style = style with { Expanded = false };
             Render(card);
-            if (height != Header || Hots.Any(h => h.Kind == HitKind.Row)) return 20;
+            if (height != Header || Hots.Any(h => h.Kind == HitKind.Row) || HasAnimatedRings) return 20;
+            style = style with { Expanded = true };
+            Render(card);
+            if (!HasAnimatedRings) return 38;
+            style = style with { Layout = MonitorLayout.TopBar };
+            snap = Card.Parse(sample)!;
+            snap.RunningCount = 13;
+            snap.TotalRate = 130;
+            snap.TotalProvisional = false;
+            var summary = Card.Compose(snap, 1);
+            if (summary.Header.Count != "13 个生成中" || summary.Header.Rate != "130") return 39;
+            snap.TotalRate = 0;
+            snap.TotalSampled = false;
+            if (Card.Compose(snap, 1).Header.Rate != "…") return 40;
+            snap.TotalSampled = true;
+            if (Card.Compose(snap, 1).Header.Rate != "0.0") return 41;
+            var many = new Card(card.Header, Enumerable.Range(0, 8)
+                .Select(i => card.Rows[0] with { Id = i.ToString() }).ToList());
+            foreach (var (pixels, dpi) in new[] { (1280, 96), (1920, 96), (3840, 144) })
+            {
+                Offset = 1;
+                RecentFolded = false;
+                Present(IntPtr.Zero, many, style, dpi, ref width, ref height, 0, pixels);
+                foreach (var kind in new[] { HitKind.Next, HitKind.Previous, HitKind.Recent })
+                {
+                    var button = Hots.Single(h => h.Kind == kind);
+                    if (!Hit((button.Left + button.Right) / 2, (button.Top + button.Bottom) / 2, kind)
+                        || !Hit(button.Left, button.Top, kind) || !Hit(button.Right - 1, button.Bottom - 1, kind)) return 42;
+                }
+                RecentFolded = true;
+                Offset = 100;
+                Present(IntPtr.Zero, many, style, dpi, ref width, ref height, 0, pixels);
+                if (Hots.Any(h => h.Id == "7") || !Hots.Any(h => h.Id == "6") ||
+                    !Hots.Any(h => h.Kind == HitKind.Reset)) return 43;
+            }
         }
         finally { Release(); }
-        if (_pixels != null || _mask != null || Hots.Count != 0 || Fonts.Count != 0) return 21;
+        if (_pixels != null || _mask != null || Hots.Count != 0 || Fonts.Count != 0 || HasAnimatedRings) return 21;
         var dir = Directory.CreateTempSubdirectory("codex-card-");
         try
         {
@@ -88,11 +124,69 @@ static unsafe partial class Surface
             var style = DataFiles.ReadProgress(path);
             if (!style.Show || style.Opacity != 0.5) return 22;
             style = style with { Background = 0.41, Expanded = false };
-            DataFiles.WriteProgress(path, style);
+            DataFiles.WriteProgressAsync(path, style, HitKind.Background, HitKind.Fold).GetAwaiter().GetResult();
             if (DataFiles.ReadProgress(path) != style || !DataFiles.TryReadPosition(path, out int x, out int y) ||
                 x != 42 || y != 16 || !File.ReadAllText(path).Contains("other")) return 23;
+            File.WriteAllText(path, """{"layout":"topbar","progressOpacity":0.9,"Left":43}""");
+            DataFiles.WriteProgressAsync(path, style, HitKind.Fold).GetAwaiter().GetResult();
+            var saved = DataFiles.ReadProgress(path);
+            if (saved.Layout != MonitorLayout.TopBar || saved.Opacity != 0.9 || saved.Expanded ||
+                File.Exists(path + ".lock")) return 44;
         }
         finally { dir.Delete(true); }
+        return 0;
+    }
+
+    static int TestRings(SnapshotFile snap)
+    {
+        int width = 0, height = 0;
+        var row = snap.Rows![0];
+        row.ContextLeft = 590; // 41% used
+        void Render(double elapsed = 0, long now = 1) =>
+            Present(IntPtr.Zero, Card.Compose(snap, now), ProgressStyle.Default, 96, ref width, ref height, elapsed);
+        uint[] Region(int top, int inset = 0)
+        {
+            int side = 28 - 2 * inset;
+            var pixels = new uint[side * side];
+            for (int y = 0; y < side; y++)
+                new ReadOnlySpan<uint>(_pixels + (top + inset + y) * width + 18 + inset, side)
+                    .CopyTo(pixels.AsSpan(y * side));
+            return pixels;
+        }
+        const int first = Header + 37;
+        int second = first + RowHeight(Card.Compose(snap, 1).Rows[0], ProgressStyle.Default);
+        Render();
+        var start = Region(first);
+        var digits = Region(first, 7);
+        var unknown = Region(second);
+        if (!HasAnimatedRings || !PaintRings(656)) return 29;
+        var middle = Region(first);
+        if (start.SequenceEqual(middle) || !digits.SequenceEqual(Region(first, 7)) ||
+            unknown.SequenceEqual(Region(second)) || PaintRings(656)) return 30;
+        row.Rate++;
+        Render(656);
+        if (!middle.SequenceEqual(Region(first))) return 31;
+        PaintRings(1400);
+        var full = Region(first);
+        if (middle.SequenceEqual(full) || !digits.SequenceEqual(Region(first, 7))) return 32;
+        PaintRings(1600);
+        if (!start.SequenceEqual(Region(first)) || !unknown.SequenceEqual(Region(second))) return 33;
+        Render(now: 6000);
+        if (HasAnimatedRings || !full.SequenceEqual(Region(first))) return 34;
+        row.Running = snap.Rows[1].Running = false;
+        Render();
+        if (HasAnimatedRings || PaintRings(800) || !full.SequenceEqual(Region(first))) return 35;
+        row.Running = true;
+        row.ContextLeft = row.ContextWindow;
+        Render();
+        var zero = Region(first);
+        if (!PaintRings(800) || zero.SequenceEqual(Region(first))) return 36;
+        row.ContextLeft = 999;
+        Render();
+        if (!PaintRings(800)) return 39;
+        row.CompletedAt = 1;
+        Render();
+        if (HasAnimatedRings) return 37;
         return 0;
     }
 }

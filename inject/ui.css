@@ -77,7 +77,8 @@
 
 /* ---------- Panel ---------- */
 #cp-panel {
-  position: fixed; top: 0; right: 0; height: 100vh; width: 420px; max-width: 94vw;
+  /* Keep Codex's native/web titlebar controls clickable while the panel is open. */
+  position: fixed; top: 42px; right: 0; height: calc(100vh - 42px); width: 420px; max-width: 94vw;
   background: var(--cp-bg); border-left: 1px solid var(--cp-border);
   box-shadow: var(--cp-shadow); display: flex; flex-direction: column;
   pointer-events: auto; z-index: 2; -webkit-app-region: no-drag;
@@ -87,8 +88,7 @@
 @keyframes cp-slide-in { from { transform: translateX(24px); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
 .cp-header {
   display: flex; align-items: flex-end; justify-content: space-between; gap: 12px;
-  /* Leave room for the Codex window titlebar controls (top-right min/max/close). */
-  padding: 42px 18px 14px; border-bottom: 1px solid var(--cp-border); flex: 0 0 auto;
+  padding: 14px 18px; border-bottom: 1px solid var(--cp-border); flex: 0 0 auto;
   background: var(--cp-bg); -webkit-app-region: no-drag;
 }
 .cp-title { font-size: 17px; font-weight: 650; line-height: 28px; }
@@ -288,6 +288,9 @@
 }
 .cp-draft-profile { padding: 6px 10px; border-radius: 8px; background: var(--cp-accent-soft); }
 .cp-draft-profile .cp-request-profile { margin: 0; font-size: 12px; }
+.cp-draft-summary { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.cp-draft-provider-name { font-size: 12px; font-weight: 650; color: var(--cp-text); }
+.cp-draft-summary .cp-request-profile { flex: 1; min-width: 0; }
 .cp-follow { margin: 10px 0; }
 .cp-idle { font-size: 12px; line-height: 23px; color: var(--cp-text-2); }
 .cp-rates {
@@ -476,27 +479,14 @@
 }
 #cp-toast.show { opacity: 1; }
 
-/* ---------- Confirm modal ---------- */
-#cp-modal {
-  position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-  background: rgba(15, 23, 42, 0.42); pointer-events: auto; z-index: 5;
+/* Keep the composer covered only during the provider save round trip. */
+#cp-saving {
+  position: fixed; inset: 42px 0 0; z-index: 5; pointer-events: auto; cursor: progress;
+  display: grid; place-items: center; background: rgba(15, 23, 42, .25);
+  color: var(--cp-text); font-weight: 600; -webkit-app-region: no-drag;
 }
-#cp-modal[hidden] { display: none; }
-.cp-modal-card {
-  width: 384px; max-width: 90vw; background: var(--cp-bg); color: var(--cp-text);
-  border: 1px solid var(--cp-border); border-radius: 14px; box-shadow: var(--cp-shadow);
-  padding: 18px; animation: cp-modal-in 0.12s ease-out;
-}
-@keyframes cp-modal-in { from { transform: scale(0.97); opacity: 0; } to { transform: scale(1); opacity: 1; } }
-.cp-modal-title { font-size: 15px; font-weight: 650; margin-bottom: 8px; }
-.cp-modal-desc { font-size: 12.5px; color: var(--cp-text-2); margin-bottom: 10px; }
-.cp-modal-warn {
-  font-size: 12px; color: var(--cp-text-2); background: var(--cp-bg-soft);
-  border: 1px solid var(--cp-border); border-radius: 10px; padding: 9px 11px;
-  margin-top: 10px; line-height: 1.55;
-}
-.cp-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
-.cp-mini-card { border: 1px solid var(--cp-border); border-radius: 10px; padding: 10px 12px; background: var(--cp-bg-soft); }
+#cp-saving[hidden] { display: none; }
+#cp-saving span { padding: 12px 20px; background: var(--cp-bg); border-radius: 12px; box-shadow: var(--cp-shadow); }
 @media (max-width: 400px) {
   .cp-provider-head { flex-wrap: wrap; gap: 6px 10px; }
   .cp-provider-info { flex-basis: calc(100% - 44px); }

@@ -13,6 +13,8 @@ public partial class UpdateWindow : Window
     private string _availableError = "";
     private bool _checking;
     private bool _downloading;
+    private bool _closed;
+    private CancellationTokenSource? _checkCts;
     private int? _lastPercent;
     private string _releaseUrl = "";
 
@@ -22,7 +24,12 @@ public partial class UpdateWindow : Window
         VersionText.Text = $"CodexPlugIn {ToolInfo.Version}";
         _releaseUrl = ToolInfo.ReleaseUrl;
         Loaded += async (_, _) => await CheckAsync();
-        Closing += (_, _) => { try { _cts?.Cancel(); } catch { /* ignore */ } };
+        Closing += (_, _) =>
+        {
+            _closed = true;
+            try { _checkCts?.Cancel(); } catch { /* ignore */ }
+            try { _cts?.Cancel(); } catch { /* ignore */ }
+        };
     }
 
     private void ShowPanel(UIElement panel)
@@ -45,13 +52,16 @@ public partial class UpdateWindow : Window
         if (_checking || _downloading) return;
         _checking = true;
         _notice = null;
+        _checkCts?.Dispose();
+        _checkCts = new CancellationTokenSource();
         CheckButton.IsEnabled = false;
         HeaderMeta.Text = "正在检查更新…";
         ShowPanel(PanelChecking);
         try
         {
             var source = UpdateSource.FromEnvironment();
-            var result = await UpdateService.CheckForUpdateAsync(source, auto: false);
+            var result = await UpdateService.CheckForUpdateAsync(source, auto: false, _checkCts.Token);
+            if (_closed) return;
             HeaderMeta.Text = "上次检查 " + DateTime.Now.ToString("HH:mm") + " · 当前版本 " + ToolInfo.Version;
             if (!string.IsNullOrEmpty(result.ReleaseUrl)) _releaseUrl = result.ReleaseUrl;
             if (!result.Ok)
@@ -74,13 +84,19 @@ public partial class UpdateWindow : Window
         }
         catch (Exception ex)
         {
+            if (_closed || ex is OperationCanceledException) return;
             ErrorMessageText.Text = "检查更新失败：" + ex.Message;
             ShowPanel(PanelError);
         }
         finally
         {
             _checking = false;
-            if (PanelChecking.Visibility == Visibility.Visible) CheckButton.IsEnabled = true;
+            // The result panels replace the checking panel before this finally
+            // block runs. Keep the header action available so a current/error
+            // result can always be checked again.
+            if (!_closed) CheckButton.IsEnabled = !_downloading;
+            _checkCts?.Dispose();
+            _checkCts = null;
         }
     }
 
@@ -170,23 +186,26 @@ public partial class UpdateWindow : Window
         {
             string stagedPath = await UpdateService.DownloadUpdateAsync(notice, source, progress =>
             {
-                Dispatcher.BeginInvoke(new Action(() => OnProgress(progress)));
+                if (!_closed) Dispatcher.BeginInvoke(new Action(() => OnProgress(progress)));
             }, _cts.Token);
+            if (_closed) return;
             _phase = UpdatePhase.Ready;
             _lastPercent = 100;
             ShowAvailable();
-            await Task.Delay(700);
+            await Task.Delay(700, _cts.Token);
             UpdateService.LaunchUpdater(stagedPath);
             Application.Current.Shutdown(0);
         }
         catch (OperationCanceledException)
         {
+            if (_closed) return;
             _phase = UpdatePhase.Cancelled;
             _downloading = false;
             ShowAvailable();
         }
         catch (Exception ex)
         {
+            if (_closed) return;
             _phase = UpdatePhase.Error;
             _availableError = "更新失败：" + ex.Message;
             _downloading = false;
@@ -202,7 +221,7 @@ public partial class UpdateWindow : Window
 
     private void OnProgress(UpdateProgress progress)
     {
-        if (!_downloading) return;
+        if (_closed || !_downloading || _phase == UpdatePhase.Ready) return;
         if (progress.Phase == UpdatePhase.Downloading)
         {
             _lastPercent = progress.Percent;

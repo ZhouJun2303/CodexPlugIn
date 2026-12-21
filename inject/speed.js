@@ -10,11 +10,25 @@ const RESCAN_MS = 30 * 1000;
 const BLOCK_SIZE = 4 * 1024 * 1024;
 const WINDOW_MS = 60000;
 const MAX_REQUEST_POINTS = 31;
+const MAX_REQUEST_METERS = 256;
+const REQUEST_IDLE_MS = 60 * 60 * 1000;
+const MAX_GUARDIAN_THREADS = 1024;
+const MAX_FIRST_TOKEN_ENTRIES = 64;
 
 function readTokens(usage) {
   if (!usage || typeof usage !== 'object') return null;
   const v = usage.output_tokens;
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+// Without a cumulative usage record, only output tokens are additive across
+// requests. last_token_usage.total_tokens repeats the shared prompt footprint.
+function fallbackTotalTokens(usage) {
+  const output = readTokens(usage);
+  if (output != null) return output;
+  const input = usage && usage.input_tokens;
+  if (typeof input === 'number' && Number.isFinite(input) && input > 0) return 0;
+  return readTotalTokens(usage) ?? 0;
 }
 
 function readTotalTokens(usage) {
@@ -69,15 +83,18 @@ class TurnMeter {
     this.totalTokens = 0;
     this._usageTotal = null;
     this._fallbackUsageTotal = 0;
+    this._fallbackOutputTotal = 0;
     this.model = '';
     this.reasoningEffort = '';
   }
 
-  _finalize(at) {
+  _finalize(at, include = true) {
     if (this.finalized) return;
     const end = Math.max(this.started, Number.isFinite(at) ? at : (this.lastEvent || this.started));
-    this.completedTokens += this.output;
-    this.completedMs += Math.max(0, end - this.started);
+    if (include) {
+      this.completedTokens += this.output;
+      this.completedMs += Math.max(0, end - this.started);
+    }
     this.ended = end;
     this.finalized = true;
   }
@@ -132,7 +149,7 @@ class TurnMeter {
       case 'turn_failed':
         if (id == null || this.turnId == null || id === this.turnId) {
           this.running = false;
-          this._finalize(at);
+          this._finalize(at, this.output > 0);
         }
         break;
       case 'token_count': {
@@ -154,18 +171,30 @@ class TurnMeter {
           this._usageTotal = usageTotal;
           this._fallbackUsageTotal = 0;
         } else if (usageLast != null) {
-          totalDelta = usageLast;
-          this._fallbackUsageTotal += usageLast;
+          const fallback = this._usageTotal == null ? fallbackTotalTokens(info.last_token_usage) : usageLast;
+          totalDelta = fallback;
+          this._fallbackUsageTotal += fallback;
         }
         if (totalDelta != null) this.totalTokens = Math.max(0, this.totalTokens + totalDelta);
         const total = readTokens(info.total_token_usage);
         const last = readTokens(info.last_token_usage);
-        let delta;
-        if (this.cumulative != null && total != null && total >= this.cumulative) delta = total - this.cumulative;
-        else if (last != null) delta = last;
-        else if (this.cumulative == null && total != null) delta = total;
-        if (total != null) this.cumulative = total;
-        if (!this.running || delta == null || !(delta > 0) || at < this.previous) break;
+        let delta = null;
+        if (total != null) {
+          const base = this.cumulative != null && total >= this.cumulative ? this.cumulative : 0;
+          delta = total - base - this._fallbackOutputTotal;
+          this.cumulative = total;
+          this._fallbackOutputTotal = 0;
+        } else if (last != null) {
+          delta = last;
+          this._fallbackOutputTotal += last;
+        }
+        if (!this.running || delta == null || !(delta > 0)) break;
+        if (at < this.previous) {
+          // Wall clock moved backwards. Keep the reported tokens, but discard
+          // the malformed interval instead of advancing the cumulative baseline.
+          this.output += delta;
+          break;
+        }
         if (!this.sampled) this.firstSample = at;
         this._trim(at);
         this.intervals.push({ from: this.previous, to: at, tokens: delta });
@@ -177,7 +206,7 @@ class TurnMeter {
       default:
         break;
     }
-    this.lastEvent = at;
+    this.lastEvent = Math.max(this.lastEvent, at);
   }
 
   rate(now) {
@@ -269,6 +298,7 @@ class RequestMeter {
     this.lastEvent = 0;
     this.firstTokenMs = null;
     this.firstTokenTrend = [];
+    this.firstTokenEntries = [];
     this.live = new Map();
     this.model = '';
     this.reasoningEffort = '';
@@ -299,19 +329,44 @@ class RequestMeter {
   progress(sample) {
     const started = Number(sample && sample.started);
     const ended = Number(sample && sample.ended);
+    const elapsedMs = Number(sample && sample.elapsedMs);
     const tokens = Number(sample && sample.tokens);
+    const duration = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : ended - started;
     if (sample?.requestId == null || !Number.isFinite(started) || !Number.isFinite(ended) ||
-        ended <= started || !Number.isFinite(tokens) || tokens <= 0) return false;
+        !Number.isFinite(duration) || duration <= 0 || !Number.isFinite(tokens) || tokens <= 0) return false;
     if (sample.turnId && this.turnId && sample.turnId !== this.turnId) return true;
     if (this.requestId != null && sample.requestId !== this.requestId) return true;
-    this.live.set(String(sample.requestId), { turnId: sample.turnId || '', started, ended, tokens });
+    this.live.set(String(sample.requestId), { turnId: sample.turnId || '', started, ended, elapsedMs: duration, tokens });
     this.lastEvent = Math.max(this.lastEvent, ended);
     return true;
   }
 
+  _syncFirstToken() {
+    this.firstTokenTrend = this.firstTokenEntries.slice(-MAX_REQUEST_POINTS).map((entry) => entry.value);
+    this.firstTokenMs = this.firstTokenEntries.length
+      ? this.firstTokenEntries[this.firstTokenEntries.length - 1].value : null;
+  }
+
+  recordFirstToken(requestId, value) {
+    this.firstTokenEntries.push({ requestId, value, committed: false });
+    if (this.firstTokenEntries.length > MAX_FIRST_TOKEN_ENTRIES) this.firstTokenEntries.shift();
+    this.awaitingFirstToken = false;
+    this._syncFirstToken();
+  }
+
   cancel(requestId) {
     if (requestId == null) return false;
-    return this.live.delete(String(requestId));
+    let changed = this.live.delete(String(requestId));
+    if (this.requestId === requestId) this.awaitingFirstToken = false;
+    for (let i = this.firstTokenEntries.length - 1; i >= 0; i--) {
+      const entry = this.firstTokenEntries[i];
+      if (entry.requestId !== requestId || entry.committed) continue;
+      this.firstTokenEntries.splice(i, 1);
+      this._syncFirstToken();
+      changed = true;
+      break;
+    }
+    return changed;
   }
 
   _liveRate() {
@@ -320,27 +375,35 @@ class RequestMeter {
       if (this.turnId && item.turnId && item.turnId !== this.turnId) continue;
       if (!best || item.started >= best.started) best = item;
     }
-    return best ? +(best.tokens / (Math.max(1, best.ended - best.started) / 1000)).toFixed(3) : null;
+    return best ? +(best.tokens / (Math.max(1, best.elapsedMs) / 1000)).toFixed(3) : null;
   }
 
   accept(sample) {
     const started = Number(sample && sample.started);
     const ended = Number(sample && sample.ended);
+    const elapsedMs = Number(sample && sample.elapsedMs);
     const tokens = Number(sample && sample.outputTokens);
-    if (!Number.isFinite(started) || !Number.isFinite(ended) || ended <= started ||
+    const duration = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : ended - started;
+    if (!Number.isFinite(started) || !Number.isFinite(ended) || !Number.isFinite(duration) || duration <= 0 ||
         !Number.isFinite(tokens) || tokens < 0) return false;
+    if (sample.requestId != null) {
+      const entry = this.firstTokenEntries.find((item) => item.requestId === sample.requestId);
+      if (entry) entry.committed = true;
+    }
     // A retry or another turn can start before this response finishes.
     // Only the active request may clear a newer request's live sample.
-    if (sample.requestId == null || this.requestId == null || sample.requestId === this.requestId) this.live.clear();
+    if (sample.requestId == null || this.requestId == null || sample.requestId === this.requestId) {
+      this.live.clear();
+      this.awaitingFirstToken = false;
+    }
     if (sample.requestId == null || this.requestId == null) this.note(sample.turnId, started, sample.requestId);
     this.lastEvent = Math.max(this.lastEvent, ended);
-    const elapsed = ended - started;
     if (!sample.turnId || sample.turnId === this.turnId) {
-      this.points.push(+(tokens / (elapsed / 1000)).toFixed(3));
+      this.points.push(+(tokens / (duration / 1000)).toFixed(3));
       if (this.points.length > MAX_REQUEST_POINTS) this.points.shift();
     }
     this.totalTokens += tokens;
-    this.totalMs += elapsed;
+    this.totalMs += duration;
     return true;
   }
 
@@ -388,10 +451,29 @@ class SpeedMeter {
     if (!threadId) return null;
     let meter = this.requestMeters.get(threadId);
     if (!meter) {
+      if (this.requestMeters.size >= MAX_REQUEST_METERS) this._pruneRequestMeters();
       meter = new RequestMeter(threadId);
       this.requestMeters.set(threadId, meter);
+      if (this.requestMeters.size > MAX_REQUEST_METERS) this._pruneRequestMeters();
     }
     return meter;
+  }
+
+  _pruneRequestMeters(now = Date.now()) {
+    for (const [id, meter] of this.requestMeters) {
+      if (meter.live.size) continue;
+      if (now - (meter.lastEvent || 0) > REQUEST_IDLE_MS) this.requestMeters.delete(id);
+    }
+    while (this.requestMeters.size > MAX_REQUEST_METERS) {
+      let oldestId = null;
+      let oldest = Infinity;
+      for (const [id, meter] of this.requestMeters) {
+        const at = meter.lastEvent || 0;
+        if (at < oldest) { oldest = at; oldestId = id; }
+      }
+      if (oldestId == null) break;
+      this.requestMeters.delete(oldestId);
+    }
   }
 
   noteRequest(sample) {
@@ -402,17 +484,16 @@ class SpeedMeter {
   }
 
   noteFirstToken({ threadId, requestId, firstTokenMs }) {
-    const meter = this.requestMeters.get(threadId);
+    const meter = this.requestMeters.get(canonicalThreadId(threadId));
     if (!meter?.awaitingFirstToken || requestId !== meter.requestId ||
         !Number.isFinite(firstTokenMs) || firstTokenMs < 0) return;
-    meter.firstTokenMs = firstTokenMs;
-    meter.firstTokenTrend.push(firstTokenMs);
-    if (meter.firstTokenTrend.length > MAX_REQUEST_POINTS) meter.firstTokenTrend.shift();
-    meter.awaitingFirstToken = false;
+    meter.recordFirstToken(requestId, firstTokenMs);
   }
 
   noteRequestProgress(sample) {
-    const meter = sample?.cancelled ? this.requestMeters.get(sample.threadId) : this._requestMeter(sample && sample.threadId);
+    const meter = sample?.cancelled
+      ? this.requestMeters.get(canonicalThreadId(sample.threadId))
+      : this._requestMeter(sample && sample.threadId);
     if (!meter) return false;
     if (sample.cancelled) return meter.cancel(sample.requestId);
     return meter.progress(sample);
@@ -478,7 +559,7 @@ class SpeedMeter {
     visit(path.join(this.codexHome, 'archived_sessions'), 3);
     visit(path.join(this.codexHome, 'sessions'), 0);
     this.lastIndex = now;
-    return this.index.keys();
+    return this.historyFiles.keys();
   }
 
   // Rollouts stay in the creation date folder when an old thread is resumed.
@@ -520,9 +601,29 @@ class SpeedMeter {
     return this.sessions.get(file)?.meter;
   }
 
+  _resolveOwner(id) {
+    let current = id;
+    const seen = new Set([current]);
+    for (let depth = 0; depth < 16; depth++) {
+      const next = this.sessions.get(this.watched.get(current))?.owner;
+      if (!next || seen.has(next)) break;
+      seen.add(next);
+      current = next;
+    }
+    return current;
+  }
+
   ownerOf(id) {
-    this.watch(id);
-    return this.sessions.get(this.watched.get(id))?.owner || id;
+    let current = id;
+    const seen = new Set();
+    for (let depth = 0; current && depth < 16 && !seen.has(current); depth++) {
+      seen.add(current);
+      this.watch(current);
+      const next = this.sessions.get(this.watched.get(current))?.owner;
+      if (!next || next === current || seen.has(next)) break;
+      current = next;
+    }
+    return current || id;
   }
 
   _watchFolder(folder) {
@@ -567,6 +668,19 @@ class SpeedMeter {
         this.index.set(id, full);
       }
     }
+    // Codex can remove all history from its UI without emitting a file
+    // watcher event for every rollout. Reconcile the filename indexes during
+    // the bounded rescan so deleted conversations disappear from "全部对话"
+    // promptly while the currently selected/request-backed thread can still
+    // be shown from its in-memory state.
+    if (rescan) {
+      for (const [id, full] of this.index) {
+        if (!fs.existsSync(full)) this.index.delete(id);
+      }
+      for (const [id, full] of this.historyFiles) {
+        if (!fs.existsSync(full)) this.historyFiles.delete(id);
+      }
+    }
     for (const [full, session] of this.sessions) {
       const active = session.meter?.running && now - session.meter.lastEvent <= ACTIVE_MS;
       if (active || now - session.lastWatch < ACTIVE_MS || now - session.lastChange < RESCAN_MS) {
@@ -578,11 +692,15 @@ class SpeedMeter {
     for (const full of files) {
       try { this._readFile(full, now, true); } catch (e) { log('speed read error', path.basename(full), e.message); }
     }
+    this._pruneRequestMeters(now);
   }
 
   _forget(full) {
     const id = this.sessions.get(full)?.id;
-    if (this.watched.get(id) === full) this.watched.delete(id);
+    if (id && this.watched.get(id) === full) {
+      this.watched.delete(id);
+      this.guardianThreads.delete(id);
+    }
     this.sessions.delete(full);
   }
 
@@ -668,14 +786,16 @@ class SpeedMeter {
         // uses the parent conversation's provider. Titles can be user-edited.
         if (entry.payload.thread_source === 'guardian_review' || entry.payload.source?.subagent?.other === 'guardian') {
           this.guardianThreads.add(id);
+          if (this.guardianThreads.size > MAX_GUARDIAN_THREADS) {
+            this.guardianThreads.delete(this.guardianThreads.values().next().value);
+          }
         }
         // Only an explicit subagent relationship joins a parent conversation.
         // A fork, or an unrelated chat sharing a session header, stays isolated.
         const parent = canonicalThreadId(entry.payload.parent_thread_id);
         const root = canonicalThreadId(entry.payload.session_id);
-        if (entry.payload.source?.subagent && parent && parent !== id && root && root !== id) {
-          session.owner = root;
-        }
+        const owner = root && root !== id ? root : parent && parent !== id ? parent : '';
+        if (entry.payload.source?.subagent && owner) session.owner = owner;
         session.meter = new TurnMeter(id);
       } catch (_) { /* ignore malformed line */ }
       return;
@@ -692,7 +812,7 @@ class SpeedMeter {
       const active = m.running && now - m.lastEvent <= ACTIVE_MS;
       if (selected !== undefined && !active && session.id !== selected && !inFlight?.has(session.id)) continue;
       out[session.id] = m.snapshot(now, this.requestMeters.get(session.id));
-      if (session.owner) out[session.id].ownerId = session.owner;
+      if (session.owner) out[session.id].ownerId = this._resolveOwner(session.id);
     }
     // A request ID alone is not evidence of a user conversation. The selected
     // thread can legitimately start streaming before its rollout is created.
@@ -717,6 +837,13 @@ class SpeedMeter {
     for (const watcher of this.folderWatchers.values()) watcher.close();
     this.folderWatchers.clear();
     this.changed.clear();
+    this.sessions.clear();
+    this.watched.clear();
+    this.index.clear();
+    this.historyFiles.clear();
+    this.guardianThreads.clear();
+    this.requestMeters.clear();
+    this.completed.length = 0;
   }
 }
 

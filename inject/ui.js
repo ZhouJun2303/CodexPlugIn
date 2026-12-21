@@ -23,8 +23,9 @@
   };
   var H = window.__codexHud;
   var toastTimer = null;
-  var pendingConfirm = null;
   var saving = '';
+  var saveTimer = null;
+  var savingAction = null;
 
   // ---------- helpers ----------
   function el(tag, attrs, children) {
@@ -89,7 +90,22 @@
     var s = String(id || '');
     return s.length > 8 ? s.slice(0, 8) : s;
   }
+  var actionOrigins = typeof WeakMap === 'function' ? new WeakMap() : null;
+  function selectionAction(a) {
+    if (!a) return false;
+    if (a.type === 'bindThread') return true;
+    if (a.type === 'setDefaultProvider' || a.type === 'setDeepseekEffort') {
+      return !!a.threadId || saving === 'queued';
+    }
+    return false;
+  }
   function send(action) {
+    if (actionOrigins && selectionAction(action)) {
+      actionOrigins.set(action, {
+        threadId: state && state.threadId ? String(state.threadId) : '',
+        clientThreadId: state && state.clientThreadId ? String(state.clientThreadId) : '',
+      });
+    }
     outbox.push(action);
   }
   function isDarkTheme() {
@@ -110,12 +126,13 @@
   var layer = el('div', { id: 'cp-layer', 'data-theme': 'light' });
   var panel = el('aside', { id: 'cp-panel', hidden: true });
   var quick = el('div', { id: 'cp-quick', hidden: true, role: 'menu', 'aria-label': '选择供应商' });
-  var modal = el('div', { id: 'cp-modal', hidden: true });
   var hud = el('div', { id: 'cp-hud', hidden: true, role: 'group', 'aria-label': '对话输出速度' });
+  var saveShield = el('div', { id: 'cp-saving', hidden: true, role: 'status', 'aria-live': 'polite' });
+  saveShield.innerHTML = '<span>正在保存供应商设置…</span>';
+  layer.appendChild(saveShield);
   var toast = el('div', { id: 'cp-toast' });
   layer.appendChild(panel);
   layer.appendChild(quick);
-  layer.appendChild(modal);
   layer.appendChild(hud);
   layer.appendChild(toast);
   shadow.appendChild(styleEl);
@@ -407,6 +424,12 @@
   function findProvider(st, id) { return H.findProvider(st, id); }
   function providerProfile(st, provider) { return H.providerProfile(st, provider, ui.picker); }
   function currentProfile(st) { return H.currentProfile(st, ui.picker); }
+  function draftProviderHtml(st, profile) {
+    var provider = findProvider(st, effectiveProviderId(st));
+    var name = provider ? provider.name : '供应商不可用';
+    return '<div class="cp-draft-summary"><span class="cp-draft-provider-name">供应商 ' + esc(name) + '</span>' +
+      H.requestProfileHtml(profile, true) + '</div>';
+  }
 
   var pickerSyncQueued = false;
   function syncPickerFromHost() {
@@ -670,7 +693,7 @@
     if (st.pendingProviderId) {
       h += '<div class="cp-hint">本轮结束或停止后切换到「' + esc(providerNameOf(st, st.pendingProviderId)) + '」。</div>';
     } else if (st.speed && st.speed.running) {
-      h += '<div class="cp-hint">确认后将在本轮结束或停止后切换供应商。</div>';
+      h += '<div class="cp-hint">选择其他供应商后将在本轮结束或停止后切换。</div>';
     }
     if (ui.editing) {
       h += editorHtml(st);
@@ -701,8 +724,13 @@
         return '<label><input type="radio" name="cp-recent-count" data-cp-field="pref-recent-count" value="' + n + '"' +
           (n === (st.prefs?.recentCount || 2) ? ' checked' : '') + '><span>' + n + '</span></label>';
       }).join('') + '</div></div>' +
+      '<div class="cp-pref-row cp-between"><label for="cp-monitor-layout">独立悬浮布局</label>' +
+      '<select id="cp-monitor-layout" data-cp-field="pref-monitor-layout" style="width:150px;">' +
+      '<option value="card"' + ((st.monitor?.prefs?.layout || 'card') === 'card' ? ' selected' : '') + '>卡片</option>' +
+      '<option value="topbar"' + (st.monitor?.prefs?.layout === 'topbar' ? ' selected' : '') + '>顶部横条</option>' +
+      '</select></div>' +
       '<div class="cp-pref-row"><label><input type="checkbox" data-cp-field="pref-entry"' + (!st.prefs || st.prefs.entrySpeedVisible !== false ? ' checked' : '') + '> 侧栏显示运行中任务的总速度</label></div>' +
-      '<div class="cp-hint">点击桌面悬浮卡片右上角的齿轮，可调整卡片背景和两处的上下文进度条。两个开关可以同时打开。</div>' +
+      '<div class="cp-hint">点击桌面悬浮卡片右上角的齿轮，可调整卡片背景和上下文进度条。内置悬浮和桌面悬浮可以同时显示。</div>' +
       '</div></div>';
 
     // Status footer
@@ -728,22 +756,138 @@
     }
   }
 
-  // Keep the list's scroll position and keyboard focus during speed updates.
+  function domNodeKey(node) {
+    if (!node || node.nodeType !== 1 || !node.getAttribute) return '';
+    var id = node.getAttribute('id');
+    if (id) return '#' + id;
+    var field = node.getAttribute('data-cp-hud-field') || node.getAttribute('data-cp-field');
+    if (field) return '@' + field;
+    if (node.getAttribute('data-cp-hud-deepseek')) return '@hud-deepseek';
+    var ring = node.getAttribute('data-cp-ring');
+    if (ring) return '@ring:' + ring;
+    var card = node.getAttribute('data-provider-card');
+    if (card) return '@provider:' + card;
+    var action = node.getAttribute('data-cp-action');
+    if (action) return '@action:' + action + ':' + (node.getAttribute('data-id') || '');
+    if (node.classList && typeof node.classList.contains === 'function' && node.classList.contains('cp-live-list')) return '.cp-live-list';
+    return '';
+  }
+
+  function morphAttributes(cur, nxt) {
+    var i, attr;
+    for (i = cur.attributes.length - 1; i >= 0; i--) {
+      attr = cur.attributes[i];
+      if (attr && !nxt.hasAttribute(attr.name)) cur.removeAttribute(attr.name);
+    }
+    for (i = 0; i < nxt.attributes.length; i++) {
+      attr = nxt.attributes[i];
+      if (cur.getAttribute(attr.name) !== attr.value) cur.setAttribute(attr.name, attr.value);
+    }
+  }
+
+  function morphChildren(curParent, nextParent) {
+    var curNodes = Array.prototype.slice.call(curParent.childNodes || []);
+    var nextNodes = Array.prototype.slice.call(nextParent.childNodes || []);
+    var used = [];
+    var i, j;
+    for (i = 0; i < curNodes.length; i++) used[i] = false;
+    function sameNodeType(a, b) {
+      if (a.nodeType !== b.nodeType) return false;
+      if (a.nodeType !== 1) return true;
+      return a.tagName === b.tagName && a.namespaceURI === b.namespaceURI;
+    }
+    var desired = [];
+    for (i = 0; i < nextNodes.length; i++) {
+      var nxt = nextNodes[i];
+      var match = -1;
+      var key = domNodeKey(nxt);
+      if (key) {
+        for (j = 0; j < curNodes.length; j++) {
+          if (!used[j] && domNodeKey(curNodes[j]) === key) { match = j; break; }
+        }
+      }
+      if (match < 0 && i < curNodes.length && !used[i] && sameNodeType(curNodes[i], nxt)) match = i;
+      if (match < 0) {
+        for (j = 0; j < curNodes.length; j++) {
+          if (!used[j] && sameNodeType(curNodes[j], nxt)) { match = j; break; }
+        }
+      }
+      if (match >= 0) {
+        used[match] = true;
+        desired.push(morphNode(curNodes[match], nxt));
+      } else {
+        desired.push(nxt);
+      }
+    }
+    for (j = 0; j < curNodes.length; j++) {
+      if (!used[j]) curParent.removeChild(curNodes[j]);
+    }
+    var ref = curParent.firstChild;
+    for (i = 0; i < desired.length; i++) {
+      var node = desired[i];
+      if (node === ref) ref = ref.nextSibling;
+      else curParent.insertBefore(node, ref);
+    }
+  }
+
+  function morphNode(cur, nxt) {
+    if (cur.nodeType !== nxt.nodeType) return nxt;
+    if (cur.nodeType === 3 || cur.nodeType === 8) {
+      if (cur.nodeValue !== nxt.nodeValue) cur.nodeValue = nxt.nodeValue;
+      return cur;
+    }
+    if (cur.nodeType !== 1) return cur;
+    if (cur.tagName !== nxt.tagName || cur.namespaceURI !== nxt.namespaceURI) return nxt;
+    morphAttributes(cur, nxt);
+    var tag = String(cur.tagName || '').toUpperCase();
+    if (tag === 'SELECT') {
+      morphChildren(cur, nxt);
+      if (cur.value !== nxt.value) cur.value = nxt.value;
+      return cur;
+    }
+    if (tag === 'TEXTAREA') {
+      if (cur.value !== nxt.value) cur.value = nxt.value;
+      return cur;
+    }
+    morphChildren(cur, nxt);
+    return cur;
+  }
+
+  function canMorphDom(target) {
+    return !!(target && target.nodeType === 1 && typeof target.replaceChild === 'function' &&
+      typeof target.insertBefore === 'function' && typeof document !== 'undefined' &&
+      typeof document.createElement === 'function');
+  }
+
+  // Keep the list's scroll position, focus and form controls during speed updates.
   function updateSpeeds(target, html) {
     if (!target || target.__html === html) return;
     var list = target.querySelector('.cp-live-list');
     var focused = shadow.activeElement;
     var selector = '';
-    if (focused && target.contains(focused) && focused.hasAttribute('data-cp-action')) {
-      selector = '[data-cp-action="' + focused.getAttribute('data-cp-action') + '"]';
-      if (focused.hasAttribute('data-id')) selector += '[data-id="' + focused.getAttribute('data-id') + '"]';
+    if (focused && target.contains && target.contains(focused)) {
+      if (focused.hasAttribute('data-cp-action')) {
+        selector = '[data-cp-action="' + focused.getAttribute('data-cp-action') + '"]';
+        if (focused.hasAttribute('data-id')) selector += '[data-id="' + focused.getAttribute('data-id') + '"]';
+      } else if (focused.hasAttribute('data-cp-hud-field')) {
+        selector = '[data-cp-hud-field="' + focused.getAttribute('data-cp-hud-field') + '"]';
+      }
     }
     var top = list && list.scrollTop;
-    target.innerHTML = html;
+    var morph = canMorphDom(target);
+    if (morph) {
+      var holder = document.createElement('div');
+      holder.innerHTML = html;
+      morphChildren(target, holder);
+    } else {
+      target.innerHTML = html;
+    }
     syncContextRings(target);
     target.__html = html;
     if (top && (list = target.querySelector('.cp-live-list'))) list.scrollTop = top;
-    if (selector) target.querySelector(selector)?.focus({ preventScroll: true });
+    if (selector && !(morph && focused && target.contains(focused) && shadow.activeElement === focused)) {
+      target.querySelector(selector)?.focus({ preventScroll: true });
+    }
   }
 
   function renderBrowse(force) {
@@ -789,6 +933,7 @@
       currentProfile: currentProfile(state),
       picker: ui.picker,
       prefs: state.prefs,
+      layout: state.monitor?.prefs?.layout || 'card',
       cc: ui.ccOpen && state.ccSwitch && state.ccRevision,
       status: state.status && {
         g: state.status.gatewayOk, ge: state.status.gatewayError, oe: state.status.overlayError,
@@ -853,10 +998,18 @@
       ui.ccOpen = false;
     }
   }
+  function blockSend(ev) {
+    if (!saving) return;
+    ev.preventDefault();
+    if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+    else ev.stopPropagation();
+  }
+  // Cover pointer sequences already in progress and keyboard/form submissions.
+  window.addEventListener('click', blockSend, true);
+  window.addEventListener('submit', blockSend, true);
   window.addEventListener('keydown', function (ev) {
-    if (saving && ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); return; }
+    if (saving && ev.key === 'Enter') { blockSend(ev); return; }
     if (ev.key !== 'Escape') return;
-    if (pendingConfirm) { ev.stopPropagation(); closeConfirm(); return; }
     if (ui.quickOpen) { ev.stopPropagation(); toggleQuick(false); return; }
     if (ui.panelOpen) { ev.stopPropagation(); togglePanel(false); }
   }, true);
@@ -890,7 +1043,7 @@
         '<span class="cp-quick-radio">' + (current ? icon('check', 13) : '') + '</span></button>';
     }
     if (!rows) rows = '<div class="cp-quick-empty">暂无可用供应商，请打开详细面板添加。</div>';
-    var hint = !st.threadId ? '确认后设为新对话默认' : (running ? '确认后下一轮生效' : '切换前需二次确认');
+    var hint = !st.threadId ? '选择后设为新对话默认' : (running ? '本轮结束后生效' : '选择后立即切换');
     if (st.pendingProviderId) hint = '选当前供应商可取消';
     var title = st.threadId ? '切换当前对话供应商' : '选择新对话供应商';
     return '<div class="cp-quick-head"><span class="cp-quick-title">' + title + '</span>' +
@@ -955,7 +1108,7 @@
     var provider = findProvider(st, pid);
     if (!provider) { showToast('目标供应商不存在'); return; }
     toggleQuick(false);
-    openBindConfirm(st.threadId, pid, provider, false);
+    applyProviderChange(st.threadId, pid, provider);
   });
 
   quick.addEventListener('keydown', function (ev) {
@@ -973,13 +1126,13 @@
   document.addEventListener('pointerdown', function (ev) {
     if (!ui.quickOpen) return;
     var path = ev.composedPath ? ev.composedPath() : [];
-    if (path.indexOf(hud) >= 0 || path.indexOf(quick) >= 0 || path.indexOf(modal) >= 0) return;
+    if (path.indexOf(hud) >= 0 || path.indexOf(quick) >= 0) return;
     toggleQuick(false);
   }, true);
 
   // ---------- panel events ----------
   function openThread(id) {
-    if (!UUID_RE.test(id) || saving || pendingConfirm) return;
+    if (!UUID_RE.test(id) || saving) return;
     toggleQuick(false);
     togglePanel(false);
     if (id === state.threadId && sameSelection(detectThread())) return;
@@ -1000,8 +1153,8 @@
     if (!msg) return;
     toast.textContent = msg;
     toast.classList.add('show');
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { toast.classList.remove('show'); }, 3600);
+    if (typeof clearTimeout === 'function') clearTimeout(toastTimer);
+    toastTimer = typeof setTimeout === 'function' ? setTimeout(function () { toast.classList.remove('show'); }, 3600) : null;
   }
 
   panel.addEventListener('click', function (ev) {
@@ -1026,7 +1179,7 @@
       if (!isReset && st.bindingProviderId === id && !st.pendingProviderId) return;
       var targetProvider = findProvider(st, isReset ? (st.defaultProviderId || '__original__') : id);
       if (!targetProvider) { showToast('目标供应商不存在'); return; }
-      openBindConfirm(st.threadId, isReset ? '' : id, targetProvider, isReset);
+      applyProviderChange(st.threadId, isReset ? '' : id, targetProvider);
       return;
     }
     if (action === 'new-provider') {
@@ -1037,7 +1190,7 @@
     }
     if (action === 'set-default-provider') {
       var provider = findProvider(st, id);
-      if (provider && st.defaultProviderId !== id) openBindConfirm('', id, provider, false);
+      if (provider && st.defaultProviderId !== id) applyProviderChange('', id, provider);
       return;
     }
     if (action === 'edit-provider') {
@@ -1146,93 +1299,44 @@
       return;
     }
     if (field === 'pref-recent-count') { send({ type: 'setPrefs', prefs: { recentCount: Number(t.value) } }); return; }
+    if (field === 'pref-monitor-layout') {
+      send({ type: 'setMonitorPrefs', prefs: { layout: t.value } });
+      ui.lastSig = ''; // Refresh from the authoritative value even on a failed save.
+      return;
+    }
     if (field === 'pref-entry') { send({ type: 'setPrefs', prefs: { entrySpeedVisible: !!t.checked } }); updateEntryBadge(); return; }
   });
 
-  // ---------- confirmation modal (secondary confirm before switching URL/key) ----------
-  function openBindConfirm(threadId, providerId, provider, isReset) {
-    if (saving || !sameSelection(detectThread())) return;
-    pendingConfirm = { threadId: threadId, providerId: providerId, provider: provider, isReset: !!isReset,
-      cancel: !!(threadId && state.pendingProviderId && providerId === effectiveProviderId(state)) };
-    renderConfirm();
+  // ---------- provider changes ----------
+  function finishSaving(message) {
+    if (saveTimer !== null) clearTimeout(saveTimer);
+    if (saving === 'queued') outbox = outbox.filter(function (a) { return a !== savingAction; });
+    savingAction = null;
+    saveTimer = null;
+    saving = '';
+    saveShield.hidden = true;
+    if (message) showToast(message);
   }
-  function closeConfirm() {
-    pendingConfirm = null;
-    modal.hidden = true;
-    modal.innerHTML = '';
-  }
-  function renderConfirm() {
-    if (!pendingConfirm) { modal.hidden = true; modal.innerHTML = ''; return; }
-    var c = pendingConfirm;
-    var p = c.provider;
-    var keyLine = p.kind === 'forward'
-      ? '使用 Codex 当前登录凭据原样透传（原配置）'
-      : ('API Key: ' + (p.maskedKey || '（未设置）'));
-    var title = c.isReset ? '确认恢复默认供应商' : '确认切换供应商';
-    var desc = c.isReset
-      ? '将当前对话 <b>' + esc(shortId(c.threadId)) + '</b> 恢复为默认供应商：'
-      : '将当前对话 <b>' + esc(shortId(c.threadId)) + '</b> 切换到以下供应商：';
-    var warnText = c.isReset
-      ? '此对话将绑定到当前默认供应商。以后更改默认值不会影响它。'
-      : '仅切换此对话后续请求使用的供应商。其他对话和新对话默认值保持不变。';
-    if (!c.threadId) {
-      title = '设置新对话默认供应商';
-      desc = '新对话将从第一条消息开始使用以下供应商';
-      warnText = '此设置适用于尚未发送首条消息的新对话。已有对话保留当前供应商。';
-    } else if (c.cancel) {
-      title = '确认取消待切换';
-      desc = '此对话将继续使用以下供应商';
-      warnText = '取消后，下一轮仍使用当前供应商。';
-    } else if (state.speed && state.speed.running) {
-      title = '确认下一轮切换供应商';
-      warnText = '本轮继续使用当前供应商，结束或停止后切换。仅影响此对话。';
+  window.addEventListener('pagehide', function () { finishSaving(); });
+  function applyProviderChange(threadId, providerId, provider) {
+    if (saving || !sameSelection(detectThread()) || !provider) return;
+    var action;
+    if (threadId) {
+      action = { type: 'bindThread', threadId: threadId, providerId: provider.id };
+    } else {
+      action = { type: 'setDefaultProvider', providerId: providerId || provider.id };
+      if (state && state.clientDraft && state.clientThreadId) action.draftClient = state.clientThreadId;
     }
-    var profile = providerProfile(state, p);
-    modal.innerHTML = '<div class="cp-modal-card" role="dialog" aria-modal="true">' +
-      '<div class="cp-modal-title">' + title + '</div>' +
-      '<div class="cp-modal-desc">' + desc + '</div>' +
-      '<div class="cp-mini-card">' +
-      '<div class="cp-name">' + esc(p.name) + '</div>' +
-      '<div class="cp-sub">' + esc(p.host || p.baseUrl) + '</div>' +
-      '<div class="cp-sub cp-muted">模型 ' + esc(profile.model) + ' · 思考强度 ' + esc(profile.reasoningEffort) + '</div>' +
-      '<div class="cp-sub cp-muted">' + esc(keyLine) + '</div>' +
-      '</div>' +
-      '<div class="cp-modal-warn">' + esc(warnText) + '</div>' +
-      '<div class="cp-modal-actions">' +
-      '<button class="cp-btn" data-cp-confirm="cancel">取消</button>' +
-      '<button class="cp-btn primary" data-cp-confirm="ok">' + (!c.threadId ? '确认设置' : c.cancel ? '确认取消' : c.isReset ? '确认恢复' : '确认切换') + '</button>' +
-      '</div></div>';
-    modal.hidden = false;
-    modal.querySelector('[data-cp-confirm="cancel"]').focus();
-  }
-  modal.addEventListener('click', function (ev) {
-    if (saving) return;
-    if (ev.target === modal) { closeConfirm(); return; }
-    var btn = ev.target && ev.target.closest ? ev.target.closest('[data-cp-confirm]') : null;
-    if (!btn) return;
-    var decision = btn.getAttribute('data-cp-confirm');
-    if (decision === 'ok' && pendingConfirm) {
-      var now = detectThread();
-      if (!sameSelection(now) || (pendingConfirm.threadId && pendingConfirm.threadId !== state.threadId)) {
-        closeConfirm();
-        return;
-      }
-      if (pendingConfirm.threadId) {
-        send({ type: 'bindThread', threadId: pendingConfirm.threadId, providerId: pendingConfirm.provider.id });
-      } else {
-        send({ type: 'setDefaultProvider', providerId: pendingConfirm.providerId,
-          draftClient: state.clientDraft ? state.clientThreadId : undefined });
-      }
-      // Keep the overlay up across the bridge round trip. A fast Enter/click
-      // must not start the next turn with the previous binding.
-      saving = 'queued';
-      pendingConfirm = null;
-      modal.innerHTML = '<div class="cp-modal-card" role="status">正在保存供应商设置…</div>';
-      return;
+    saving = 'queued';
+    savingAction = action;
+    saveShield.hidden = false;
+    send(action);
+    if (typeof setTimeout === 'function') {
+      saveTimer = setTimeout(function () {
+        finishSaving('未收到保存结果，请核对当前供应商后再发送');
+      }, 8000);
     }
-    closeConfirm();
-  });
-
+  }
   // ---------- HUD ----------
   var hudPos = null;
   try {
@@ -1242,8 +1346,8 @@
 
   function applyHudPosition() {
     if (hudPos && typeof hudPos.left === 'number' && typeof hudPos.top === 'number') {
-      var maxLeft = Math.max(8, window.innerWidth - hud.offsetWidth - 8);
-      var maxTop = Math.max(8, window.innerHeight - hud.offsetHeight - 8);
+      var maxLeft = Math.max(8, window.innerWidth - (drag?.width || hud.offsetWidth) - 8);
+      var maxTop = Math.max(8, window.innerHeight - (drag?.height || hud.offsetHeight) - 8);
       var left = Math.min(Math.max(8, hudPos.left), maxLeft);
       var top = Math.min(Math.max(8, hudPos.top), maxTop);
       hud.style.left = left + 'px';
@@ -1253,8 +1357,8 @@
     } else {
       hud.style.left = 'auto';
       hud.style.top = 'auto';
-      hud.style.right = 'min(20px, 4vw)';
-      hud.style.bottom = 'clamp(8px, 14vh, 108px)';
+      hud.style.right = '12px';
+      hud.style.bottom = '12px';
     }
   }
 
@@ -1273,6 +1377,13 @@
     var button = ev.target.closest('[data-cp-action]');
     if (!button) return;
     var action = button.getAttribute('data-cp-action');
+    if (action === 'reset-hud-position') {
+      hudPos = null;
+      try { localStorage.removeItem('codexPlugin.hudPos'); } catch (_) { /* ignore */ }
+      applyHudPosition();
+      showToast('内置悬浮面板已重置到右下角');
+      return;
+    }
     if (action === 'open-thread') { openThread(button.getAttribute('data-id')); return; }
     if (action === 'browse') { showAllThreads(); return; }
     if (action === 'settings') { ui.browse = null; togglePanel(true); return; }
@@ -1302,7 +1413,7 @@
   hud.addEventListener('pointerdown', function (ev) {
     if (ev.button !== 0 || ev.target?.closest('button,select,input,label')) return;
     var rect = hud.getBoundingClientRect();
-    drag = { startX: ev.clientX, startY: ev.clientY, left: rect.left, top: rect.top, moved: false };
+    drag = { startX: ev.clientX, startY: ev.clientY, left: rect.left, top: rect.top, width: rect.width, height: rect.height, moved: false };
     try { hud.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
     hud.classList.add('dragging');
     ev.preventDefault();
@@ -1316,11 +1427,23 @@
     var left = Math.min(Math.max(4, drag.left + dx), window.innerWidth - 80);
     var top = Math.min(Math.max(4, drag.top + dy), window.innerHeight - 40);
     hudPos = { left: left, top: top };
+    if (drag.frame != null) return;
+    if (typeof window.requestAnimationFrame === 'function') {
+      drag.frame = window.requestAnimationFrame(drawDrag);
+    } else drawDrag();
+  });
+  function drawDrag() {
+    if (!drag) return;
+    drag.frame = null;
     applyHudPosition();
     if (ui.quickOpen) positionQuick();
-  });
+  }
   function endDrag(ev) {
     if (!drag) return;
+    if (drag.frame != null) {
+      window.cancelAnimationFrame?.(drag.frame);
+      drawDrag();
+    }
     var moved = drag.moved;
     drag = null;
     hud.classList.remove('dragging');
@@ -1359,6 +1482,7 @@
       threadTitle: ui.threadTitle,
       recentFolded: ui.recentFolded,
       progress: monitorPrefs(),
+      draftProviderHtml: draftProviderHtml,
       providerMenu: true,
       deepseekControl: true,
       providerExpanded: ui.quickOpen,
@@ -1387,7 +1511,7 @@
 
   // ---------- state in / out ----------
   window.__codexPluginMonitor = function (command) {
-    if (!state || saving || pendingConfirm) return;
+    if (!state || saving) return;
     if (command.type === 'browse') { showAllThreads(); return; }
     if (state.threadId !== command.threadId || !sameSelection(detectThread())) return;
     if (command.type === 'provider') {
@@ -1398,6 +1522,23 @@
     }
   };
 
+  function actionMatchesThread(a, info) {
+    if (!a || a.type === 'bindThread' ||
+        ((a.type === 'setDefaultProvider' || a.type === 'setDeepseekEffort') && a.threadId)) {
+      if (!info || info.pending) return false;
+      var target = String(a.threadId || '').toLowerCase();
+      if (!target) return false;
+      if (info.id) return String(info.id).toLowerCase() === target;
+      var origin = actionOrigins && actionOrigins.get(a);
+      if (info.clientThreadId && origin && origin.clientThreadId &&
+          origin.clientThreadId.toLowerCase() === String(info.clientThreadId).toLowerCase() &&
+          (!origin.threadId || origin.threadId.toLowerCase() === target)) return true;
+      return !!(state && !state.pending && info.clientThreadId &&
+        state.clientThreadId === info.clientThreadId &&
+        state.threadId && String(state.threadId).toLowerCase() === target);
+    }
+    return true;
+  }
   window.__codexPluginDrain = function () {
     var actions = outbox.splice(0, outbox.length);
     var info = detectThread();
@@ -1410,13 +1551,25 @@
         !host.isConnected || !lightStyle.isConnected) ensureEntry();
     var theme = isDarkTheme() ? 'dark' : 'light';
     if (layer.getAttribute('data-theme') !== theme) layer.setAttribute('data-theme', theme);
-    if (saving === 'queued') saving = 'sent';
-    if (!sameSelection(info)) {
-      actions = actions.filter(function (a) {
-        if (a.type === 'bindThread') return false;
-        if ((a.type === 'setDefaultProvider' || a.type === 'setDeepseekEffort') && a.threadId) return false;
-        return true;
-      });
+    var holding = false;
+    if (info.pending) {
+      var held = [];
+      var remaining = [];
+      for (var i = 0; i < actions.length; i++) {
+        if (selectionAction(actions[i])) held.push(actions[i]);
+        else remaining.push(actions[i]);
+      }
+      if (held.length) {
+        outbox = held.concat(outbox);
+        holding = true;
+      }
+      actions = remaining;
+    } else {
+      actions = actions.filter(function (a) { return actionMatchesThread(a, info); });
+    }
+    if (saving === 'queued' && !holding) {
+      if (actions.indexOf(savingAction) >= 0) saving = 'sent';
+      else finishSaving('当前对话已变化，未切换供应商');
     }
     ui.threadTitle = info.title;
     return { threadId: info.id, theme: theme, clientThreadId: info.clientThreadId || '', hasMessages: !!info.hasMessages,
@@ -1429,14 +1582,13 @@
 
   window.__codexPluginApply = function (next) {
     if (!next || typeof next !== 'object') return;
-    if (saving === 'sent') { saving = ''; closeConfirm(); }
+    if (saving === 'sent') finishSaving();
     if (state && (next.threadId !== state.threadId || next.clientThreadId !== state.clientThreadId ||
         next.pending !== state.pending) && shadow.activeElement?.id?.endsWith('-deepseek-effort')) {
       shadow.activeElement.blur();
     }
     if (state && (next.threadId !== state.threadId || next.pending !== state.pending ||
         next.clientThreadId !== state.clientThreadId || next.pendingProviderId !== state.pendingProviderId)) {
-      closeConfirm();
       toggleQuick(false);
     }
     if (!ui.ccOpen) next.ccSwitch = null;
